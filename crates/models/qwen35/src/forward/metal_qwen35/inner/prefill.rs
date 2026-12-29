@@ -1,7 +1,7 @@
+use super::prefill_chunk::ChunkOutput;
 use super::{
     CommandResult, GDN_CHUNK_SIZE, GdnChunkParams, GdnChunkedWeights, MetalCommonLayerWeights,
-    MetalFfnWeights, MetalLayerAttnWeights, MetalQwen35State, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE,
-    QK4_0, QK8_0, QuantFormat, Qwen35Config, div_ceil,
+    MetalFfnWeights, MetalLayerAttnWeights, MetalQwen35State, Qwen35Config, div_ceil,
 };
 use crate::model::qwen35::{OPTION_PROMPT_LABEL, SCORING_PREFIX_LABEL, check_scoring_prompt};
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
@@ -350,9 +350,7 @@ impl MetalQwen35State {
             let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                 chunk,
                 pos,
-                false,
-                is_last,
-                false,
+                ChunkOutput::last(is_last),
                 should_cancel,
             )?
             else {
@@ -558,9 +556,11 @@ impl MetalQwen35State {
             return self.forward_prefill_batched_chunk_with_cancel(
                 token_ids,
                 0,
-                all_positions,
-                true,
-                false,
+                if all_positions {
+                    ChunkOutput::All
+                } else {
+                    ChunkOutput::Last
+                },
                 should_cancel,
             );
         }
@@ -579,9 +579,7 @@ impl MetalQwen35State {
                 let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                     chunk,
                     start_pos,
-                    true,
-                    true,
-                    false,
+                    ChunkOutput::All,
                     should_cancel,
                 )?
                 else {
@@ -605,9 +603,7 @@ impl MetalQwen35State {
                 let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                     chunk,
                     start_pos,
-                    false,
-                    is_last,
-                    false,
+                    ChunkOutput::last(is_last),
                     should_cancel,
                 )?
                 else {
@@ -644,17 +640,12 @@ impl MetalQwen35State {
     ) {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
-        let (w_gate_up, w_down, gate_byte_size) = match &common_w.ffn {
+        let (w_gate, w_up, w_down) = match &common_w.ffn {
             MetalFfnWeights::Dense {
-                gate_up_proj,
+                gate_proj,
+                up_proj,
                 down_proj,
-            } => {
-                let byte_size = match self.engine.quant_format {
-                    QuantFormat::Q8_0 => (inter * (hidden / QK8_0) * Q8_0_BLOCK_SIZE) as u64,
-                    QuantFormat::Q4_0 => (inter * (hidden / QK4_0) * Q4_0_BLOCK_SIZE) as u64,
-                };
-                (gate_up_proj, down_proj, byte_size)
-            }
+            } => (gate_proj, up_proj, down_proj),
             MetalFfnWeights::Moe(_) => {
                 panic!("batch prefill does not support MoE layers when M>1")
             }
@@ -671,24 +662,22 @@ impl MetalQwen35State {
             m,
             cfg.rms_norm_eps,
         );
-        self.dispatch_gemm_at(
+        self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
             0,
-            w_gate_up,
-            0,
+            w_gate,
             &self.session.activations.gate,
             0,
             m,
             inter as u32,
             hidden as u32,
         );
-        self.dispatch_gemm_at(
+        self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
             0,
-            w_gate_up,
-            gate_byte_size,
+            w_up,
             &self.session.activations.up,
             0,
             m,
@@ -778,8 +767,6 @@ impl MetalQwen35State {
             m,
             cfg.rms_norm_eps,
         );
-        let views =
-            self.engine.quant_format == QuantFormat::Q8_0 && gdn_w.in_proj_z.payload_offset != 0;
         for (weight, y, n, module) in [
             (
                 &gdn_w.in_proj_qkv,
@@ -794,11 +781,7 @@ impl MetalQwen35State {
                 "in_proj_z",
             ),
         ] {
-            if views {
-                self.dispatch_gemm_at(enc, &a.hidden, 0, weight, 0, y, 0, m, n, k);
-            } else {
-                self.dispatch_gemm(enc, &a.hidden, 0, weight, y, 0, m, n, k);
-            }
+            self.dispatch_gemm(enc, &a.hidden, 0, weight, y, 0, m, n, k);
             // Only prefill applies adapters here, before recurrence overwrites Z.
             if let Some(layer) = lora_layer {
                 self.dispatch_lora_rows_if_active(enc, &a.hidden, 0, k, y, 0, n, m, layer, module);
@@ -978,6 +961,7 @@ impl MetalQwen35State {
         m: u32,
         start_pos: usize,
         checkpoint_rows: Option<u32>,
+        history_only: bool,
         #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
     ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let hidden = cfg.hidden_size;
@@ -1128,6 +1112,11 @@ impl MetalQwen35State {
             kv_dim as u32,
             base_pos,
         );
+        if history_only {
+            // No later layer reads this residual. The next block rewrites hidden
+            // from embeddings, and all recurrent layers have already advanced.
+            return Ok(enc);
+        }
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         if self

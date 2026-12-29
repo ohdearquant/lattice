@@ -1634,12 +1634,7 @@ fn mtp_draft_logit_equivalence_with_quarot_counter_rotation() {
 
     assert_eq!(reference.logits.len(), cfg.vocab_size);
     assert_eq!(rotated.logits.len(), cfg.vocab_size);
-    let max_abs_diff = reference
-        .logits
-        .iter()
-        .zip(rotated.logits.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&reference.logits, &rotated.logits);
     // Tolerance is wider than the non-rotated golden-logit tests (1e-4) because
     // the Hadamard rotation spreads each embedding row across all 512 dimensions,
     // and the subsequent f16 roundtrip in embed_tokens + RMSNorm amplification

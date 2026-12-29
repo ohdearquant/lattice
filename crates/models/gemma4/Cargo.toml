@@ -14,6 +14,7 @@ categories = ["science", "algorithms"]
 default = []
 f16 = ["lattice-weights/f16"]
 x86-gemm = ["lattice-compute/x86-gemm"]
+aarch64-gemm = ["lattice-compute/aarch64-gemm"]
 test-utils = []
 serving-support = []
 

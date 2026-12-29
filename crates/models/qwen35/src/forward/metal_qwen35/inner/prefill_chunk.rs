@@ -14,6 +14,30 @@ std::thread_local! {
     static MTP_LOGIT_BUFFERS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChunkOutput {
+    All,
+    Last,
+    LastWithHidden,
+    Layers,
+    // This block has no output consumer beyond its KV and recurrent state.
+    Prefix,
+}
+
+impl ChunkOutput {
+    pub(super) fn prefix(rows: usize, last: bool, emit_last: bool) -> Self {
+        if !last && rows == lattice_arch::qwen35_config::GDN_MAX_PREFILL {
+            Self::Prefix
+        } else {
+            Self::last(last && emit_last)
+        }
+    }
+
+    pub(super) fn last(emit: bool) -> Self {
+        if emit { Self::Last } else { Self::Layers }
+    }
+}
+
 impl MetalQwen35State {
     #[cfg(test)]
     pub(super) fn reset_mtp_logit_buffers_for_test() {
@@ -56,65 +80,55 @@ impl MetalQwen35State {
         emit_logits: bool,
         capture_hidden: bool,
     ) -> CommandResult<Vec<f32>> {
-        // A check that never fires never stops the chunk.
+        let output = match (emit_logits, all_positions, capture_hidden) {
+            (false, _, _) => ChunkOutput::Layers,
+            (_, true, _) => ChunkOutput::All,
+            (_, _, true) => ChunkOutput::LastWithHidden,
+            _ => ChunkOutput::Last,
+        };
+        self.prefill_chunk(token_ids, start_pos, output)
+    }
+
+    pub(super) fn prefill_chunk(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        output: ChunkOutput,
+    ) -> CommandResult<Vec<f32>> {
         crate::forward::batch_prefill::not_cancelled(
             self.forward_prefill_batched_chunk_with_cancel(
                 token_ids,
                 start_pos,
-                all_positions,
-                emit_logits,
-                capture_hidden,
+                output,
                 &mut || false,
             )?,
         )
     }
 
-    /// [`Self::forward_prefill_batched_chunk`] for a caller that can stop between command
-    /// buffers. With an MTP head, a chunk that emits logits commits its layer command buffer
-    /// and then opens a second one for the logits; `should_cancel` is asked between the two.
-    /// When it returns `true` the second buffer is not dispatched, the cursor is left past the
-    /// chunk's layer work, and the call returns `None`.
-    // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
-    // dispatch creates command buffers on the same long-lived worker thread.
-    // Unmeasured individually; fixed on the structural argument, not on numbers.
+    /// Cancellation between the MTP and logit commands retains the layer cursor.
+    // Keep the worker's autorelease boundary around both commands (#1584).
     pub(super) fn forward_prefill_batched_chunk_with_cancel(
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
-        all_positions: bool,
-        emit_logits: bool,
-        capture_hidden: bool,
+        output: ChunkOutput,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> CommandResult<Option<Vec<f32>>> {
         self.checked_commands(|state| {
             state.forward_prefill_batched_chunk_with_cancel_dispatch(
                 token_ids,
                 start_pos,
-                all_positions,
-                emit_logits,
-                capture_hidden,
+                output,
                 should_cancel,
                 None,
             )
         })
     }
 
-    /// Batched single-command-buffer prefill for a contiguous token slice starting
-    /// at absolute position `start_pos`.
-    ///
-    /// Writes full-attention K/V rows `start_pos..start_pos+n` and advances GDN
-    /// recurrent state in the session GPU buffers. Called by `forward_prefill_impl`
-    /// once per chunk; for `n ≤ max_prefill` it IS the entire prefill (one command
-    /// buffer, all 24 layers, final logits).
-    ///
-    /// `emit_logits` gates ONLY the terminal RMSNorm, lm_head, hidden capture/readback,
-    /// and top-k tail, which is purely terminal (it does not feed the residual
-    /// stream, KV cache, or GDN recurrent state — those are fully advanced by the
-    /// per-layer loop above it). When `false`, the layer command buffer for this
-    /// chunk still commits and `set_position` still advances; only the wasted tail
-    /// work (and its GPU readback) is skipped. Callers with an intermediate chunk of
-    /// a chunked, last-token-only (`!all_positions`) prefill — whose tail output is
-    /// always discarded — pass `false`; every other caller passes `true`.
+    /// Advance KV and GDN for one contiguous block at `start_pos`.
+    /// Both `Layers` and `Prefix` omit logits. Only `Prefix` may discard the last
+    /// layer's temporary output once its persistent state is complete. Both
+    /// submit and check the layer command before advancing the cursor.
     ///
     /// `should_cancel` is asked only where an MTP head splits the chunk into two command
     /// buffers, before the second. A cancelled or incomplete capture returns `None`.
@@ -122,12 +136,13 @@ impl MetalQwen35State {
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
-        all_positions: bool,
-        emit_logits: bool,
-        capture_hidden: bool,
+        output: ChunkOutput,
         should_cancel: &mut dyn FnMut() -> bool,
         capture: Option<&super::prefix_cache::capture::Capture<'_>>,
     ) -> CommandResult<Option<Vec<f32>>> {
+        let emit_logits = !matches!(output, ChunkOutput::Layers | ChunkOutput::Prefix);
+        let all_positions = output == ChunkOutput::All;
+        let capture_hidden = output == ChunkOutput::LastWithHidden;
         let n = token_ids.len();
         debug_assert!(
             n <= self.session.max_prefill,
@@ -155,7 +170,20 @@ impl MetalQwen35State {
         }
         let chunked_enabled = chunked_requested && chunked_supported;
 
-        // Single command buffer for entire prefill (all 24 layers + final logits)
+        let history_only = output == ChunkOutput::Prefix
+            && capture.is_none()
+            && chunked_enabled
+            && super::prefix_cache::capture::compatible(self)
+            && n == lattice_arch::qwen35_config::GDN_MAX_PREFILL
+            && cfg.num_hidden_layers == 24
+            && cfg.vocab_size == 248_320
+            && cfg.num_active_layers() == 24
+            && self.engine.layer_weights.len() == 24
+            && cfg.intermediate_size == 3584
+            && cfg.num_attention_heads == 8
+            && cfg.num_key_value_heads == 2
+            && cfg.head_dim == 256
+            && (0..24).all(|i| cfg.is_full_attention(i) == (i % 4 == 3));
         let cmd = self.engine.queue.new_command_buffer();
         let mut enc = cmd.new_compute_command_encoder();
         #[cfg(feature = "bench-internals")]
@@ -165,6 +193,8 @@ impl MetalQwen35State {
         let next_command = || self.engine.queue.new_command_buffer();
         #[cfg(feature = "bench-internals")]
         let mut spans = Chunk::new(&next_command, cmd, &self.session.commands);
+        #[cfg(feature = "bench-internals")]
+        let history_only = history_only && !spans.active;
 
         for layer_i in 0..cfg.num_hidden_layers {
             if !cfg.is_layer_active(layer_i) {
@@ -221,6 +251,7 @@ impl MetalQwen35State {
                     m,
                     start_pos,
                     capture.map(|cut| cut.rows),
+                    history_only && compact_idx + 1 == self.engine.layer_weights.len(),
                     #[cfg(feature = "bench-internals")]
                     Some(&mut spans),
                 )?;
@@ -235,19 +266,9 @@ impl MetalQwen35State {
             spans.command
         };
 
-        // MTP prefill capture (#1340): `activations.hidden` currently holds the
-        // raw, pre-final-RMSNorm target hidden state for every one of this
-        // chunk's `n` positions. The tail below overwrites row `n-1` (default)
-        // or every row (`all_positions`) with its post-RMSNorm value in place,
-        // so this read must land before that dispatch runs — hence ending and
-        // committing the layer-loop's command buffer here instead of after the
-        // tail. `mtp_prefill` (called from `generate()`) drains the accumulated
-        // rows to rebuild the MTP draft head's KV cache from the prompt. The
-        // split is gated on `mtp.is_some()`, so a session without an MTP head
-        // pays nothing extra — the pre-existing single-command-buffer path below
-        // is untouched — and every request on an MTP session keeps the
-        // cancellation check before logits. The read itself is gated on
-        // `mtp_active`, so a request that did not choose MTP copies no rows.
+        // An installed MTP head keeps the cancellation boundary before logits.
+        // Active MTP needs every raw row before RMSNorm overwrites hidden
+        // (#1340), so those requests must also finish the last layer.
         let (cmd, enc) = if self.session.mtp.is_some() {
             enc.end_encoding();
             self.session.commands.submit(cmd, "prefill.mtp")?;
@@ -279,13 +300,6 @@ impl MetalQwen35State {
         };
 
         if !emit_logits {
-            // Intermediate chunk of a chunked, `!all_positions` prefill: the caller
-            // only ever keeps the LAST chunk's logits, so the terminal tail below
-            // (MTP capture, RMSNorm, lm_head, top-k, and their GPU readback) is pure
-            // waste here — it does not feed the residual stream, KV cache, or GDN
-            // recurrent state, which the per-layer loop above has already fully
-            // advanced. Still commit this chunk's layer command buffer and advance
-            // the session cursor exactly as the emit_logits==true path does below.
             enc.end_encoding();
             self.session.commands.submit(cmd, "prefill.intermediate")?;
             #[cfg(feature = "bench-internals")]
@@ -294,17 +308,9 @@ impl MetalQwen35State {
             return Ok(Some(vec![]));
         }
 
-        // ---------- Final: RMSNorm + lm_head ----------
-        // Two modes:
-        //   - all_positions=false: RMSNorm + lm_head GEMV for last token only
-        //     (default — used by chat/decode prefill, returns vocab_size f32)
-        //   - all_positions=true:  RMSNorm + lm_head GEMM for all n tokens
-        //     (used by perplexity eval, returns n*vocab_size f32, allocates a
-        //     per-call buffer of n*vocab*4 bytes)
         let last_off = ((n - 1) * hidden) as u64 * 4;
 
-        // Per-call output buffer for all-positions mode (n * vocab f32).
-        // Allocated lazily to keep the chat path zero-overhead.
+        // Only perplexity needs an n × vocab buffer for all positions.
         let ppl_buf = if all_positions {
             let bytes = (n * cfg.vocab_size * 4) as u64;
             Some(
@@ -681,6 +687,7 @@ impl MetalQwen35State {
                     m,
                     start_pos,
                     None,
+                    false,
                     None,
                 )?;
                 full_idx += 1;

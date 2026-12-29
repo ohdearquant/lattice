@@ -17,8 +17,9 @@ tracked `src/` tree, each Rust file with the first sentence of its `//!` doc,
 and the targets the manifest declares), `stats` (line counts and item counts),
 `docs` (every tracked Markdown file in the crate other than the README),
 `features`, `dependencies` (internal dependencies and dependents), `adrs` (the
-ADRs under `docs/adr/` that name the crate) and `benchmarks` (the latest
-Criterion numbers `bench-update.yml` stored on the `perf-baselines` branch).
+decision records under `docs/adr/` and `docs/decisions/` that name the crate) and
+`benchmarks` (the latest Criterion numbers `bench-update.yml` stored on the
+`perf-baselines` branch).
 
 The population is the git index (`git ls-files`), so an untracked file is not
 counted and a run on a clean checkout is reproducible. Output carries no
@@ -704,9 +705,13 @@ def section_adrs(root: Path, crate: Crate, adr_files: list[str]) -> str:
             matches.append(f"- [{title}]({up}{path})")
     out = ["### Architecture decisions", ""]
     if not matches:
-        out.append(f"No ADR under `docs/adr/` names `{crate.name}` or `crates/{short}/`.")
+        out.append(
+            f"No ADR under `docs/adr/` or `docs/decisions/` names `{crate.name}` or `crates/{short}/`."
+        )
         return "\n".join(out)
-    out.append(f"ADRs under `docs/adr/` that name `{crate.name}` or `crates/{short}/`:")
+    out.append(
+        f"ADRs under `docs/adr/` and `docs/decisions/` that name `{crate.name}` or `crates/{short}/`:"
+    )
     out.append("")
     out.append(collapsible(f"{len(matches)} ADRs", "\n".join(matches), len(matches)))
     return "\n".join(out)
@@ -817,8 +822,8 @@ def new_readme(crate: Crate) -> str:
 def render(root: Path, crates: list[Crate], snapshots: list[Snapshot] | None) -> dict[str, str]:
     adr_files = sorted(
         path
-        for path in git(root, "ls-files", "-z", "--", "docs/adr").decode("utf-8").split("\0")
-        if path.endswith(".md")
+        for path in git(root, "ls-files", "-z", "--", "docs/adr", "docs/decisions").decode("utf-8").split("\0")
+        if (path.startswith("docs/adr/") and path.endswith(".md")) or path.endswith("/ADR.md")
     )
     targets: dict[str, list[tuple[str, set[str]]]] = {}
     owners: dict[str, list[str]] = {}

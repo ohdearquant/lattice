@@ -38,10 +38,16 @@ use syn::visit::Visit;
 use syn::{Attribute, Expr, Meta, Token};
 
 /// Presence-checked variables that are allowed, each with the reason it is.
-const PRESENCE_ALLOWLIST: &[(&str, &str)] = &[(
-    "LATTICE_METAL_TEST_ENFORCE",
-    "test-only: any value, including 0, makes a missing Metal device a failure instead of a skip",
-)];
+const PRESENCE_ALLOWLIST: &[(&str, &str)] = &[
+    (
+        "LATTICE_HIDDEN_DUMP",
+        "the value is the path the dump is written to, so any value turns it on",
+    ),
+    (
+        "LATTICE_METAL_TEST_ENFORCE",
+        "test-only: any value, including 0, makes a missing Metal device a failure instead of a skip",
+    ),
+];
 
 const PRESENCE_METHODS: &[&str] = &["is_some", "is_none", "is_ok", "is_err"];
 const UNRESOLVED_NAME: &str = "<unresolved>";

@@ -15,6 +15,7 @@ lattice-inference-core.workspace = true
 lattice-model-io.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
+rayon.workspace = true
 tracing.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -35,6 +36,7 @@ std = []
 download = ["lattice-model-io/download"]
 f16 = ["lattice-weights/f16"]
 x86-gemm = ["lattice-compute/x86-gemm"]
+aarch64-gemm = ["lattice-compute/aarch64-gemm"]
 test-utils = ["dep:serde", "dep:serde_json", "dep:sha2"]
 
 [lints]

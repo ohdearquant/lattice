@@ -1,5 +1,5 @@
 use super::super::MetalMtpSession;
-use super::{MetalQwen35State, QuantFormat};
+use super::super::{MetalQwen35State, QuantFormat};
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms;
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
@@ -42,7 +42,7 @@ pub(in super::super) struct Chunk<'a> {
     commands: &'a super::super::Commands,
     next_command: &'a dyn Fn() -> &'a CommandBufferRef,
     pub(in super::super) command: &'a CommandBufferRef,
-    active: bool,
+    pub(in super::super) active: bool,
 }
 
 impl<'a> Chunk<'a> {

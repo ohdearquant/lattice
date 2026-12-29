@@ -877,25 +877,18 @@ fn lora_batched_test_device(test: &str) -> bool {
     false
 }
 
-fn lora_max_abs_diff(left: &[f32], right: &[f32]) -> f32 {
-    assert_eq!(left.len(), right.len(), "row lengths must match");
-    left.iter()
-        .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max)
-}
-
 fn lora_gdn_state_diff(
     left: &crate::attention::gdn::GdnSnapshot,
     right: &crate::attention::gdn::GdnSnapshot,
 ) -> f32 {
     assert_eq!(left.len(), right.len(), "GDN layer counts must match");
-    left.iter()
-        .zip(right)
-        .map(|((s_l, c_l), (s_r, c_r))| {
-            lora_max_abs_diff(s_l, s_r).max(lora_max_abs_diff(c_l, c_r))
-        })
-        .fold(0.0_f32, f32::max)
+    let mut worst = 0.0_f32;
+    for ((s_l, c_l), (s_r, c_r)) in left.iter().zip(right) {
+        worst = worst
+            .max(max_abs_diff(s_l, s_r))
+            .max(max_abs_diff(c_l, c_r));
+    }
+    worst
 }
 
 struct LoraArm {
@@ -947,13 +940,13 @@ struct LoraArmDiff {
 
 fn lora_arm_diff(left: &LoraArm, right: &LoraArm) -> LoraArmDiff {
     LoraArmDiff {
-        logits: lora_max_abs_diff(&left.logits, &right.logits),
+        logits: max_abs_diff(&left.logits, &right.logits),
         hidden: if left.hidden.is_empty() && right.hidden.is_empty() {
             0.0
         } else {
-            lora_max_abs_diff(&left.hidden, &right.hidden)
+            max_abs_diff(&left.hidden, &right.hidden)
         },
-        followup: lora_max_abs_diff(&left.followup, &right.followup),
+        followup: max_abs_diff(&left.followup, &right.followup),
         gdn: lora_gdn_state_diff(&left.gdn, &right.gdn),
     }
 }
@@ -1027,7 +1020,7 @@ fn assert_lora_batched_parity(
         "{label}: follow-up argmax"
     );
     // The adapter must be visible: far above the disagreement it is bounded by.
-    let visible = lora_max_abs_diff(&batch_lora.logits, &batch_base.logits);
+    let visible = max_abs_diff(&batch_lora.logits, &batch_base.logits);
     let bound = base.logits + TOL;
     eprintln!("{label}: adapter-on vs adapter-off logits diff={visible:e} (bound {bound:e})");
     assert!(
@@ -1043,7 +1036,7 @@ fn assert_lora_batched_parity(
         "{label}: adapter effect on GDN state {gdn_visible} is not > 100x the bound"
     );
     if !batch_lora.hidden.is_empty() {
-        let hidden_visible = lora_max_abs_diff(&batch_lora.hidden, &batch_base.hidden);
+        let hidden_visible = max_abs_diff(&batch_lora.hidden, &batch_base.hidden);
         eprintln!("{label}: adapter-on vs adapter-off hidden diff={hidden_visible:e}");
         assert!(
             hidden_visible > 100.0 * (base.hidden + TOL),
@@ -1400,6 +1393,29 @@ fn lora_batched_prefill_keys_the_adapter_by_original_layer_under_layer_mask() {
         &seq_base,
         &batch_base,
     );
+}
+
+#[test]
+fn moe_rejects_mixed_lora_without_disrupting_the_next_step() {
+    with_moe_prefill_state(16, |cfg, state| {
+        let attention = make_valid_layer(cfg.hidden_size, 1);
+        let mlp = LoraLayerData {
+            module: "up_proj".into(),
+            d_out: cfg.intermediate_size,
+            b: vec![1.0; cfg.intermediate_size],
+            ..make_valid_layer(cfg.hidden_size, 1)
+        };
+        state.forward_step(1, 0);
+        let expected = state.forward_step(2, 1);
+        state.reset_state();
+        state.forward_step(1, 0);
+        let err = state
+            .load_lora_adapter(vec![attention, mlp], 1.0, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("up_proj"), "{err}");
+        assert!(!state.has_lora_adapter());
+        assert_eq!(state.try_forward_step(2, 1).unwrap(), expected);
+    });
 }
 
 #[test]

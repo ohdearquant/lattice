@@ -22,6 +22,10 @@ pub(super) fn metal_device_present() -> bool {
     present
 }
 
+fn pipelines() -> Option<impl Drop> {
+    metal_device_present().then(prefix_pipelines::share)
+}
+
 /// The id the fixture vocabulary gives one character: lowercase letters are
 /// ids 0..26 and `A`.. continue from 26. Written out here so the expected
 /// sequences do not pass through the tokenizer under test.
@@ -316,13 +320,12 @@ fn prefix_cache_saved_state_check_rejects_a_zero_weight_fixture() {
 #[test]
 fn fresh_request_that_hits_the_cap_saves_the_prompt_and_every_generated_token() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
+    prefix_pipelines::assert_shape_miss(&state.engine, &cfg);
     let slot_id = CrossTurnSlotId::DEFAULT;
     let gen_cfg = cross_turn_test_gen_cfg(7, 3);
 
@@ -347,9 +350,7 @@ fn fresh_request_that_hits_the_cap_saves_the_prompt_and_every_generated_token() 
 #[test]
 fn exact_append_request_that_hits_the_cap_saves_the_extended_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -381,9 +382,7 @@ fn exact_append_request_that_hits_the_cap_saves_the_extended_boundary() {
 #[test]
 fn request_over_a_mismatching_entry_replaces_it_with_a_fresh_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -412,9 +411,7 @@ fn request_over_a_mismatching_entry_replaces_it_with_a_fresh_boundary() {
 #[test]
 fn cancel_before_prefill_over_an_exact_append_plan_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -452,9 +449,7 @@ fn cancel_before_prefill_over_an_exact_append_plan_leaves_the_slot_empty() {
 #[test]
 fn cancel_before_prefill_over_a_mismatching_entry_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -487,9 +482,7 @@ fn cancel_before_prefill_over_a_mismatching_entry_leaves_the_slot_empty() {
 #[test]
 fn cancel_after_prefill_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -537,9 +530,7 @@ fn cancel_after_prefill_leaves_the_slot_empty() {
 #[test]
 fn caller_rejecting_the_first_token_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -569,9 +560,7 @@ fn caller_rejecting_the_first_token_leaves_the_slot_empty() {
 #[test]
 fn cancel_at_the_top_of_the_first_decode_iteration_saves_the_prompt_only_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -612,9 +601,7 @@ fn cancel_at_the_top_of_the_first_decode_iteration_saves_the_prompt_only_boundar
 #[test]
 fn cancel_at_the_top_of_a_later_decode_iteration_saves_the_forwarded_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -654,9 +641,7 @@ fn cancel_at_the_top_of_a_later_decode_iteration_saves_the_forwarded_boundary() 
 #[test]
 fn caller_rejecting_a_decode_token_saves_the_boundary_before_it() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -689,9 +674,7 @@ fn caller_rejecting_a_decode_token_saves_the_boundary_before_it() {
 #[test]
 fn stop_token_on_the_first_sample_saves_the_prompt_only_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -713,9 +696,7 @@ fn stop_token_on_the_first_sample_saves_the_prompt_only_boundary() {
 #[test]
 fn stop_token_inside_the_decode_loop_saves_every_generated_token() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -740,9 +721,7 @@ fn stop_token_inside_the_decode_loop_saves_every_generated_token() {
 #[test]
 fn grammar_completed_by_the_first_sample_saves_the_prompt_only_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -763,9 +742,7 @@ fn grammar_completed_by_the_first_sample_saves_the_prompt_only_boundary() {
 #[test]
 fn grammar_completed_inside_the_decode_loop_saves_the_boundary_one_token_short() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -787,9 +764,7 @@ fn grammar_completed_inside_the_decode_loop_saves_the_boundary_one_token_short()
 #[test]
 fn grammar_rejecting_a_budget_forced_close_saves_the_boundary_without_forwarding_twice() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let (tokenizer, gen_cfg) = thinking_fixture("root ::= \"F\" \"F\"\n", 1, 4);
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -816,9 +791,7 @@ fn grammar_rejecting_a_budget_forced_close_saves_the_boundary_without_forwarding
 #[test]
 fn answer_budget_exhausted_before_the_cap_saves_every_generated_token() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     // The grammar forces `</think>` (id 30) as the first sample and then "a"
     // (id 0) six times, so it never completes inside the cap. With a reasoning
     // budget of 3 and 2 answer tokens the cap is 3 + 2 + 1 = 6 tokens, but the
@@ -852,9 +825,7 @@ fn answer_budget_exhausted_before_the_cap_saves_every_generated_token() {
 #[test]
 fn stop_string_on_the_first_sample_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -879,9 +850,7 @@ fn stop_string_on_the_first_sample_leaves_the_slot_empty() {
 #[test]
 fn stop_string_inside_the_decode_loop_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -907,17 +876,49 @@ fn stop_string_inside_the_decode_loop_leaves_the_slot_empty() {
 #[test]
 fn zero_token_budget_leaves_the_warm_slot_untouched() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
     let slot_id = CrossTurnSlotId::DEFAULT;
 
+    let mut capped = cross_turn_test_gen_cfg(7, 8);
+    capped.total_token_cap = Some(0);
+    let cold = state
+        .generate_streaming_with_prefix_cache(slot_id, "xyz", &tokenizer, &capped, |_, _| {
+            panic!("unexpected token")
+        })
+        .expect("count-only prompt");
+    assert_eq!(cold.output.prompt_tokens, 3);
+    assert_eq!(cold.output.generated_tokens, 0);
+    assert_eq!(cold.cache.mode, PrefixReuseMode::FullRefill);
+    assert_eq!(state.session.kv_cache.seq_len, 0);
+    assert_slot_empty(&state, slot_id, "zero total must not install a prefix");
+
     let warm_boundary =
         warm_the_slot_with_a_first_turn(&mut state, &weights, &cfg, &tokenizer, slot_id);
+
+    let mut append = warm_boundary.clone();
+    append.push(0);
+    let (empty, trace) = state
+        .generate_streaming_with_prefix_cache_ids_with_trace(
+            slot_id,
+            append,
+            &tokenizer,
+            &capped,
+            |_, _| panic!("unexpected token"),
+            || panic!("unexpected cancellation poll"),
+        )
+        .expect("count-only append");
+    assert_eq!(empty.output.prompt_tokens, warm_boundary.len() + 1);
+    assert_eq!(empty.output.stop_reason, Some(StopReason::Length));
+    assert_eq!((trace.opened, trace.consumed), (0, 0));
+    assert_eq!(
+        (empty.cache.reused_tokens, empty.cache.prefetched_tokens),
+        (0, 0)
+    );
+    assert_saved_boundary(&state, &weights, &cfg, slot_id, &warm_boundary);
 
     let turn2 = state
         .generate_streaming_with_prefix_cache(
@@ -938,9 +939,7 @@ fn zero_token_budget_leaves_the_warm_slot_untouched() {
 #[test]
 fn stop_string_spanning_two_tokens_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = patterned_model();
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
@@ -967,9 +966,7 @@ fn stop_string_spanning_two_tokens_leaves_the_slot_empty() {
 #[test]
 fn stop_string_held_back_and_never_matched_saves_every_generated_token() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let tokenizer = single_char_vocab_tokenizer();
     let (mut cfg, weights) = patterned_model();
     cfg.eos_token_id = u32::MAX;
@@ -997,9 +994,7 @@ fn stop_string_held_back_and_never_matched_saves_every_generated_token() {
 #[test]
 fn lone_byte_request_that_hits_the_cap_saves_every_generated_token() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let gen_cfg = lone_byte_cfg("root ::= \"a\" \"b\" \"b\" \"b\"\n", 2, &[], &[], None);
 
     let (cfg, weights, state, output) = run_lone_byte_request(&gen_cfg);
@@ -1016,9 +1011,7 @@ fn lone_byte_request_that_hits_the_cap_saves_every_generated_token() {
 #[test]
 fn lone_byte_flush_completing_a_stop_string_after_the_cap_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let gen_cfg = lone_byte_cfg(
         "root ::= \"a\" \"b\" \"b\" \"b\"\n",
         2,
@@ -1045,9 +1038,7 @@ fn lone_byte_flush_completing_a_stop_string_after_the_cap_leaves_the_slot_empty(
 #[test]
 fn lone_byte_stop_token_saves_the_tokens_it_forwarded() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let gen_cfg = lone_byte_cfg("root ::= \"a\" \"b\" \"c\"\n", 5, &[2], &[], None);
 
     let (cfg, weights, state, output) = run_lone_byte_request(&gen_cfg);
@@ -1064,9 +1055,7 @@ fn lone_byte_stop_token_saves_the_tokens_it_forwarded() {
 #[test]
 fn lone_byte_stop_token_then_flush_completed_stop_string_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     // The stop token ends the request on an opened prediction that is never
     // pushed, and the stop string is completed only afterwards, by the flush of
     // the byte the detokenizer was holding.
@@ -1091,9 +1080,7 @@ fn lone_byte_stop_token_then_flush_completed_stop_string_leaves_the_slot_empty()
 #[test]
 fn lone_byte_grammar_completed_by_the_first_sample_saves_the_prompt_only_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let gen_cfg = lone_byte_cfg("root ::= \"b\"\n", 4, &[], &[], None);
 
     let (cfg, weights, state, output) = run_lone_byte_request(&gen_cfg);
@@ -1115,9 +1102,7 @@ fn lone_byte_grammar_completed_by_the_first_sample_saves_the_prompt_only_boundar
 #[test]
 fn budget_rejection_after_a_held_byte_saves_the_forwarded_boundary() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     // The grammar forces the newline-then-lone-byte token (id 29) first. With a
     // reasoning budget of one and a line just ended, the first decode iteration
     // forwards it and then overrides the sampled token with `</think>`, which the
@@ -1138,9 +1123,7 @@ fn budget_rejection_after_a_held_byte_saves_the_forwarded_boundary() {
 #[test]
 fn budget_rejection_after_a_held_byte_then_flush_completed_stop_string_leaves_the_slot_empty() {
     let _gpu_guard = gpu_test_lock();
-    if !metal_device_present() {
-        return;
-    }
+    let Some(_scope) = pipelines() else { return };
     let gen_cfg = lone_byte_cfg("root ::= \"D\" \"b\"\n", 4, &[], &["\n\u{fffd}"], Some(1));
 
     let (_, _, state, output) = run_lone_byte_request(&gen_cfg);

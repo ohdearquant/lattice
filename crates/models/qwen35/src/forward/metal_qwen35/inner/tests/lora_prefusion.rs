@@ -123,14 +123,6 @@ fn two_step_logits(state: &mut MetalQwen35State) -> Vec<f32> {
     logits
 }
 
-fn max_abs_diff(left: &[f32], right: &[f32]) -> f32 {
-    assert_eq!(left.len(), right.len());
-    left.iter()
-        .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max)
-}
-
 #[test]
 fn input_side_adapter_on_a_base_without_recorded_norms_refuses_with_the_typed_error() {
     let _gpu_guard = gpu_test_lock();

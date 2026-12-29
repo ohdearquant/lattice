@@ -8,6 +8,15 @@ enum PromptSource<'a> {
     Ids(Vec<u32>),
 }
 
+/// The generation and reuse plans checked together before consuming this slot.
+struct PreparedPrefix {
+    slot_id: lattice_compute::kv_cache::CrossTurnSlotId,
+    gen_plan: crate::model::qwen35::GenerationPlan,
+    metadata: lattice_compute::kv_cache::CrossTurnPrefixMetadata,
+    plan: lattice_compute::kv_cache::PrefixRestorePlan,
+    think_close_id: Option<u32>,
+}
+
 // -----------------------------------------------------------------------
 // Cross-turn KV prefix cache: Metal-specific runtime (#462)
 // -----------------------------------------------------------------------
@@ -172,29 +181,8 @@ impl MetalQwen35State {
         F: FnMut(&str, u32) -> bool,
         C: FnMut() -> bool,
     {
-        // #856/#922/#827/#1354: prompt tokenization, the empty-prompt
-        // guard, and the prompt-plus-decode-budget context bound are
-        // delegated to the same `prepare_generation` shared preparation
-        // `generate_streaming_with_cancel` already routes through,
-        // closing the last unmigrated generation entry point (issue
-        // #827). This uses `GenerationEntryContract::MetalPrefixCacheStreaming`
-        // (#1354), not the plain-streaming `MetalStreaming` variant this
-        // call used to reuse: `MetalStreaming`'s permissive
-        // `validate_capabilities` exists because plain streaming
-        // supports both `logprobs` and `enable_mtp`, but this path does
-        // not, so folding those checks into that variant would have
-        // wrongly restricted plain streaming too. `MetalPrefixCacheStreaming`
-        // carries its own `check_logprobs_not_set` /
-        // `check_mtp_not_requested` guards in `validate_before_tokenization`
-        // (run ahead of tokenization inside `prepare_generation`, same
-        // position these two guards ran in as an explicit preflight
-        // here before this change), so the error text and precedence
-        // for a request that violates more than one guard at once are
-        // unchanged: this call must still return here, before any
-        // cache/session state mutation and before `_inner`'s
-        // destructive-on-`Err` recovery arm is reachable, so a rejected
-        // call never evicts a valid pre-existing cross-turn entry it
-        // never touched (PR #787).
+        // Keep #1354's MTP and logprobs checks ahead of tokenization. Like a
+        // rejected suffix, an admission error must leave a warm slot alone (#787).
         let contract = crate::model::qwen35::GenerationEntryContract::MetalPrefixCacheStreaming;
         let prompt_prep = match prompt {
             PromptSource::Text(prompt) => crate::model::qwen35::prepare_generation(
@@ -234,76 +222,37 @@ impl MetalQwen35State {
             crate::model::qwen35::GenerationPreparation::Ready(plan) => plan,
         };
 
-        // #835: validate the suffix a reuse plan would select for this
-        // slot BEFORE calling `_inner` at all -- same reasoning as the
-        // `check_logprobs_not_set`/`check_mtp_not_requested` guards
-        // `prepare_generation` already ran above, ahead of tokenization
-        // (PR #787, #1354): the `match` below unconditionally calls
-        // `reset_state()` and evicts the cache slot on ANY `Err` from
-        // `_inner`, so a suffix-validation-only rejection (out-of-vocab
-        // token, empty suffix, or a suffix overflowing `max_cache_len`)
-        // must return here, before `_inner` runs `restore_cross_turn_prefix`
-        // (or `_inner`'s own destructive-on-`Err` recovery is even
-        // reachable), or a valid pre-existing cross-turn entry this call
-        // never touched would be destroyed alongside it.
-        //
-        // `prepare_generation`'s zero-budget short-circuit above already
-        // returned for `max_new_tokens == 0`, so `max_new_tokens > 0` is
-        // guaranteed from here on.
+        // Any error from the inner run resets live state and evicts the slot.
+        // Reject an invalid suffix (#835) and reasoning marker before that
+        // boundary so an untouched history survives, as for #787 and #1354.
         let metadata = self.cross_turn_metadata(tokenizer);
         let plan = self.plan_cross_turn_reuse(slot_id, &metadata, &gen_plan.prompt_ids);
         self.plan_prefix_request(&gen_plan.prompt_ids, &plan)?;
 
-        // Budget forcing: validate the </think> token id here too,
-        // before `_inner` is even called -- same reasoning as the
-        // suffix-plan preflight immediately above (#835) and the
-        // `check_logprobs_not_set`/`check_mtp_not_requested` preflights
-        // above that (PR #787). `_inner` resolves this again (defense
-        // in depth, mirroring the suffix-plan double-check), but only
-        // THIS early return -- before the destructive `match` below
-        // runs `restore_cross_turn_prefix` or `reset_state()` --
-        // guarantees a missing/out-of-range </think> token never
-        // destroys a valid pre-existing cross-turn entry the request
-        // never touched.
-        //
-        // Gated on `max_new_tokens > 0`, same as the suffix-plan
-        // preflight above: `_inner`'s own zero-budget guard (before its
-        // `resolve_reasoning_close_token` call) is
-        // unreachable-before-return for a zero-token request, so an
-        // unconditional resolve here would disagree with every other
-        // generation path (plain CPU `generate()`, non-cached-prefix
-        // Metal `generate_streaming()`) -- both short-circuit
-        // `max_new_tokens == 0` to a zero-token `StopReason::Length`
-        // BEFORE resolving the close marker, so a `reasoning_budget`
-        // set alongside `max_new_tokens == 0` succeeds there even with
-        // a missing/invalid `</think>` marker.
-        if gen_cfg.max_new_tokens > 0 {
-            crate::model::qwen35::resolve_reasoning_close_token(
+        let prepared = PreparedPrefix {
+            slot_id,
+            gen_plan,
+            metadata,
+            plan,
+            think_close_id: crate::model::qwen35::resolve_reasoning_close_token(
                 tokenizer,
                 gen_cfg.reasoning_budget,
                 gen_cfg.enable_thinking,
                 self.engine.config.vocab_size,
-            )?;
-        }
-
-        match self.generate_streaming_with_prefix_cache_and_cancel_inner(
-            slot_id,
-            gen_plan,
+            )?,
+        };
+        self.generate_streaming_with_prefix_cache_and_cancel_inner(
+            prepared,
             tokenizer,
             gen_cfg,
             on_token,
             should_cancel,
-        ) {
-            Ok(out) => Ok(out),
-            Err(e) => {
-                // Fail-closed: state and cache may disagree after a
-                // restore/prefill/save error, so drop both rather than
-                // risk a later turn reusing an inconsistent boundary.
-                self.reset_state();
-                self.cross_turn_prefix_cache.remove(slot_id);
-                Err(e)
-            }
-        }
+        )
+        .inspect_err(|_| {
+            // Restore, prefill or save can leave state and slot out of sync.
+            self.reset_state();
+            self.cross_turn_prefix_cache.remove(slot_id);
+        })
     }
 
     /// Restores the plan's reusable boundary (or resets the state for a full
@@ -311,14 +260,9 @@ impl MetalQwen35State {
     /// [`crate::decoder::qwen_metal::QwenMetalSession`], then commits the
     /// cross-turn slot as the request's exit dictates (see
     /// `crate::decoder::qwen_metal::run_prefix_cache_streaming`).
-    ///
-    /// The preflights the public entry ran (suffix content, `</think>` id) run
-    /// again here, before any state or slot is touched, so this function's own
-    /// ordering invariant does not rest on its one caller.
     fn generate_streaming_with_prefix_cache_and_cancel_inner<F, C>(
         &mut self,
-        slot_id: lattice_compute::kv_cache::CrossTurnSlotId,
-        gen_plan: crate::model::qwen35::GenerationPlan,
+        prepared: PreparedPrefix,
         tokenizer: &BpeTokenizer,
         gen_cfg: &GenerateConfig,
         on_token: F,
@@ -335,29 +279,17 @@ impl MetalQwen35State {
             PrefixCommit, QwenMetalSession, run_prefix_cache_streaming,
         };
 
+        let PreparedPrefix {
+            slot_id,
+            gen_plan,
+            metadata,
+            plan,
+            think_close_id,
+        } = prepared;
+        let prompt_len = gen_plan.prompt_len;
+        debug_assert!(prompt_len > 0 && gen_cfg.max_new_tokens > 0);
+        debug_assert_eq!(prompt_len, gen_plan.prompt_ids.len());
         let prompt_ids = gen_plan.prompt_ids.clone();
-        let prompt_len = prompt_ids.len();
-        debug_assert!(
-            prompt_len > 0,
-            "the wrapper's check_prompt_not_empty (#856) must reject an \
-                 empty prompt before calling _inner"
-        );
-        debug_assert!(
-            gen_cfg.max_new_tokens > 0,
-            "the wrapper's prepare_generation zero-budget short-circuit \
-                 (#827) must return before calling _inner"
-        );
-
-        let metadata = self.cross_turn_metadata(tokenizer);
-        let plan = self.plan_cross_turn_reuse(slot_id, &metadata, &prompt_ids);
-        self.plan_prefix_request(&prompt_ids, &plan)?;
-
-        let think_close_id = crate::model::qwen35::resolve_reasoning_close_token(
-            tokenizer,
-            gen_cfg.reasoning_budget,
-            gen_cfg.enable_thinking,
-            self.engine.config.vocab_size,
-        )?;
 
         let retained = self.restore_cross_turn_prefix(slot_id, &plan)?;
 
@@ -369,13 +301,14 @@ impl MetalQwen35State {
         // The session borrows the state for the whole run and tears the
         // sampling route down when it drops, before the commit below.
         let eos_token_id = self.engine.config.eos_token_id;
+        let environment = SamplingRouteEnvironment::current();
         let (run, turn_checkpoint) = {
             let mut session = QwenMetalSession::over_restored_state(
                 self,
                 gen_plan,
                 plan.suffix_start,
                 gen_cfg,
-                SamplingRouteEnvironment::current(),
+                environment,
             )?
             .with_turn_checkpoint_at(turn_checkpoint_at);
             let run = run_prefix_cache_streaming(
@@ -402,7 +335,14 @@ impl MetalQwen35State {
                 if silent_step && let Some(&last_pushed_id) = run.output.token_ids.last() {
                     let seq_len = self.session.kv_cache.seq_len;
                     if seq_len < self.session.kv_cache.max_cache_len {
-                        self.forward_step_decode(last_pushed_id, seq_len)?;
+                        let emit_head = self.silent_step_needs_head(environment);
+                        self.forward_step_mrope(
+                            last_pushed_id,
+                            seq_len,
+                            None,
+                            emit_head,
+                            crate::forward::signpost::Scope::Decode,
+                        )?;
                     }
                 }
                 let represented_len = self.session.kv_cache.seq_len;

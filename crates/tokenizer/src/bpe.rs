@@ -5,7 +5,7 @@
 //! and `tokenizer.json` / `vocab.json` + `merges.txt` loading.
 
 use crate::common::{
-    JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
+    JsonValue, TokenCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
     json_path, known_special_id, pad_ids, parse_added_token_ids, parse_added_tokens, parse_json,
     parse_post_processor_flags, parse_rendered_added_tokens, parse_typed_json,
     push_eos_preserving_limit, vocab_txt_to_map,
@@ -114,7 +114,7 @@ struct BpeInner {
     /// `merges.txt` lists a pair starting with `#`. Such pairs were once read as comments, so the
     /// embedding identity reports them.
     hash_merges: bool,
-    cache: ThreadSafeLruCache<String, Vec<u32>>,
+    cache: TokenCache,
     newline_boundary: OnceLock<Arc<[bool]>>,
 }
 
@@ -527,7 +527,7 @@ impl BpeTokenizer {
             pre_tokenize_mode: PreTokenizeMode::Gpt4Regex,
             nfc: false,
             hash_merges: false,
-            cache: ThreadSafeLruCache::new(cache_capacity),
+            cache: TokenCache::new(cache_capacity),
             newline_boundary: OnceLock::new(),
         };
 
@@ -1111,7 +1111,7 @@ impl BpeTokenizer {
                 scratch.ids.push(id);
                 continue;
             }
-            if let Some(cached) = self.inner.cache.get(&piece) {
+            if let Some(cached) = self.inner.cache.get_borrowed(piece.as_str()) {
                 scratch.ids.extend(cached.iter().copied());
                 continue;
             }
@@ -1119,7 +1119,9 @@ impl BpeTokenizer {
             scratch.word_ids.clear();
             let encoded = encoded.unwrap_or_else(|| self.byte_encode(&piece));
             self.encode_piece_to_ids(&encoded, &mut scratch.word_ids);
-            self.inner.cache.insert(piece, scratch.word_ids.clone());
+            self.inner
+                .cache
+                .insert(piece.into(), scratch.word_ids.clone());
             scratch.ids.extend(scratch.word_ids.iter().copied());
         }
     }

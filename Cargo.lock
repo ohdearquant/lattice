@@ -1121,7 +1121,6 @@ dependencies = [
  "paste",
  "pulp",
  "raw-cpuid",
- "rayon",
  "seq-macro",
  "sysctl",
 ]
@@ -1140,7 +1139,6 @@ dependencies = [
  "num-traits",
  "paste",
  "raw-cpuid",
- "rayon",
  "seq-macro",
 ]
 
@@ -1842,6 +1840,7 @@ dependencies = [
  "lattice-model-io",
  "lattice-tokenizer",
  "lattice-weights",
+ "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1931,6 +1930,16 @@ dependencies = [
  "tempfile",
  "tracing",
  "ureq",
+]
+
+[[package]]
+name = "lattice-model-muse-glimmer"
+version = "0.21.0"
+dependencies = [
+ "lattice-inference-core",
+ "lattice-weights",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

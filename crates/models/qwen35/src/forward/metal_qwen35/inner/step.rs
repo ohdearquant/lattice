@@ -228,17 +228,9 @@ impl MetalQwen35State {
         let cfg = self.engine.config.clone();
         let hidden = cfg.hidden_size;
 
-        // A caller that wants pre-final hidden capture (MTP) still needs the
-        // terminal RMSNorm dispatched even if it passed `emit_head=false`
-        // (only the multimodal prefill loop does today, and never with MTP
-        // active) — this keeps the flag safe by construction rather than by
-        // caller discipline. `mtp_active` is this request's own commitment
-        // to the MTP path (set by `generate()`'s `use_mtp`, cleared by
-        // `reset_state()`), not `self.session.mtp.is_some()`: the latter
-        // reports only that the checkpoint carries MTP weights, which stays
-        // true even when this request runs with `enable_mtp: Some(false)`
-        // (#1336 round 2 — that combination must still honor
-        // `emit_head=false` for the multimodal prefill loop).
+        // Multimodal prefill may skip the head with idle MTP weights (#1336).
+        // A silent history update also protects the cached hidden row before
+        // reaching this point, even when the caller disabled MTP.
         let run_head = emit_head || capture_hidden || self.session.mtp_active;
 
         // Build the single-token M-RoPE cos/sin buffers once for this step (all
@@ -627,22 +619,7 @@ impl MetalQwen35State {
                 self.session.compact_result = candidates;
                 vec![]
             } else {
-                if self.path_proof_enabled {
-                    self.path_proof
-                        .decode_full_vocab_logit_readback
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.path_proof
-                        .decode_full_vocab_logit_readback_bytes
-                        .fetch_add(
-                            (cfg.vocab_size * std::mem::size_of::<f32>()) as u64,
-                            Ordering::Relaxed,
-                        );
-                }
-                let _signpost_host_read = crate::forward::signpost::interval_in(
-                    signpost_scope,
-                    crate::forward::signpost::Label::DecodeHostScalarRead,
-                );
-                unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+                self.copy_decode_logits(signpost_scope)
             };
             self.session.kv_cache.seq_len += 1;
 
@@ -869,24 +846,7 @@ impl MetalQwen35State {
             self.session.compact_result = candidates;
             vec![] // generate loop reads compact_result, not these logits
         } else {
-            // Full path: read vocab_size f32 logits back to host.
-            // SAFETY: GPU completed, buffer is StorageModeShared.
-            if self.path_proof_enabled {
-                self.path_proof
-                    .decode_full_vocab_logit_readback
-                    .fetch_add(1, Ordering::Relaxed);
-                self.path_proof
-                    .decode_full_vocab_logit_readback_bytes
-                    .fetch_add(
-                        (cfg.vocab_size * std::mem::size_of::<f32>()) as u64,
-                        Ordering::Relaxed,
-                    );
-            }
-            let _signpost_host_read = crate::forward::signpost::interval_in(
-                signpost_scope,
-                crate::forward::signpost::Label::DecodeHostScalarRead,
-            );
-            unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+            self.copy_decode_logits(signpost_scope)
         };
         self.session.kv_cache.seq_len += 1;
 
@@ -1405,19 +1365,47 @@ impl MetalQwen35State {
         .map(|step| step.logits)
     }
 
-    /// Zero-copy greedy argmax: run forward pass then scan GPU shared buffer
-    /// directly for the argmax token ID, avoiding 993KB allocation+copy.
-    pub(crate) fn forward_step_greedy_argmax(
+    /// Materialize a completed dense row, counting the transfer once.
+    pub(crate) fn copy_decode_logits(
+        &self,
+        signpost_scope: crate::forward::signpost::Scope,
+    ) -> Vec<f32> {
+        let cfg = &self.engine.config;
+        if self.path_proof_enabled {
+            self.path_proof
+                .decode_full_vocab_logit_readback
+                .fetch_add(1, Ordering::Relaxed);
+            self.path_proof
+                .decode_full_vocab_logit_readback_bytes
+                .fetch_add(
+                    (cfg.vocab_size * std::mem::size_of::<f32>()) as u64,
+                    Ordering::Relaxed,
+                );
+        }
+        let _signpost_host_read = crate::forward::signpost::interval_in(
+            signpost_scope,
+            crate::forward::signpost::Label::DecodeHostScalarRead,
+        );
+        // SAFETY: The head has completed and the shared buffer has one f32 per token.
+        unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+    }
+
+    /// Leave the full row in shared storage until the prefix session selects.
+    pub(crate) fn forward_step_deferred(
         &mut self,
         token_id: u32,
         position: usize,
-    ) -> CommandResult<u32> {
-        let vocab_size = self.engine.config.vocab_size;
-        // Binding (not discarding) the returned guard keeps `decode.step`
-        // alive through the host-read/argmax scan below, matching its
-        // documented span (through logits/top-k readback) — the scan is
-        // logically part of this step, not a separate one.
-        let _step_guard = self.forward_step_inner_impl(
+    ) -> CommandResult<crate::forward::signpost::Interval> {
+        self.cross_turn_prefix_cache.clear();
+        self.shared_logits_step(token_id, position)
+    }
+
+    fn shared_logits_step(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<crate::forward::signpost::Interval> {
+        self.forward_step_inner_impl(
             token_id,
             position,
             false,
@@ -1427,22 +1415,56 @@ impl MetalQwen35State {
             None,
             None,
             crate::forward::signpost::Scope::Decode,
-        )?;
+        )
+        .map(|step| step._signpost_step)
+    }
 
-        // Fused host read + greedy sample: this scan both reads the
-        // shared logits buffer off the GPU and picks the argmax token in
-        // the same pass (the whole point of the zero-copy path), so it
-        // carries both signpost labels for the span it covers.
+    #[cfg(test)]
+    pub(crate) fn expect_failed_decode<T>(
+        site: &'static str,
+        decode: impl FnOnce() -> CommandResult<T>,
+    ) {
+        let fault = crate::forward::metal_command::fault::Injection::at(site, 1);
+        let Err(error) = decode() else {
+            panic!("failed {site} yielded a decode result");
+        };
+        fault.check(0);
+        assert!(error.to_string().contains(site), "{site}: {error}");
+    }
+
+    /// The comparison address comes directly from the live Metal allocation.
+    #[cfg(test)]
+    pub(crate) fn decode_logits_address(&self) -> usize {
+        self.session.activations.logits.contents().addr()
+    }
+
+    /// Borrow the most recently completed full row only for this host operation.
+    pub(crate) fn with_decode_logits<T>(&mut self, read: impl FnOnce(&[f32]) -> T) -> T {
         let _signpost_host_read = crate::forward::signpost::interval(
             crate::forward::signpost::Label::DecodeHostScalarRead,
         );
-        let _signpost_sample =
-            crate::forward::signpost::interval(crate::forward::signpost::Label::DecodeSample);
-        let ptr = self.session.activations.logits.contents().cast::<f32>();
-        // SAFETY: The completed full-logit step wrote vocab_size f32 values to
-        // this shared buffer. No GPU write overlaps the borrowed scan.
-        let logits = unsafe { std::slice::from_raw_parts(ptr, vocab_size) };
-        Ok(crate::sampling::argmax_f32_first_wins(logits))
+        let buf = &self.session.activations.logits;
+        let len = self.engine.config.vocab_size;
+        // SAFETY: The shared f32 allocation holds vocab_size elements. Both
+        // submission paths wait for the head before returning. Exclusive state
+        // access prevents another GPU write and the slice cannot leave read.
+        let logits = unsafe { std::slice::from_raw_parts(buf.contents().cast::<f32>(), len) };
+        read(logits)
+    }
+
+    /// Zero-copy greedy argmax over the completed GPU buffer.
+    pub(crate) fn forward_step_greedy_argmax(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<u32> {
+        // Keep decode.step alive through the joint host-read and sample scan.
+        let _step_guard = self.shared_logits_step(token_id, position)?;
+        Ok(self.with_decode_logits(|logits| {
+            let _signpost_sample =
+                crate::forward::signpost::interval(crate::forward::signpost::Label::DecodeSample);
+            crate::sampling::argmax_f32_first_wins(logits)
+        }))
     }
 
     // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This

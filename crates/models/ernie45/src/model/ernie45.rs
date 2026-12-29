@@ -1,36 +1,20 @@
-//! ERNIE-4.5 dense text decoder (PaddleOCR-VL family): CPU f32 reference
-//! forward.
+//! PaddleOCR-VL's ERNIE-4.5 dense text decoder, CPU f32 reference.
 //!
-//! The supported layout is PaddleOCR-VL's ERNIE-4.5 text decoder at revision
-//! `c5630abae1d940eafe0697512a0325494b02ab42`; the loader is fail-closed on
-//! any other tensor layout.
+//! The loader requires the tensor layout of revision `c5630abae1d940eafe0697512a0325494b02ab42`.
+//! The text component of `PaddleOCRVLForConditionalGeneration` (`Ernie4_5ForCausalLM`) has
+//! 18 pre-norm layers, a SiLU gate/up/down MLP, RMSNorm (`w * x * rsqrt(mean(x^2) + eps)`)
+//! and an untied `lm_head`. Its GQA projects Q from 1024 to 2048, K/V from 1024 to 256
+//! and the output from 2048 to 1024, so `num_heads * head_dim != hidden_size`.
 //!
-//! Scope is the language-model slice of `PaddleOCRVLForConditionalGeneration`
-//! (`Ernie4_5ForCausalLM` in the checkpoint's own modeling source): 18-layer
-//! pre-norm dense decoder, GQA with expanded heads (`num_heads * head_dim !=
-//! hidden_size`: q 1024->2048, k/v 1024->256, o 2048->1024), SiLU gate/up/down
-//! MLP, RMSNorm (`w * x * rsqrt(mean(x^2) + eps)`), untied `lm_head`. No
-//! sampling here — this module exists to be held against the HF reference
-//! activations captured in
-//! `tests/fixtures/paddleocr_vl/decoder/decoder_goldens.json`, with greedy
-//! generation built on top of the verified forward: the uncached entry
-//! points re-run the whole sequence per step (the differential reference),
-//! and the caller-owned [`Ernie45KvCache`] prefills once, then steps one
-//! token at a time.
+//! The HF forward reference is in `tests/fixtures/paddleocr_vl/decoder/decoder_goldens.json`.
+//! Greedy generation uses no sampling. The uncached reference reruns the entire sequence
+//! each step. The caller's [`Ernie45KvCache`] prefills once and advances one token at a time.
 //!
-//! RoPE: the reference applies Qwen2-VL-style multimodal-section RoPE
-//! (`apply_multimodal_rotary_pos_emb`, `mrope_section` doubled and chunks
-//! gathered per position row `i % 3`) with **stride-half** `rotate_half`
-//! pairing. Every rotary lane `i` in the half dimension reads the cos/sin of
-//! its token's position on row `i % 3` (`t`, `h`, `w`); the sections are
-//! doubled to cover both halves of the stride-half layout. For text-only
-//! input the reference model derives all three position rows from the same
-//! `arange`, which makes the section gather a no-op: every lane reads
-//! identical angles, so the result is bit-identical to plain 1-D neox RoPE
-//! at `rope_theta` (unit-tested). The sectioned form becomes load-bearing
-//! for the vision slice: `forward_embeds_trace` accepts pre-built
-//! embeddings (with the vision projector rows spliced in) and per-token
-//! 3-row positions from `paddleocr_vl::rope_index`.
+//! `apply_multimodal_rotary_pos_emb` repeats `mrope_section` as in Qwen2-VL for the stride-half
+//! pairs in `rotate_half`. All lanes in section `i` use row `i % 3` (time, height, width).
+//! Text repeats one `arange` across rows, matching 1-D NeoX RoPE at `rope_theta` bit for bit.
+//! For vision, `forward_embeds_trace` takes embeddings with projected image rows and each
+//! token's three positions from `paddleocr_vl::rope_index`.
 
 use std::path::Path;
 
@@ -2183,43 +2167,60 @@ mod tests {
         (cfg, model)
     }
 
-    /// The load-bearing equivalence check: `forward_embeds_last_logits`
-    /// must equal the last `vocab_size` values of `forward_embeds_trace`'s
-    /// logits bit-for-bit (same arithmetic, same order), at `s == 1`.
     #[test]
     fn forward_embeds_last_logits_matches_trace_last_row_s1() {
-        let (cfg, model) = equiv_model();
-        let s = 1usize;
-        let embeds = pseudo_random_vec(s * cfg.hidden_size, 111);
-        let positions: Vec<[u32; 3]> = (0..s as u32).map(|i| [i, i, i]).collect();
-        let trace = model.forward_embeds_trace(&embeds, &positions).unwrap();
-        let last = model
-            .forward_embeds_last_logits(&embeds, &positions)
-            .unwrap();
-        let vocab = cfg.vocab_size;
-        assert_eq!(&last[..], &trace.logits[(s - 1) * vocab..][..vocab]);
+        check_last_logits(1, 111);
     }
 
-    /// Same equivalence check at a multi-row sequence length, so a mutation
-    /// that reads the wrong row (e.g. row 0 instead of row `s - 1`) is
-    /// actually distinguishable — at `s == 1` row 0 and row `s - 1` are the
-    /// same row.
+    // At least two rows are needed to distinguish the first from the last.
     #[test]
     #[cfg_attr(
         all(feature = "x86-gemm", target_arch = "x86_64", not(target_os = "macos")),
         ignore = "x86-gemm runs multi-row products through gemm and single rows through the existing kernel, so they agree to about 1e-7, not bit for bit"
     )]
     fn forward_embeds_last_logits_matches_trace_last_row_s5() {
+        check_last_logits(5, 222);
+    }
+
+    fn check_last_logits(s: usize, seed: u64) {
         let (cfg, model) = equiv_model();
-        let s = 5usize;
-        let embeds = pseudo_random_vec(s * cfg.hidden_size, 222);
+        let (h, vocab) = (cfg.hidden_size, cfg.vocab_size);
+        let embeds = pseudo_random_vec(s * h, seed);
         let positions: Vec<[u32; 3]> = (0..s as u32).map(|i| [i, i, i]).collect();
         let trace = model.forward_embeds_trace(&embeds, &positions).unwrap();
         let last = model
             .forward_embeds_last_logits(&embeds, &positions)
             .unwrap();
-        let vocab = cfg.vocab_size;
-        assert_eq!(&last[..], &trace.logits[(s - 1) * vocab..][..vocab]);
+        if s == 1
+            || !cfg!(all(
+                target_arch = "aarch64",
+                feature = "aarch64-gemm",
+                not(target_os = "macos")
+            ))
+        {
+            assert_eq!(&last[..], &trace.logits[(s - 1) * vocab..][..vocab]);
+            return;
+        }
+        // Replay the projection one row at a time to isolate kernel drift from row selection.
+        let greedy = |v: &[f32]| (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j]));
+        let mut replay = vec![f32::NAN; vocab];
+        let mut max_diff = 0.0_f32;
+        for i in 0..s {
+            let hidden = &trace.final_norm[i * h..][..h];
+            let row = &trace.logits[i * vocab..][..vocab];
+            matmul_bt(hidden, &model.weights.lm_head, &mut replay, 1, h, vocab);
+            for (&x, &y) in replay.iter().zip(row) {
+                assert!(x.is_finite() && y.is_finite());
+                max_diff = max_diff.max((x - y).abs());
+            }
+            assert_eq!(greedy(&replay), greedy(row), "row {i}");
+        }
+        assert!(max_diff <= 1e-5, "largest difference {max_diff:e}");
+        assert!(
+            last.iter()
+                .map(|x| x.to_bits())
+                .eq(replay.iter().map(|x| x.to_bits()))
+        );
     }
 
     #[test]

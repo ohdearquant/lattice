@@ -456,7 +456,7 @@ fn long_prefill_agrees_across_the_attention_kernels() {
         assert_eq!(block(&states[1], 512, 1_024), None);
         let logits = states.each_mut().map(|state| state.forward_prefill(&ids));
         let gap = finite_vocab_gap(&logits[0], &logits[1], cfg.vocab_size).expect("finite logits");
-        let size = logits[1].iter().fold(0.0_f32, |max, x| max.max(x.abs()));
+        let size = finite_max_abs(&logits[1]);
         eprintln!("LONG_PREFILL kv_f16={kv_f16} gap={gap:.3e} size={size:.3e}");
         assert!(gap <= 1e-5 * size, "logits differ by {gap} of {size}");
     }

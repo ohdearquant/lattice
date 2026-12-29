@@ -340,6 +340,24 @@ fn test_tokenizer_from_json_str_refuses_deep_nesting_on_a_default_stack() {
 }
 
 #[test]
+fn token_cache_reuses_the_map_key_on_hits_and_replacements() {
+    let cache = TokenCache::new(8);
+    let text = "λ".repeat(8_192);
+    let first: Arc<str> = Arc::from(text.as_str());
+    let old = cache.insert(first.clone(), vec![1]);
+    let replacement: Arc<str> = Arc::from(text.as_str());
+    assert!(!Arc::ptr_eq(&first, &replacement));
+    assert_eq!(cache.get(&replacement).unwrap().as_slice(), [1]);
+    cache.insert(replacement, vec![2]);
+    assert_eq!(cache.get_borrowed(text.as_str()).unwrap().as_slice(), [2]);
+    assert_eq!(old.as_slice(), [1]);
+
+    let state = cache.state.lock().unwrap();
+    assert_eq!(state.order.len(), 4);
+    assert!(state.order.iter().all(|(key, _)| Arc::ptr_eq(key, &first)));
+}
+
+#[test]
 fn lru_hit_history_stays_bounded_by_configured_capacity() {
     let cache = ThreadSafeLruCache::<String, u32>::new(1);
     let key = "a".to_owned();

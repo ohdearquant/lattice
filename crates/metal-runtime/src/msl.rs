@@ -77,6 +77,10 @@ pub const GROUP_NORM: &str = include_str!("../shaders/group_norm.metal");
 /// Attention over RMS-normalized states for a single token.
 pub const STATE_MIXTURE: &str = include_str!("../shaders/state_mixture.metal");
 
+/// The f32 simdgroup-matrix GEMM `gemm_f32_sg` (`Y = X . W^T`). It compiles only under MSL 3.0
+/// or later and needs `K % 4 == 0`; callers check for the function before using it.
+pub const GEMM_F32_SG: &str = include_str!("../shaders/gemm_f32_sg.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {
