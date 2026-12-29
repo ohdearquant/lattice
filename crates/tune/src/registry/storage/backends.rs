@@ -8,6 +8,8 @@
 use super::{StorageBackend, validate_model_identity, validate_path};
 use crate::error::{Result, TuneError};
 use crate::registry::model::RegisteredModel;
+#[cfg(feature = "sqlite")]
+use crate::timestamp::unix_micros;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -454,8 +456,8 @@ impl StorageBackend for SqliteStorage {
                 model.version,
                 model.status.to_string(),
                 metadata_json,
-                model.registered_at.timestamp_micros(),
-                model.updated_at.timestamp_micros(),
+                unix_micros(model.registered_at),
+                unix_micros(model.updated_at),
                 model.registered_by,
                 model.description,
                 relative_path,

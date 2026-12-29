@@ -80,7 +80,6 @@ async-trait = "0.1"
 futures = "0.3"
 
 # Concurrency
-parking_lot = "0.12"
 rayon = "1.10"
 
 # Crypto / Hashing
@@ -93,7 +92,6 @@ rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 indexmap = "2"
 rustc-hash = "2"
 uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
 
 # Random
 rand = "0.8"

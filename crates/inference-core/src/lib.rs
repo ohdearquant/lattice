@@ -5,9 +5,12 @@
 
 mod error;
 mod routing;
+mod time;
 
 pub use error::InferenceError;
 pub use routing::routing_sigmoid;
+#[doc(hidden)]
+pub use time::rfc3339_utc;
 
 /// Encode bytes as lowercase, two-digit hex for model and cache identities.
 #[doc(hidden)]

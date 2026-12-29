@@ -12,7 +12,8 @@ use crate::registry::model::{ModelStatus, RegisteredModel};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 /// In-process index for versioned models and their stored weight artifacts.
@@ -21,7 +22,7 @@ use uuid::Uuid;
 /// indexes atomically after their required storage operation succeeds.
 pub struct ModelRegistry {
     /// Storage backend (behind Mutex for `&mut self` methods)
-    storage: parking_lot::Mutex<Box<dyn StorageBackend>>,
+    storage: Mutex<Box<dyn StorageBackend>>,
 
     /// In-memory index of registered models (lock-free reads via ArcSwap)
     models: ArcSwap<HashMap<Uuid, RegisteredModel>>,
@@ -30,17 +31,23 @@ pub struct ModelRegistry {
     name_index: ArcSwap<HashMap<String, Uuid>>,
 
     /// Serializes write operations to prevent lost updates
-    write_lock: parking_lot::Mutex<()>,
+    write_lock: Mutex<()>,
+}
+
+/// A backend that panicked does not lock later callers out: indexes are published whole, and only
+/// after the storage operation succeeded.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ModelRegistry {
     /// Create a new registry with in-memory storage
     pub fn in_memory() -> Self {
         Self {
-            storage: parking_lot::Mutex::new(Box::new(InMemoryStorage::new())),
+            storage: Mutex::new(Box::new(InMemoryStorage::new())),
             models: ArcSwap::new(Arc::new(HashMap::new())),
             name_index: ArcSwap::new(Arc::new(HashMap::new())),
-            write_lock: parking_lot::Mutex::new(()),
+            write_lock: Mutex::new(()),
         }
     }
 
@@ -48,20 +55,20 @@ impl ModelRegistry {
     pub fn with_path(path: impl Into<PathBuf>) -> Result<Self> {
         let storage = FileSystemStorage::new(path)?;
         Ok(Self {
-            storage: parking_lot::Mutex::new(Box::new(storage)),
+            storage: Mutex::new(Box::new(storage)),
             models: ArcSwap::new(Arc::new(HashMap::new())),
             name_index: ArcSwap::new(Arc::new(HashMap::new())),
-            write_lock: parking_lot::Mutex::new(()),
+            write_lock: Mutex::new(()),
         })
     }
 
     /// Create a registry with custom storage backend
     pub fn with_storage(storage: Box<dyn StorageBackend>) -> Self {
         Self {
-            storage: parking_lot::Mutex::new(storage),
+            storage: Mutex::new(storage),
             models: ArcSwap::new(Arc::new(HashMap::new())),
             name_index: ArcSwap::new(Arc::new(HashMap::new())),
-            write_lock: parking_lot::Mutex::new(()),
+            write_lock: Mutex::new(()),
         }
     }
 
@@ -75,7 +82,7 @@ impl ModelRegistry {
 
         let key = model.full_name();
 
-        let _wg = self.write_lock.lock();
+        let _wg = lock(&self.write_lock);
 
         // Check for duplicates under the write lock
         if self.name_index.load().contains_key(&key) {
@@ -86,7 +93,7 @@ impl ModelRegistry {
         }
 
         // Save weights to storage (may fail)
-        let weights_path = self.storage.lock().save(&model, weights)?;
+        let weights_path = lock(&self.storage).save(&model, weights)?;
         let weights_size = weights.len();
         let weights_hash = sha256_hash(weights);
 
@@ -116,7 +123,7 @@ impl ModelRegistry {
 
         let key = model.full_name();
 
-        let _wg = self.write_lock.lock();
+        let _wg = lock(&self.write_lock);
 
         if self.name_index.load().contains_key(&key) {
             return Err(TuneError::DuplicateModel {
@@ -142,7 +149,7 @@ impl ModelRegistry {
 
     /// Update model status
     pub fn update_status(&self, id: &Uuid, status: ModelStatus) -> Result<()> {
-        let _wg = self.write_lock.lock();
+        let _wg = lock(&self.write_lock);
 
         let current = self.models.load();
         let mut new_models = (**current).clone();
@@ -155,7 +162,7 @@ impl ModelRegistry {
             })?;
 
         model.status = status;
-        model.updated_at = chrono::Utc::now();
+        model.updated_at = SystemTime::now();
 
         self.models.store(Arc::new(new_models));
         Ok(())
@@ -163,7 +170,7 @@ impl ModelRegistry {
 
     /// Promote a model to production (demote current production)
     pub fn promote_to_production(&self, id: &Uuid) -> Result<()> {
-        let _wg = self.write_lock.lock();
+        let _wg = lock(&self.write_lock);
 
         let current = self.models.load();
         let mut new_models = (**current).clone();
@@ -177,7 +184,7 @@ impl ModelRegistry {
             .name
             .clone();
 
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
 
         // Demote current production models
         let current_production: Vec<Uuid> = new_models
@@ -205,7 +212,7 @@ impl ModelRegistry {
 
     /// Delete a model
     pub fn delete(&self, id: &Uuid) -> Result<()> {
-        let _wg = self.write_lock.lock();
+        let _wg = lock(&self.write_lock);
 
         let current_models = self.models.load();
         let mut new_models = (**current_models).clone();
@@ -219,7 +226,7 @@ impl ModelRegistry {
 
         // Delete weights from storage first (may fail; if it does, indexes stay intact)
         if let Some(path) = &model.weights_path {
-            self.storage.lock().delete(path)?;
+            lock(&self.storage).delete(path)?;
         }
 
         // Update indexes only after storage succeeds
@@ -330,7 +337,7 @@ impl ModelRegistry {
             .as_ref()
             .ok_or_else(|| TuneError::Storage("No weights path".to_string()))?;
 
-        let weights = self.storage.lock().load(path)?;
+        let weights = lock(&self.storage).load(path)?;
 
         if let Some(ref expected_hash) = canonical.weights_hash {
             let actual_hash = sha256_hash(&weights);

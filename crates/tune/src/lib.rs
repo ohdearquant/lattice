@@ -27,6 +27,8 @@ pub mod lora;
 #[cfg(feature = "pretrain")]
 pub mod pretrain;
 pub mod registry;
+#[cfg(feature = "serde")]
+mod timestamp;
 pub mod train;
 #[cfg(feature = "train-backward")]
 #[doc(hidden)]
