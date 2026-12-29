@@ -1,6 +1,6 @@
 //! The layers of the encoder, for one text.
 
-use crate::kernels::{PANEL, Rows, add_and_normalize, gelu, pool, product, weigh};
+use crate::kernels::{Output, PANEL, Rows, add_and_normalize, gelu, pool, product, weigh};
 use crate::lanes::Lanes;
 
 #[derive(Clone, Copy)]
@@ -32,9 +32,14 @@ impl<'a> Weights<'a> {
     }
 }
 
-/// From one embedded row for each piece to one vector of length 1.
+/// From one embedded row for each piece to one pooled vector.
 #[inline(always)]
-pub(crate) fn layers<L: Lanes>(shape: Shape, weights: &[f32], mut hidden: Vec<f32>) -> Vec<f32> {
+pub(crate) fn layers<L: Lanes>(
+    shape: Shape,
+    weights: &[f32],
+    mut hidden: Vec<f32>,
+    output: Output,
+) -> Vec<f32> {
     let Shape { width, eps, .. } = shape;
     let count = hidden.len() / width;
     let head = width / shape.heads;
@@ -146,5 +151,5 @@ pub(crate) fn layers<L: Lanes>(shape: Shape, weights: &[f32], mut hidden: Vec<f3
         );
         normalize(&mut hidden, &change, &mut weights);
     }
-    pool::<L>(&hidden, width)
+    pool::<L>(&hidden, width, output)
 }

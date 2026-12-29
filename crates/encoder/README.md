@@ -22,8 +22,42 @@ fn main() -> Result<(), lattice_encoder::Error> {
   file before you open it: the crate finds wrong sizes, but not a changed weight.
 - **Long texts are cut** after 510 word pieces, the prefix among them. `Encoder::pieces` counts the pieces before the
   cut.
+- **Spaces at the end of a text are ignored**, as in the SentencePiece model that E5 was trained with. The published
+  `tokenizer.json` adds one piece for them when Hugging Face's `tokenizers` reads it, so the two differ for such texts.
 
-It builds on Unix systems. For other models, for downloads and for the fastest path on macOS, use
+## Stored vectors
+
+An application that keeps vectors and compares them later needs to know that every vector came from the same model.
+`StrictEncoder` is the entry for that. It opens a file only when its length, its SHA-256 and the names and prefixes
+inside it match a `Pin` that the application carries.
+
+```rust,no_run
+use lattice_encoder::{Pin, Role, Sha256, StrictEncoder, WordStorage};
+
+fn search(
+    file: std::fs::File,
+    pin: Pin<'_>,
+    sha256: impl Sha256,
+    question: &str,
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let encoder = StrictEncoder::open(file, pin, WordStorage::Snapshot, sha256)?;
+    let mut batch = encoder.embed(Role::Query, &[question], || false)?;
+    println!("{} tokens, {}", batch.rows[0].tokens, batch.identity.model);
+    Ok(batch.rows.remove(0).vector)
+}
+```
+
+- **The caller brings SHA-256** by implementing the trait `Sha256`, so this crate stays without packages.
+- **Nothing is cut.** A blank text, or one of more than 512 tokens, refuses the whole request and names its position.
+  `count` gives the number of tokens before the call, and each row says how many were read.
+- **Requests can be stopped.** The last argument of `embed` is asked before each text. A text that has started runs to its
+  end.
+- **Every batch carries an `Identity`.** Store it beside the vectors, and compare two vectors only when all its fields are
+  equal. The last step uses `f64`, so the final bits differ from those of `Encoder::encode`: do not mix the two.
+- **Word rows** stay in the file (`WordStorage::PrivateFile`, when nothing else can write to it) or are kept in memory as
+  they were hashed (`WordStorage::Snapshot`).
+
+The crate builds on Unix systems. For other models, for downloads and for the fastest path on macOS, use
 [`lattice-embed`](https://crates.io/crates/lattice-embed).
 
 What the crate promises and why is in

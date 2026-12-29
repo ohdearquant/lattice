@@ -91,6 +91,21 @@ impl Cluster {
     }
 }
 
+pub(crate) struct Pieces {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) count: usize,
+}
+
+impl Pieces {
+    fn push(&mut self, id: u32) {
+        // Exact counts can exceed the window. Their excess IDs will never be read.
+        self.count += 1;
+        if self.count <= crate::file::POSITIONS {
+            self.ids.push(id);
+        }
+    }
+}
+
 impl Tokenizer<'_> {
     /// Refuses tables that could make a text grow without a limit or a walk run without an end.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
@@ -252,7 +267,7 @@ impl Tokenizer<'_> {
         text: &str,
         most: usize,
         path: &mut Vec<u8>,
-        ids: &mut Vec<u32>,
+        ids: &mut Pieces,
     ) -> Result<(), &'static str> {
         // A boundary can be reached only from the preceding 255 bytes. The sums are f64: rounded to
         // f32, they would make the pieces of a word depend on the text before it.
@@ -301,32 +316,35 @@ impl Tokenizer<'_> {
         }
         let mut start = 0;
         let mut last_known = 0;
-        while start < bytes.len() && ids.len() <= most {
+        while start < bytes.len() && ids.count <= most {
             let end = start + usize::from(path[start]);
             let id = self.piece(&bytes[start..end]);
             if id != self.unk {
                 if last_known != start {
                     ids.push(self.piece(&bytes[last_known..start]));
                 }
-                if ids.len() <= most {
+                if ids.count <= most {
                     ids.push(id);
                 }
                 last_known = end;
             }
             start = end;
         }
-        if last_known < start && ids.len() <= most {
+        if last_known < start && ids.count <= most {
             ids.push(self.piece(&bytes[last_known..start]));
         }
         Ok(())
     }
 
-    /// The first `most` pieces of `text` between the marks for its start and its end.
-    pub(crate) fn tokenize(&self, mut text: &str, most: usize) -> Result<Vec<u32>, &'static str> {
-        let mut ids = vec![self.bos];
+    /// Count up to `most` pieces plus both marks, retaining at most one model window.
+    pub(crate) fn tokenize(&self, mut text: &str, most: usize) -> Result<Pieces, &'static str> {
+        let mut ids = Pieces {
+            ids: vec![self.bos],
+            count: 1,
+        };
         let mut normalized = String::new();
         let mut path = Vec::new();
-        while !text.is_empty() && ids.len() <= most {
+        while !text.is_empty() && ids.count <= most {
             let hit = text.char_indices().find_map(|(i, _)| {
                 self.added
                     .iter()
@@ -342,7 +360,7 @@ impl Tokenizer<'_> {
             let Some((i, n, id)) = hit else {
                 break;
             };
-            if ids.len() <= most {
+            if ids.count <= most {
                 ids.push(id);
             }
             text = &text[i + n..];
