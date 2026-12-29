@@ -53,7 +53,8 @@ make ci
 ### Documentation checks
 
 `make lint-docs` checks the format of tracked Markdown with Deno, and runs the capability-fixture,
-path and source-marker checks. The source-marker check needs ripgrep (`rg`) and fails without it.
+path and source-marker checks. It also runs `scripts/check-docs-current.py`, which fails when a model,
+crate, command or route in the code is missing from the documentation. The source-marker check needs ripgrep (`rg`) and fails without it.
 Without Deno the command runs the other checks and names the skipped ones in its last line. Set
 `LATTICE_REQUIRE_DENO=1` to fail instead of skipping, as CI does. `./scripts/lint-docs.sh --format`
 rewrites the Markdown and always needs Deno.

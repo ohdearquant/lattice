@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Argument contract tests for scripts/publish.sh.
 
-The script runs against stub `cargo`, `sleep` and package-size-check.sh
-executables that record their argv, so no test reaches the registry.
+The script runs against stub `cargo`, `sleep`, package-size-check.sh and
+check-docs-current.py executables that record their argv, so no test reaches the
+registry.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ class _PublishScriptFixture(unittest.TestCase):
         scripts.mkdir()
         shutil.copy2(SCRIPT, scripts / "publish.sh")
         _write_exec(scripts / "package-size-check.sh", _RECORDER)
+        _write_exec(scripts / "check-docs-current.py", _RECORDER)
         bin_dir = root / "bin"
         bin_dir.mkdir()
         _write_exec(bin_dir / "cargo", _RECORDER)
@@ -129,6 +131,28 @@ class PublishScriptArgs(_PublishScriptFixture):
             ],
         )
         self.assertFalse(any(c.startswith("sleep ") for c in calls), calls)
+
+    def test_documentation_is_checked_before_the_first_publish(self) -> None:
+        proc, calls = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls.count("check-docs-current.py --release"), 1, calls)
+        self.assertLess(
+            calls.index("check-docs-current.py --release"), calls.index(self._publishes(calls)[0])
+        )
+
+    def test_old_documentation_stops_the_release(self) -> None:
+        for status in (1, 2):
+            with self.subTest(status=status):
+                self.call_log.unlink(missing_ok=True)
+                _write_exec(self.script.with_name("check-docs-current.py"), f"{_RECORDER}exit {status}\n")
+                proc, calls = self._run()
+                self.assertEqual(proc.returncode, status, proc.stdout)
+                self.assertEqual(calls, ["check-docs-current.py --release"])
+
+    def test_dry_run_does_not_need_release_documentation(self) -> None:
+        proc, calls = self._run("--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(any(c.startswith("check-docs-current.py") for c in calls), calls)
 
     def test_misspelled_flag_exits_before_any_command(self) -> None:
         for arg in ("--dryrun", "-n", "--dry-run=1", "dry-run", " --dry-run"):

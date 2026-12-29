@@ -16,6 +16,7 @@ _CHECKS = [
     "lint-absolute-paths.sh:--selftest", "lint-absolute-paths.sh:",
     "lint-source-markers.sh:--selftest", "lint-source-markers.sh:",
     "lint-lora-routes.sh:--selftest", "lint-lora-routes.sh:",
+    "check-docs-current.py:",
 ]
 
 
@@ -44,7 +45,8 @@ class LintDocsModeTests(unittest.TestCase):
         self.script.write_bytes(_SCRIPT.read_bytes())
         self.script.chmod(0o755)
         for name in ("check-capability-matrix.sh", "lint-absolute-paths.sh",
-                     "lint-source-markers.sh", "lint-lora-routes.sh"):
+                     "lint-source-markers.sh", "lint-lora-routes.sh",
+                     "check-docs-current.py"):
             check = scripts / name
             check.write_text(
                 f'#!/bin/sh\nprintf "{name}:%s\\n" "${{1:-}}" >>"$CHECK_LOG"\n'

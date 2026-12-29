@@ -83,6 +83,14 @@ publish_crate() {
     done
 }
 
+# A published version is immutable, so its documentation has to be right first. A
+# dry run uploads nothing and is also used between releases, when the version and
+# the documentation may differ.
+if [ -z "$FLAG" ]; then
+    echo "--- Pre-publish: documentation against the code being released ---"
+    "$(dirname "$0")/check-docs-current.py" --release
+fi
+
 # Every tier below uploads an archive the registry will reject outright if it
 # exceeds 10 MiB, and a rejection in tier 2 leaves tier 1 already published and
 # immutable. `cargo publish --dry-run` does not cover this: it can only validate
