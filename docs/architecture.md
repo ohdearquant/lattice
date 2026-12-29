@@ -1,57 +1,98 @@
 # Architecture
 
-Lattice is a pure Rust inference engine for transformer-based embedding models. It has no ONNX
-dependency, no Python runtime, and no C++ FFI. All compute paths — matmul, attention, tokenization,
+Lattice is a pure Rust inference engine for transformer models. It has no ONNX dependency, no
+Python runtime, and no C++ FFI. All compute paths — matmul, attention, tokenization,
 optimal transport — are written in Rust with hand-written SIMD kernels.
 
-## Crate Dependency Graph
+## Crates
 
-```
-lattice-inference-core  (standalone — shared InferenceError)
-lattice-fann        (standalone — fast tiny neural nets, <5ms inference)
-lattice-encoder     (standalone — multilingual-e5-small on the CPU, no dependencies)
-lattice-transport   (standalone — optimal transport math, Sinkhorn-Knopp)
-       │
-       ▼
-lattice-tokenizer   ←── lattice-inference-core   (WordPiece, SentencePiece, BPE tokenizers)
-lattice-grammar     ←── lattice-inference-core   (JSON Schema, GBNF, constrained decoding)
-lattice-weights     ←── lattice-inference-core   (weight storage, model-directory format detection)
-lattice-metal-runtime ←── lattice-inference-core (shared Metal helpers, macOS + `metal-gpu`)
-lattice-compute     ←── lattice-inference-core   (host-side RoPE tables and KV caches)
-lattice-model-io    ←── lattice-inference-core   (model cache, checksum-verified downloads, env switches)
-lattice-arch        ←── lattice-inference-core
-                    ←── lattice-grammar         (generation types, sampling, decode policy)
-                    ←── lattice-weights         (Qwen3.5, Gemma 4, EmbeddingGemma 2, BitNet configs)
-lattice-quant       ←── lattice-inference-core
-                    ←── lattice-weights
-                    ←── lattice-arch            (Q4 manifests, Hadamard rotations, QuaRot conversion)
-lattice-inference   ←── lattice-inference-core
-                    ←── lattice-tokenizer
-                    ←── lattice-grammar
-                    ←── lattice-weights
-                    ←── lattice-quant
-                    ←── lattice-arch
-                    ←── lattice-compute
-                    ←── lattice-model-io
-                    ←── lattice-metal-runtime (optional, `metal-gpu` feature)
-                    ←── lattice-fann (optional, `mixture` or `metal-gpu` feature)
-                                     (transformer forward pass, weights)
-       │
-       ▼
-lattice-embed   ←── lattice-inference   (embedding service, SIMD distance ops)
-lattice-tune    ←── lattice-fann
-                ←── lattice-inference (optional, `inference-hook` or `train-backward`)
-                                        (training, LoRA, knowledge distillation)
+The workspace has 31 crates. "Published" means the crate is on crates.io.
+
+### Start here
+
+| Crate                                       | What it holds                                                                              | Published |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------ | --------- |
+| [`lattice-embed`](../crates/embed/)         | Embedding service: model list, `NativeEmbeddingService`, cache, re-embedding and migration | yes       |
+| [`lattice-serve`](../crates/serve/)         | The `lattice` command and the HTTP servers                                                 | yes       |
+| [`lattice-inference`](../crates/inference/) | One facade over the model crates and the lower crates, for code that uses several of them  | yes       |
+| [`lattice-tune`](../crates/tune/)           | Training: LoRA adapters, datasets, distillation pipeline, model registry                   | yes       |
+
+### Models
+
+| Crate                                                                | What it holds                                                   | Published |
+| -------------------------------------------------------------------- | --------------------------------------------------------------- | --------- |
+| [`lattice-model-bert`](../crates/models/bert/)                       | BERT-family encoders and cross-encoder rerankers on the CPU     | yes       |
+| [`lattice-model-qwen3-embedding`](../crates/models/qwen3-embedding/) | Qwen3-Embedding 0.6B and 4B                                     | yes       |
+| [`lattice-model-embeddinggemma2`](../crates/models/embeddinggemma2/) | EmbeddingGemma 2 for text and images                            | yes       |
+| [`lattice-model-qwen35`](../crates/models/qwen35/)                   | Qwen3.5 and Qwen3.6 generation, vision and LoRA                 | yes       |
+| [`lattice-model-gemma4`](../crates/models/gemma4/)                   | Gemma 4 E2B text generation on the CPU                          | yes       |
+| [`lattice-model-inkling2`](../crates/models/inkling2/)               | Inkling 2 looped mixture of experts                             | yes       |
+| [`lattice-model-qwen4`](../crates/models/qwen4/)                     | Qwen4 mixture of experts                                        | no        |
+| [`lattice-model-nemotron-h`](../crates/models/nemotron-h/)           | Nemotron-H hybrid of Mamba-2, attention and experts             | no        |
+| [`lattice-model-muse-glimmer`](../crates/models/muse-glimmer/)       | Muse Glimmer checkpoint layout and CPU reference decoder        | no        |
+| [`lattice-model-ernie45`](../crates/models/ernie45/)                 | ERNIE-4.5 decoder and PaddleOCR-VL                              | yes       |
+| [`lattice-forecast`](../crates/forecast/)                            | Chronos-2, Toto 2.0 and Reverso time-series forecasting         | yes       |
+| [`lattice-encoder`](../crates/encoder/)                              | multilingual-e5-small on the CPU with only the standard library | no        |
+
+### Building blocks
+
+| Crate                                                 | What it holds                                                                                 | Published |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------- | --------- |
+| [`lattice-arch`](../crates/arch/)                     | Model interface: generation types, sampling, decode rules and validated `config.json` parsing | yes       |
+| [`lattice-compute`](../crates/compute/)               | CPU kernels, attention, position tables, KV caches and LoRA hooks                             | yes       |
+| [`lattice-weights`](../crates/weights/)               | Safetensors loading, f32, f16, Q3, Q4 and Q8 storage, model-directory detection               | yes       |
+| [`lattice-quant`](../crates/quant/)                   | Q4 manifests, Hadamard rotations and QuaRot conversion                                        | yes       |
+| [`lattice-tokenizer`](../crates/tokenizer/)           | WordPiece, SentencePiece, byte-level BPE and Gemma BPE                                        | yes       |
+| [`lattice-grammar`](../crates/grammar/)               | JSON Schema and GBNF constrained decoding                                                     | yes       |
+| [`lattice-model-io`](../crates/model-io/)             | Model cache, verified downloads and environment switches                                      | yes       |
+| [`lattice-metal-runtime`](../crates/metal-runtime/)   | Shared Metal buffers, command encoding and pipelines                                          | yes       |
+| [`lattice-inference-core`](../crates/inference-core/) | Shared error type                                                                             | yes       |
+| [`lattice-router`](../crates/router/)                 | Choice of a LoRA adapter for each request                                                     | yes       |
+| [`lattice-backward`](../crates/backward/)             | Gradients for LoRA training                                                                   | yes       |
+| [`lattice-lora`](../crates/lora/)                     | LoRA adapter description and checks                                                           | yes       |
+
+### Usable on their own
+
+| Crate                                       | What it holds                                                         | Published |
+| ------------------------------------------- | --------------------------------------------------------------------- | --------- |
+| [`lattice-simd`](../crates/simd/)           | Vector math: dot, cosine, distances, normalization, quantized vectors | yes       |
+| [`lattice-fann`](../crates/fann/)           | Small neural networks for classifiers and gates                       | yes       |
+| [`lattice-transport`](../crates/transport/) | Optimal transport: Sinkhorn, barycenters, drift detection             | yes       |
+
+## Dependencies
+
+Arrows point from a crate to what it uses, and dashed arrows need a feature. The diagram shows the
+main dependencies, not every one.
+
+```mermaid
+flowchart TD
+    Serve[lattice-serve] --> Inference[lattice-inference]
+    Serve --> Models
+    Tune[lattice-tune] --> Fann[lattice-fann]
+    Tune -.->|inference-hook or train-backward| Inference
+    Inference --> Models[model crates]
+    Inference --> Forecast[lattice-forecast]
+    Inference --> Router[lattice-router]
+    Embed[lattice-embed] --> Models
+    Embed --> Simd[lattice-simd]
+    Models --> Compute[lattice-compute]
+    Models -->|Qwen3.5| Quant[lattice-quant]
+    Models -.->|metal-gpu| MetalRuntime[lattice-metal-runtime]
+    Compute --> Arch[lattice-arch]
+    Quant --> Arch
+    Arch --> Grammar[lattice-grammar]
+    Arch --> Weights[lattice-weights]
+    Compute --> Tokenizer[lattice-tokenizer]
+    Compute --> Lora[lattice-lora]
+    Grammar --> Core[lattice-inference-core]
+    Weights --> Core
+    Tokenizer --> Core
+    MetalRuntime --> Core
 ```
 
-The leaf crates (`encoder`, `inference-core`, `lora`, `simd`, `transport`) have no intra-workspace
-dependencies and can be used standalone. `tokenizer`, `grammar`, `weights` and `model-io` each depend
-only on `inference-core` at runtime; grammar uses tokenizer in tests. `arch`
-depends on `inference-core` and `weights`; `quant` depends on those two and on `arch`; `compute` depends on `inference-core`, `tokenizer`, `weights` and `arch`. `inference` depends on all eight unconditionally (plus
-`fann` under the optional `mixture` or `metal-gpu` features), re-exporting tokenizer,
-grammar, weight, model-format, quantization primitive, model configuration, compute, model-file and error items at their original
-paths. `metal-runtime` depends only on `inference-core` internally; the facade enables
-it under `metal-gpu`. Consumer crates (`embed`, `tune`) compose them.
+The crates `encoder`, `inference-core`, `lora`, `simd` and `transport` use no other crate of the
+workspace. A crate never depends on one above it in the diagram. The exact list for one crate is in
+its `Cargo.toml` and in the generated part of its README.
 
 ## Design Philosophy
 
@@ -59,13 +100,14 @@ it under `metal-gpu`. Consumer crates (`embed`, `tune`) compose them.
 pinning, and build surface. Lattice owns its entire compute graph from weight loading to
 final pooling, which keeps builds reproducible and portable.
 
-**SIMD-first.** Hot paths dispatch at runtime to AVX2, AVX-512 (nightly), or NEON. SIMD
-intrinsics are the only reason `unsafe` exists in this codebase; every unsafe block is a
-direct intrinsic call in a SIMD kernel.
+**SIMD-first.** Hot paths dispatch at runtime to AVX2, AVX-512, or NEON. `unsafe`
+is used for SIMD intrinsics, memory mapping, aligned allocation, system calls and Metal.
+[safety.md](safety.md) describes the rules.
 
 **Safetensors native.** Model weights are loaded from HuggingFace safetensors format via
-memory-mapped files. No conversion step. No custom format. The one exception is
-`lattice-encoder`, which reads a converted file because it has no JSON parser.
+memory-mapped files, and an unquantized model needs no conversion. The 4-bit and 8-bit formats are
+written by Lattice's own converters, and `lattice-encoder` reads its own converted file because it
+has no JSON parser.
 
 **Async at the service layer only.** `lattice-inference` and `lattice-fann` are synchronous.
 Async lives in `lattice-embed`'s service layer where I/O (model download, cache lookup)
@@ -94,7 +136,7 @@ Weight storage and conversion for f32, f16, Q3, Q4 and Q8, safetensors loading f
 single-file and sharded checkpoints, and model-directory format detection. Its only
 internal runtime dependency is `lattice-inference-core`. The facade retains the
 existing `lattice_inference::weights::...` and `lattice_inference::model_format::...`
-paths. Model loading and forward execution remain in `lattice-inference`.
+paths. Model loading and forward execution are in the model crates.
 
 ### lattice-quant
 
@@ -113,8 +155,7 @@ configuration and tensor names from arch. The facade retains every `lattice_infe
 The model interface every decoder shares: the generation request and result types
 (`GenerateConfig`, `GenerateOutput`, `TokenLogprob`, `TopLogprob`), the stop-reason
 taxonomy, sampling (`SamplingConfig`, `Sampler`), and the decode policy, stop-string
-matching and reasoning-budget arithmetic each decode loop runs. Until the model families
-move into their own crates it also holds the parsed and validated `config.json` for the
+matching and reasoning-budget arithmetic each decode loop runs. It also holds the parsed and validated `config.json` for the
 Qwen3.5 and 3.6 hybrid models, Gemma 4, EmbeddingGemma 2 and BitNet b1.58, with the
 validation bounds those parsers enforce. Its internal runtime dependencies are
 `lattice-inference-core`, `lattice-grammar` (a generation request can carry a grammar) and
@@ -127,11 +168,11 @@ bitnet_config}` paths. The deprecated generation aliases stay in
 
 ### lattice-compute
 
-Host-side compute for the forward passes. It currently holds the rotary position
-embedding tables (`RopeTable`), flat/paged KV storage and prefix sharing/cross-turn
-reuse planning. Its internal runtime dependency is `lattice-inference-core` for the
-shared error type; CPU kernels, attention, pooling and sampling move here in later
-changes. The facade retains
+Host-side compute for the forward passes. It holds the CPU kernels,
+attention, pooling, batching, audio features, rotary position tables (`RopeTable`), KV storage,
+prefix-reuse planning and LoRA hooks. Its internal runtime dependencies are
+`lattice-inference-core`, `lattice-arch`, `lattice-tokenizer`, `lattice-weights` and
+`lattice-lora`. The facade retains
 the `lattice_inference::rope::RopeTable` path.
 
 ### lattice-model-io
@@ -146,28 +187,23 @@ forwards to this crate's.
 
 ### lattice-inference
 
-The transformer kernel. Stability tier: Experimental (high churn).
+A facade over the model crates and the crates below them. Stability tier: Experimental. The code
+lives in the crates that own it, and most paths here are re-exports kept so that code written before
+the split still compiles. They will be removed at 1.0, so new code should import from the owning
+crate. [crate-split.md](crate-split.md) says where each module went.
 
-Contains two architecture paths:
+### Model crates
 
-- **BERT/BGE (encoder-only)**: bidirectional attention, mean pooling, WordPiece/BPE tokenizers.
-  Covers BGE-small/base/large, mE5-small/base, all-MiniLM, paraphrase-multilingual-MiniLM.
-- **Qwen3 (decoder-only)**: causal GQA, RoPE, RMSNorm, SwiGLU FFN, last-token pooling,
-  BPE tokenizer. Covers Qwen3-Embedding-0.6B and 4B.
-
-Modules: `model` (configs + loaders), `tokenizer`, `grammar`, `weights` and `model_format`
-(re-exports from their lower-level crates), `quant` (conversion orchestration and primitive
-re-exports), `attention`
-(standard, GQA, Flash, GDN), `forward` (CPU/NEON/Metal/WGPU backends), `pool`, `rope`,
-`kv_cache`, `lora_hook`, `download`, `speculative`, `sampling`.
-
-**Not for direct use by application code.** Consumers should go through `lattice-embed`.
+Each family under `crates/models/` owns its configuration, tensor names, loading and forward pass,
+on the CPU and, where it exists, on Metal. The shared parts come from `lattice-arch`,
+`lattice-compute`, `lattice-weights` and `lattice-metal-runtime`. [models.md](models.md) lists what
+each family can do.
 
 ### lattice-embed
 
 The public embedding service. Stability tier: Unstable (API still evolving).
 
-Wraps `lattice-inference` with:
+Wraps the embedding model crates with:
 
 - `EmbeddingService` trait (async, tokio)
 - `NativeEmbeddingService` — pure Rust inference, model loaded on first call
@@ -195,15 +231,15 @@ with momentum. Optional rayon parallelism for batch inference. Optional wgpu GPU
 
 Training infrastructure. Stability tier: Unstable.
 
-Four concerns cleanly separated:
+Six concerns, each in its own module:
 
-- `data` — `TrainingExample`, `Dataset`, `Batch`
-- `distill` — teacher model API (Claude/GPT/Gemini), `DistillationPipeline`
-- `train` — `TrainingLoop`, `Optimizer`, `LRSchedule`, `EarlyStopping`, `Checkpoint`,
-  JIT-compiled adapters, GPU trainer
-- `registry` — versioned model store, `ModelRegistry`, `RollbackController`,
-  shadow-comparison sessions
-- `lora` — `LoraAdapter`, `LoraConfig`, `LoraLayer`
+- `data`: `TrainingExample`, `Dataset`, `Batch`
+- `distill`: teacher model API (Claude/GPT/Gemini), `DistillationPipeline`
+- `lora`: `LoraAdapter`, `LoraConfig`, `LoraLayer`
+- `pretrain`: full-parameter pre-training (feature `pretrain`)
+- `registry`: versioned model store, `ModelRegistry`, `RollbackController`, shadow-comparison sessions
+- `train`: `TrainingLoop`, `Optimizer`, `LRSchedule`, `EarlyStopping`, `Checkpoint`, JIT-compiled
+  adapters, GPU trainer
 
 ### lattice-encoder
 
@@ -224,51 +260,25 @@ Implements entropy-regularized optimal transport (Sinkhorn-Knopp) in log-domain 
 numerical stability. Designed for quantifying embedding geometry drift between model versions.
 
 Modules: `sinkhorn` (balanced), `sinkhorn_log` (epsilon-scaling), `unbalanced` (KL-relaxed),
-`barycenter` (Wasserstein), `drift` (embedding drift detection), `transport_plan`, `divergence`,
+`barycenter` (Wasserstein), `drift` and `online_drift` (embedding drift detection), `transport_plan`, `divergence`,
 `cost`, `math`, `logsumexp`.
 
 Key design: log-domain throughout (never materializes the Gibbs kernel), pre-allocated
 `SinkhornWorkspace`, no BLAS/LAPACK.
 
-## Layer Diagram
-
-```
-Application
-    │
-    ▼
-lattice-embed           ← public API for embedding generation
-    │   SIMD distance ops (cosine, dot, euclidean)
-    │   LRU cache, backfill, migration
-    ▼
-lattice-inference        ← transformer forward pass
-    │   BERT/BGE encoder path (WordPiece/BPE tokenizers, mean pooling)
-    │   Qwen3 decoder path (BPE, GQA, RoPE, SwiGLU, last-token pooling)
-    │   lattice-weights: f32, f16, Q3, Q4, Q8 storage and model-format detection
-    │   lattice-quant: Q4 manifests, Hadamard transforms and rotation absorption
-    │   lattice-arch: model interface (generation, sampling) and validated configurations
-    │   lattice-compute: RoPE tables and KV caches
-    │   lattice-model-io: model cache and checksum-verified downloads
-    ▼
-CPU backends             Metal (macOS)    WGPU (cross-platform GPU)
-AVX2 / NEON kernels      Metal MSL kernels WGSL compute shaders
-
-
-lattice-fann             ← tiny model inference + training (independent)
-lattice-encoder          ← sentence encoder without outside packages (independent)
-lattice-transport        ← optimal transport math (independent)
-lattice-tune             ← training pipeline (depends on fann + inference)
-```
-
 ## When to Use Which Crate
 
-| Use case                                 | Crate                          |
-| ---------------------------------------- | ------------------------------ |
-| Generate text embeddings in an app       | `lattice-embed`                |
-| Run a tiny classifier (<5ms)             | `lattice-fann`                 |
-| Build a training loop with distillation  | `lattice-tune`                 |
-| Measure embedding distribution drift     | `lattice-transport`            |
-| Embed text without outside packages      | `lattice-encoder`              |
-| Write a new model architecture or kernel | `lattice-inference` (internal) |
+| Use case                                | Crate                          |
+| --------------------------------------- | ------------------------------ |
+| Generate text embeddings in an app      | `lattice-embed`                |
+| Run a tiny classifier (<5ms)            | `lattice-fann`                 |
+| Build a training loop with distillation | `lattice-tune`                 |
+| Measure embedding distribution drift    | `lattice-transport`            |
+| Embed text without outside packages     | `lattice-encoder`              |
+| Add a model                             | a crate under `crates/models/` |
+| Serve models over HTTP                  | `lattice-serve`                |
+| Compare or quantize vectors             | `lattice-simd`                 |
+| Forecast time series                    | `lattice-forecast`             |
 
 Which focused crate now defines each `lattice-inference` module, and what stays compatible, is in
 [crate-split.md](crate-split.md).
@@ -276,15 +286,14 @@ Which focused crate now defines each `lattice-inference` module, and what stays 
 ## Forward Pass Pipeline
 
 This section traces the canonical Qwen3.5 generation path end to end. All references are to
-`crates/inference/src/` unless a full path is given. The removed generic Qwen text-decode
+`crates/models/qwen35/src/` unless a full path is given. The removed generic Qwen text-decode
 stack is not part of the current architecture; `QwenModel::encode` remains the live Qwen3
 embedding path used by `lattice-embed`.
 
 ### Qwen3.5 Generation Path
 
-The Qwen3.5 architecture (`crate::model::qwen35`) is the sole supported text-generation
-stack. Its path is verified against `crates/inference/src/model/qwen35/` and
-`crates/inference/src/forward/`:
+This is the path of the Qwen3.5 architecture (`crate::model::qwen35`). It is verified against `crates/models/qwen35/src/model/qwen35/` and
+`crates/models/qwen35/src/forward/`:
 
 ```text
 local safetensors directory -> Qwen35Model::from_safetensors

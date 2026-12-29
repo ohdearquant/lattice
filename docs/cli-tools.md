@@ -23,6 +23,23 @@ Q4_DIR="${SCRATCH_DIR:?}/qwen3.5-0.8b-q4"
 
 In the transcripts, `<model-dir>` is the original directory and `<q4-dir>` is the new copy.
 
+## The `lattice` command
+
+| Task                          | Command                                                                |
+| ----------------------------- | ---------------------------------------------------------------------- |
+| Download or verify a model    | `lattice pull <name>`                                                  |
+| See what is in the cache      | `lattice list`, `lattice info <name>`                                  |
+| Chat                          | `lattice chat <name>` or `lattice chat --model <dir>`                  |
+| Serve over HTTP               | `lattice serve --model <dir>`                                          |
+| Make a 4-bit copy             | `lattice quantize <name> --to q4`                                      |
+| Generate offline on the CPU   | `lattice generate --model <dir> --prompt-file <file> --max-tokens <n>` |
+| Rank fixed answers on the CPU | `lattice score --model <dir> --prompt-file <file>`                     |
+| Embed one text                | `lattice embed --model <dir> --text <text>`                            |
+| Forecast time series          | `lattice forecast --model <dir> --input <file>`                        |
+| Check memory and files        | `lattice doctor --model <dir>`                                         |
+
+`generate` and `score` need `--raw` for Qwen3.5. `lattice <command> --help` has examples for each command. The rest of this page covers the standalone tools.
+
 ## Which binary do I want?
 
 | Binary               | Purpose                                                         | Platform            |
@@ -127,6 +144,7 @@ cargo build --release -p lattice-inference --bin chat_metal --features f16,metal
 | `--tokenizer-dir <DIR>` / `--tokenizer <DIR>` | model dir                                                    | Also settable via `LATTICE_TOKENIZER_DIR` env; needed when the model dir has no `tokenizer.json` of its own                           |
 | `--prompt <TEXT>`                             | none                                                         | Required for one-shot `--json` mode; ignored in REPL/`--serve` mode                                                                   |
 | `--max-tokens <N>`                            | 512                                                          |                                                                                                                                       |
+| `--max-context <N>`                           | 4096                                                         | Window for prompt and generation together, up to the model maximum                                                                    |
 | `--seed <N>`                                  | none (random)                                                |                                                                                                                                       |
 | `--temperature <F>`                           | 0.7                                                          |                                                                                                                                       |
 | `--top-k <N>`                                 | 50                                                           |                                                                                                                                       |

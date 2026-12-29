@@ -3,8 +3,8 @@
 Companion doc to [ADR-082](adr/ADR-082-gemma4-e2b-support.md), which defines the ten-stage
 goldens-first ladder for native Gemma 4 E2B support (text, vision, audio). This page covers only
 Stage 0: what's committed to the repo as a fixture, how it was produced, and where the actual
-multi-gigabyte checkpoint weights are expected to live once later stages need them. No lattice
-engine code for this model family exists yet — see ADR-082 for the full ladder and evidence.
+multi-gigabyte checkpoint weights are expected to live. Text generation on the CPU has since shipped
+in `lattice-model-gemma4`, see [models.md](models.md#gemma-4-e2b); vision and audio have not.
 
 ## Tensor manifest (committed fixture)
 
