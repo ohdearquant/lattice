@@ -6,7 +6,6 @@ use lattice_weights::{
     SafetensorsFile, Tensor1D, Tensor2D, TransformerLayerWeights, consumed::WeightDigestMode,
 };
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -75,11 +74,12 @@ pub(super) fn convert(
         WeightDigestMode::Full,
         &mut |_| {},
     )?;
-    let mut sources = String::from("model.safetensors sha256=");
-    for byte in report.content_digest().ok_or("missing weight digest")? {
-        write!(sources, "{byte:02x}")?;
-    }
-    write!(sources, "\ntokenizer.json sha256={hash:x}")?;
+    let weights = report.content_digest().ok_or("missing weight digest")?;
+    let sources = format!(
+        "model.safetensors sha256={}\ntokenizer.json sha256={}",
+        lattice_inference_core::hex_lower(&weights),
+        lattice_inference_core::hex_lower(&hash)
+    );
 
     let config = infer_config_from_safetensors(&file)?;
     let width = config.hidden_size;

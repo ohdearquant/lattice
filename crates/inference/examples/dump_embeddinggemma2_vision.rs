@@ -167,14 +167,6 @@ impl TensorSink {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let model =
@@ -251,7 +243,7 @@ fn dump(
                 path,
                 width,
                 height,
-                hex(&Sha256::digest(&bytes))
+                lattice_inference_core::hex_lower(&Sha256::digest(&bytes))
             ));
             parts.push(EmbeddingGemma2Part::Image(EmbeddingGemma2Rgb8Image::new(
                 width, height, bytes,

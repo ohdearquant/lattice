@@ -105,16 +105,8 @@ fn synthetic() -> tempfile::TempDir {
 }
 
 fn sha(path: &Path) -> String {
-    let mut h = Sha256::new();
-    let mut file = File::open(path).unwrap();
-    let mut bytes = [0u8; 16384];
-    loop {
-        let n = file.read(&mut bytes).unwrap();
-        if n == 0 {
-            return format!("{:x}", h.finalize());
-        }
-        h.update(&bytes[..n]);
-    }
+    let file = File::open(path).unwrap();
+    lattice_model_io::download::sha256_reader(file).unwrap().1
 }
 
 fn identical(a: &Path, b: &Path) -> String {
@@ -136,7 +128,7 @@ fn identical(a: &Path, b: &Path) -> String {
         at += n;
     }
     assert!(at > 0);
-    format!("{:x}", h.finalize())
+    lattice_inference_core::hex_lower(&h.finalize())
 }
 
 #[derive(serde::Deserialize)]
@@ -211,8 +203,8 @@ fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) {
         eprintln!("E5_GAP row={row} width={width} prefix={prefix:?} max={local:e}");
     }
     eprintln!(
-        "ENCODER_COMPARE width={width} max_abs={max_error:e} sha256={file_sha} ids_and_f32={:x}",
-        bits.finalize()
+        "ENCODER_COMPARE width={width} max_abs={max_error:e} sha256={file_sha} ids_and_f32={}",
+        lattice_inference_core::hex_lower(&bits.finalize())
     );
     assert!(
         max_error <= 1e-6,
@@ -315,7 +307,7 @@ fn real_encoder_matches_published() {
         .join("../../embed/tests/fixtures/embed_parity_v1/multilingual_e5_small.json");
     let data = fs::read(fixture).unwrap();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&data)),
+        lattice_inference_core::hex_lower(&Sha256::digest(&data)),
         "6a039c1fcd14f6621dd45f85ed13934b1ffd9c9e7a1e3df06108f6f42f9f8c97"
     );
     let rows: Vec<Reference> = serde_json::from_slice(&data).unwrap();

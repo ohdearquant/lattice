@@ -23,7 +23,7 @@ use lattice_serve::serving_provider::{
 use lattice_serve::serving_worker::ScoreRow;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,10 +70,9 @@ fn check(dir: &Path) -> Result<()> {
         if !meta.is_file() || meta.len() != size {
             return Err(format!("wrong size or type for {name}").into());
         }
-        let mut hash = Sha256::new();
-        if io::copy(&mut File::open(path)?.take(size + 1), &mut hash)? != size
-            || format!("{:x}", hash.finalize()) != digest
-        {
+        let (n, actual) =
+            lattice_model_io::download::sha256_reader(File::open(path)?.take(size + 1))?;
+        if n != size || actual != digest {
             return Err(format!("wrong snapshot input {name}").into());
         }
     }
@@ -254,8 +253,8 @@ async fn request(app: &axum::Router, phase: &str) -> Result<Bytes> {
         return Err("unexpected System One response".into());
     }
     println!(
-        "SVC_REPLY phase={phase} elapsed_ns={elapsed} sha256={:x} body={body}",
-        Sha256::digest(&bytes)
+        "SVC_REPLY phase={phase} elapsed_ns={elapsed} sha256={} body={body}",
+        lattice_inference_core::hex_lower(&Sha256::digest(&bytes))
     );
     Ok(bytes)
 }
@@ -340,8 +339,8 @@ async fn score_rows(model: &ServingHandle, phase: &str, rows: Vec<ScoreRow>) -> 
         write!(bits, "{:08x}", value.to_bits())?;
     }
     println!(
-        "SVC_ROWS phase={phase} rows={count} elapsed_ns={elapsed} input={:x} bits={bits}",
-        input.finalize()
+        "SVC_ROWS phase={phase} rows={count} elapsed_ns={elapsed} input={} bits={bits}",
+        lattice_inference_core::hex_lower(&input.finalize())
     );
     Ok(())
 }
@@ -474,7 +473,10 @@ fn main() -> Result<()> {
         Ok(_) => return Err("BENCH_SHARED_CASE requires BENCH_STOP_AFTER=stop".into()),
         Err(std::env::VarError::NotPresent) => (
             None,
-            format!("request={:x}", Sha256::digest(REQUEST.as_bytes())),
+            format!(
+                "request={}",
+                lattice_inference_core::hex_lower(&Sha256::digest(REQUEST.as_bytes()))
+            ),
         ),
         Err(e) => return Err(e.into()),
     };

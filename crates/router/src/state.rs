@@ -956,7 +956,7 @@ impl RouterArtifact {
             }
             hasher.update(policy.max_consecutive_collapsed.to_le_bytes());
         }
-        hex_lower(&hasher.finalize())
+        lattice_inference_core::hex_lower(&hasher.finalize())
     }
 
     /// The version as an operator reads it: counter and hash together, because
@@ -976,15 +976,6 @@ fn describe_provenance_fields(policy: bool, lineage: bool) -> &'static str {
         (false, true) => "a lineage",
         (false, false) => "neither a policy nor a lineage",
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 fn is_lowercase_hex(text: &str) -> bool {

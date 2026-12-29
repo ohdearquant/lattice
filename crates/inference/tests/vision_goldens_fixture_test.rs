@@ -151,13 +151,7 @@ fn fixture_dir() -> PathBuf {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
 }
 
 /// Load a raw little-endian f32 tensor fixture, verifying its byte length and

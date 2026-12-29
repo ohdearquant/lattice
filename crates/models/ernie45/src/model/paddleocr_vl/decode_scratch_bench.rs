@@ -54,7 +54,7 @@ fn file_hash(path: &Path) -> String {
         }
         hash.update(&buffer[..count]);
     }
-    format!("{:x}", hash.finalize())
+    lattice_inference_core::hex_lower(&hash.finalize())
 }
 
 fn tokens_hash(tokens: &[u32]) -> String {
@@ -62,7 +62,7 @@ fn tokens_hash(tokens: &[u32]) -> String {
     for token in tokens {
         hash.update(token.to_le_bytes());
     }
-    format!("{:x}", hash.finalize())
+    lattice_inference_core::hex_lower(&hash.finalize())
 }
 
 fn check_tokens(tokens: &[u32], golden: &Golden, budget: usize, vocab: usize) {
@@ -132,7 +132,7 @@ fn bench_generate_greedy_cached_requests() {
     assert_eq!([h, w], golden.image.hw);
     let rgb = image.as_raw();
     assert_eq!(
-        format!("{:x}", Sha256::digest(rgb)),
+        lattice_inference_core::hex_lower(&Sha256::digest(rgb)),
         golden.image.rgb_sha256
     );
     let tokenizer_path = fixtures.join("tokenizer/tokenizer.json");

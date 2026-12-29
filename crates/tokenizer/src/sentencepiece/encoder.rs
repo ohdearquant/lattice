@@ -86,7 +86,7 @@ impl SentencePieceTokenizer {
             digest.update(value.to_le_bytes());
         }
         // A dependency update must not silently change bytes for the same two inputs.
-        if format!("{:x}", digest.finalize())
+        if lattice_inference_core::hex_lower(&digest.finalize())
             != "1f868812e7eba5b5c08aa62bd4c8fa7cd0f24686efa4dcc673f284c96e06ca39"
         {
             return Err(invalid(

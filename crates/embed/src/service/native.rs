@@ -867,9 +867,9 @@ fn legacy_embedding_cache_path(model: &str, dim: usize) -> std::path::PathBuf {
 }
 
 fn embedding_cache_path(model: &str, dim: usize, base_revision: &str) -> std::path::PathBuf {
-    let digest = Sha256::digest(base_revision.as_bytes());
+    let digest = lattice_inference_core::hex_lower(&Sha256::digest(base_revision.as_bytes()));
     legacy_embedding_cache_path(model, dim)
-        .with_file_name(format!("embed_{model}_{dim}d_{digest:x}.bin"))
+        .with_file_name(format!("embed_{model}_{dim}d_{digest}.bin"))
 }
 
 fn restore_embedding_cache<F>(

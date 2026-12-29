@@ -33,6 +33,7 @@ lru = "0.18.2"
 sha2 = { workspace = true }
 
 # Error handling
+lattice-inference-core.workspace = true
 thiserror = { workspace = true }
 
 # SIMD vector math (dot, cosine, distances, quantized tiers), re-exported as `lattice_embed::simd`.
@@ -62,7 +63,6 @@ lattice-model-qwen3-embedding = { workspace = true, optional = true }
 lattice-model-qwen35 = { workspace = true, optional = true, features = ["f16"] }
 lattice-model-embeddinggemma2 = { workspace = true, optional = true }
 lattice-compute = { version = "0.22.0", path = "../compute", optional = true }
-lattice-inference-core = { version = "0.22.0", path = "../inference-core", optional = true }
 lattice-arch = { version = "0.22.0", path = "../arch", optional = true }
 lattice-tokenizer = { version = "0.22.0", path = "../tokenizer", optional = true }
 lattice-weights = { version = "0.22.0", path = "../weights", optional = true, features = ["f16"] }
@@ -119,7 +119,6 @@ native = [
     "dep:lattice-model-qwen35",
     "dep:lattice-model-embeddinggemma2",
     "dep:lattice-compute",
-    "dep:lattice-inference-core",
     "dep:lattice-model-io",
     "dep:lattice-arch",
     "dep:lattice-tokenizer",

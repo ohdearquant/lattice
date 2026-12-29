@@ -101,7 +101,7 @@ fn logical_chw_sha256(image: &EmbeddingGemma2Rgb8Image) -> String {
         }
         digest.update(&plane);
     }
-    format!("{:x}", digest.finalize())
+    lattice_inference_core::hex_lower(&digest.finalize())
 }
 
 fn padded_patch_sha256(prepared: &PreparedImage, valid_count: usize) -> String {
@@ -118,7 +118,7 @@ fn padded_patch_sha256(prepared: &PreparedImage, valid_count: usize) -> String {
     for _ in valid_count..2520 {
         digest.update(zero_row);
     }
-    format!("{:x}", digest.finalize())
+    lattice_inference_core::hex_lower(&digest.finalize())
 }
 
 fn assert_primary_processor(recipe: Recipe, expected: Expected) {
@@ -127,7 +127,7 @@ fn assert_primary_processor(recipe: Recipe, expected: Expected) {
     assert_eq!(source.len(), source_height * source_width * channels);
     // Bind the original RGB, RGBA or L bytes before the real mode conversion.
     assert_eq!(
-        format!("{:x}", Sha256::digest(&source)),
+        lattice_inference_core::hex_lower(&Sha256::digest(&source)),
         expected.source_sha256,
         "{recipe:?}: original source bytes"
     );
@@ -146,7 +146,7 @@ fn assert_primary_processor(recipe: Recipe, expected: Expected) {
         (source_height, source_width)
     );
     assert_eq!(image.data().len(), source_height * source_width * 3);
-    let converted_hwc_sha256 = format!("{:x}", Sha256::digest(image.data()));
+    let converted_hwc_sha256 = lattice_inference_core::hex_lower(&Sha256::digest(image.data()));
     if let Some(observed_sha256) = expected.converted_hwc_sha256 {
         assert_eq!(
             converted_hwc_sha256, observed_sha256,

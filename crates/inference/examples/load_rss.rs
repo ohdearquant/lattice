@@ -83,9 +83,9 @@ fn retention(model: &QwenModel, long: usize, loaded: u64) {
         }
         println!(
             "RETENTION tokens={tokens} ns={ns} after_load_bytes={loaded} after_encode_bytes={rss} \
-             dims={} sha256={:x}",
+             dims={} sha256={}",
             row.len(),
-            hash.finalize()
+            lattice_inference_core::hex_lower(&hash.finalize())
         );
     }
 }

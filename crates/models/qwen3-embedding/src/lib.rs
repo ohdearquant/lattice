@@ -478,12 +478,7 @@ fn derive_base_model_rev(dir: &Path) -> Option<String> {
         }
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest.as_slice() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
+    let hex = lattice_inference_core::hex_lower(&hasher.finalize());
     Some(format!("sha256:{}", &hex[..16]))
 }
 
@@ -2161,15 +2156,7 @@ impl QwenModel {
 /// SHA-256 of `bytes`, formatted as lowercase hex — used for the embedding
 /// cache payload integrity field, mirroring `download::sha256_hex`.
 fn embedding_cache_sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest.as_slice() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
 }
 
 /// Upper bound on a well-formed embedding cache file for the given output

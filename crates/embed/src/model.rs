@@ -35,7 +35,7 @@ impl ModelProvenance {
         let loaded_at_iso = rfc3339_utc(loaded_at);
 
         let hash_input = format!("{model_id}:{loaded_at_iso}:{model:?}");
-        let hash = format!("{:x}", Sha256::digest(hash_input.as_bytes()));
+        let hash = lattice_inference_core::hex_lower(&Sha256::digest(hash_input.as_bytes()));
 
         Self {
             model,
