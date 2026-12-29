@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// **Stable**: external consumers may depend on this; breaking changes require a SemVer bump.
 ///
@@ -32,10 +32,7 @@ impl ModelProvenance {
     /// **Stable**: create new provenance information for a loaded model.
     pub fn new(model: EmbeddingModel, model_id: String) -> Self {
         let loaded_at = SystemTime::now();
-        let loaded_at_iso = {
-            let dt: chrono::DateTime<chrono::Utc> = loaded_at.into();
-            dt.to_rfc3339()
-        };
+        let loaded_at_iso = rfc3339_utc(loaded_at);
 
         let hash_input = format!("{model_id}:{loaded_at_iso}:{model:?}");
         let hash = format!("{:x}", Sha256::digest(hash_input.as_bytes()));
@@ -58,6 +55,64 @@ impl ModelProvenance {
     pub fn matches_model(&self, expected: EmbeddingModel) -> bool {
         self.model == expected
     }
+}
+
+/// Formats an instant as RFC 3339 in UTC: a `+00:00` offset and the shortest of 0, 3, 6 or 9
+/// fractional digits that is exact. Years outside `0..=9999` carry a sign.
+///
+/// [`ModelProvenance::hash`] covers this text, so any change to it changes the hash.
+fn rfc3339_utc(instant: SystemTime) -> String {
+    const SECONDS_PER_DAY: i128 = 86_400;
+    const DAYS_PER_ERA: i128 = 146_097;
+    // Days from 0000-03-01 to 1970-01-01. Counting years from March puts the leap day last.
+    const EPOCH_FROM_MARCH_YEAR_ZERO: i128 = 719_468;
+
+    let (seconds, nanos) = match instant.duration_since(UNIX_EPOCH) {
+        Ok(after) => (i128::from(after.as_secs()), after.subsec_nanos()),
+        Err(error) => {
+            let before = error.duration();
+            let seconds = -i128::from(before.as_secs());
+            match before.subsec_nanos() {
+                0 => (seconds, 0),
+                nanos => (seconds - 1, 1_000_000_000 - nanos),
+            }
+        }
+    };
+
+    let days = seconds.div_euclid(SECONDS_PER_DAY) + EPOCH_FROM_MARCH_YEAR_ZERO;
+    let second_of_day = seconds.rem_euclid(SECONDS_PER_DAY);
+    let era = days.div_euclid(DAYS_PER_ERA);
+    let day_of_era = days.rem_euclid(DAYS_PER_ERA);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = era * 400 + year_of_era + i128::from(month <= 2);
+
+    let year = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+05}")
+    };
+    let fraction = if nanos == 0 {
+        String::new()
+    } else if nanos % 1_000_000 == 0 {
+        format!(".{:03}", nanos / 1_000_000)
+    } else if nanos % 1_000 == 0 {
+        format!(".{:06}", nanos / 1_000)
+    } else {
+        format!(".{nanos:09}")
+    };
+    let hour = second_of_day / 3_600;
+    let minute = second_of_day / 60 % 60;
+    let second = second_of_day % 60;
+    format!("{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}+00:00")
 }
 
 /// **Stable**: external consumers may depend on this; breaking changes require a SemVer bump.
