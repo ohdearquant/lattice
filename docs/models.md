@@ -104,6 +104,8 @@ it. [ADR-098](adr/ADR-098-decision-readout.md) describes the format.
 ## Embeddings
 
 The `EmbeddingModel` type of `lattice-embed` lists these models. All of them run on the CPU.
+Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
+`lattice-model-embeddinggemma2`.
 
 | Variant                             | Hugging Face ID                                               | Dimensions | Max tokens | Pooling    | Metal | Get it                              |
 | ----------------------------------- | ------------------------------------------------------------- | ---------- | ---------- | ---------- | ----- | ----------------------------------- |

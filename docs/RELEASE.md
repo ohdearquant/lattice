@@ -27,7 +27,15 @@ dependency on another crate of the workspace, derive the order again from the ma
 ### Documentation gate
 
 A release does not go out until its documentation is right. Before the version pull request merges,
-check these against the code being released and fix what is wrong:
+run this check and fix every line it prints:
+
+```sh
+scripts/check-docs-current.py --release
+```
+
+It compares the names of models, crates, commands and routes, the published crates and the version
+with the code. `make publish` runs it again and stops if it fails. It does not read what the
+documentation says about them, so also check these against the code being released:
 
 - [ ] `README.md`: every supported model is in the tables, with the right CPU, Metal and `serve`
       columns, and the `lattice-embed` version is the new one.

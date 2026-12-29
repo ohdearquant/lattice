@@ -23,7 +23,8 @@
 
 ## Pre-release
 
-- [ ] The documentation gate in [`docs/RELEASE.md`](../RELEASE.md#documentation-gate) is done
+- [ ] `scripts/check-docs-current.py --release` passes
+- [ ] The rest of the documentation gate in [`docs/RELEASE.md`](../RELEASE.md#documentation-gate) is done
 
 ```sh
 # 1. Ensure main is clean

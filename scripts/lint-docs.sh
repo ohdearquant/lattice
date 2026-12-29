@@ -171,6 +171,9 @@ echo "=== LoRA Route Parity (ADR-095 D4) ==="
 "$script_dir/lint-lora-routes.sh" --selftest
 "$script_dir/lint-lora-routes.sh"
 
+echo "=== Documentation Matches the Code ==="
+"$script_dir/check-docs-current.py"
+
 if [ "$markdown_skipped" -eq 1 ]; then
     echo "=== Doc Lint Passed (Markdown checks SKIPPED: deno not found) ==="
 else
