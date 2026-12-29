@@ -16,6 +16,7 @@ Counts are recorded in each crate's top-level `lib.rs` comment and updated on ea
 | ------------------- | --------------- | ---------------------------------------------------------------------------------------- |
 | `lattice-inference` | 153             | SIMD matmul/attention kernels (AVX2, NEON, Metal FFI), mmap tensor slices, f16 bit-casts |
 | `lattice-embed`     | 30              | SIMD intrinsic calls (AVX-512, AVX2, NEON), including quantization kernels               |
+| `lattice-encoder`   | 13              | NEON lanes and the call of the AVX2 build, all in `lanes.rs`                             |
 | `lattice-fann`      | 0               | No unsafe — all operations are safe Rust                                                 |
 | `lattice-transport` | 0               | No unsafe — pure safe Rust math                                                          |
 | `lattice-tune`      | 0               | No unsafe                                                                                |

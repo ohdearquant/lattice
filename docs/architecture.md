@@ -9,6 +9,7 @@ optimal transport — are written in Rust with hand-written SIMD kernels.
 ```
 lattice-inference-core  (standalone — shared InferenceError)
 lattice-fann        (standalone — fast tiny neural nets, <5ms inference)
+lattice-encoder     (standalone — multilingual-e5-small on the CPU, no dependencies)
 lattice-transport   (standalone — optimal transport math, Sinkhorn-Knopp)
        │
        ▼
@@ -43,7 +44,7 @@ lattice-tune    ←── lattice-fann
                                         (training, LoRA, knowledge distillation)
 ```
 
-The three leaf crates (`inference-core`, `fann`, `transport`) have zero intra-workspace
+The leaf crates (`encoder`, `inference-core`, `lora`, `simd`, `transport`) have no intra-workspace
 dependencies and can be used standalone. `tokenizer`, `grammar`, `weights` and `model-io` each depend
 only on `inference-core` at runtime; grammar uses tokenizer in tests. `arch`
 depends on `inference-core` and `weights`; `quant` depends on those two and on `arch`; `compute` depends on `inference-core`, `tokenizer`, `weights` and `arch`. `inference` depends on all eight unconditionally (plus
@@ -63,7 +64,8 @@ intrinsics are the only reason `unsafe` exists in this codebase; every unsafe bl
 direct intrinsic call in a SIMD kernel.
 
 **Safetensors native.** Model weights are loaded from HuggingFace safetensors format via
-memory-mapped files. No conversion step. No custom format.
+memory-mapped files. No conversion step. No custom format. The one exception is
+`lattice-encoder`, which reads a converted file because it has no JSON parser.
 
 **Async at the service layer only.** `lattice-inference` and `lattice-fann` are synchronous.
 Async lives in `lattice-embed`'s service layer where I/O (model download, cache lookup)
@@ -203,6 +205,17 @@ Four concerns cleanly separated:
   shadow-comparison sessions
 - `lora` — `LoraAdapter`, `LoraConfig`, `LoraLayer`
 
+### lattice-encoder
+
+The multilingual-e5-small sentence encoder on the CPU with the standard library alone, for applications
+that accept no outside packages. Stability tier: Unstable.
+
+Modules: `file` (the converted model file), `tokenizer` (word pieces), `forward` and `kernels` (the
+layers), `lanes` (NEON and plain Rust, with the same bits), `write` (the writer, behind a feature).
+
+Key design: one file and one text give the same vector on every processor. The decision record is
+[EMB0001](decisions/EMB-embedding/0001-encoder-without-packages/ADR.md).
+
 ### lattice-transport
 
 Optimal transport math. Stability tier: Unstable (API may change as second consumer lands).
@@ -241,6 +254,7 @@ AVX2 / NEON kernels      Metal MSL kernels WGSL compute shaders
 
 
 lattice-fann             ← tiny model inference + training (independent)
+lattice-encoder          ← sentence encoder without outside packages (independent)
 lattice-transport        ← optimal transport math (independent)
 lattice-tune             ← training pipeline (depends on fann + inference)
 ```
@@ -253,6 +267,7 @@ lattice-tune             ← training pipeline (depends on fann + inference)
 | Run a tiny classifier (<5ms)             | `lattice-fann`                 |
 | Build a training loop with distillation  | `lattice-tune`                 |
 | Measure embedding distribution drift     | `lattice-transport`            |
+| Embed text without outside packages      | `lattice-encoder`              |
 | Write a new model architecture or kernel | `lattice-inference` (internal) |
 
 Which focused crate now defines each `lattice-inference` module, and what stays compatible, is in

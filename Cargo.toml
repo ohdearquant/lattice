@@ -12,6 +12,7 @@ members = [
     "crates/lora",
     "crates/tune",
     "crates/transport",
+    "crates/encoder",
     "crates/weights",
     "crates/quant",
     "crates/arch",
@@ -47,6 +48,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/ohdearquant/lattice"
 
 [workspace.dependencies]
+lattice-encoder = { version = "0.21.0", path = "crates/encoder" }
 lattice-fann = { version = "0.21.0", path = "crates/fann" }
 lattice-lora = { version = "0.21.0", path = "crates/lora" }
 lattice-simd = { version = "0.21.0", path = "crates/simd" }
@@ -195,6 +197,9 @@ unsafe_op_in_unsafe_fn = "allow"
 # The test suites of these crates run CPU kernels, tokenization and transport codecs; unoptimized, they dominate
 # Linux test time. Debug assertions and overflow checks stay on.
 [profile.dev.package.lattice-compute]
+opt-level = 3
+
+[profile.dev.package.lattice-encoder]
 opt-level = 3
 
 [profile.dev.package.lattice-model-embeddinggemma2]

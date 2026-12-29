@@ -1,0 +1,713 @@
+use crate::file::widen;
+use crate::forward::{Shape, layers};
+use crate::kernels::{PANEL, Rows, gelu, product, weigh};
+use crate::lanes::{Lanes, Plain, forward};
+use crate::write::{Dense, Layer, Parts, narrow, write};
+use crate::{Encoder, Error, MAX_PIECES, Role, Tokenizer};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
+
+#[cfg(target_arch = "aarch64")]
+type Fast = crate::lanes::Neon;
+#[cfg(not(target_arch = "aarch64"))]
+type Fast = Plain;
+
+/// A head is two panels wide, as in the published model.
+const SHAPE: Shape = Shape {
+    width: 64,
+    layers: 2,
+    heads: 2,
+    feed_forward: 48,
+    eps: 1e-12,
+};
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|x| x.to_bits()).collect()
+}
+
+fn digest(values: impl IntoIterator<Item = u32>) -> u64 {
+    values.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, x| {
+        (hash ^ u64::from(x)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// Values from -1 to 1 that are the same on every machine and exact in half precision.
+struct Noise(u32);
+
+impl Noise {
+    fn values(&mut self, count: usize) -> Vec<f32> {
+        (0..count)
+            .map(|_| {
+                self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (self.0 >> 21) as f32 / 1024.0 - 1.0
+            })
+            .collect()
+    }
+}
+
+const PIECES: [&str; 11] = [
+    "<s>",
+    "<pad>",
+    "</s>",
+    "<unk>",
+    "\u{2581}",
+    "a",
+    "b",
+    "ab",
+    "\u{2581}a",
+    ":",
+    "é",
+];
+
+fn small_model() -> Vec<u8> {
+    write_small_model(|_| {}).unwrap()
+}
+
+/// The bytes of a small model with random weights, after `edit` has changed its parts.
+fn write_small_model(edit: impl FnOnce(&mut Parts<'_>)) -> std::io::Result<Vec<u8>> {
+    let mut noise = Noise(7);
+    let (width, wide) = (SHAPE.width, SHAPE.feed_forward);
+    let mut take = |count| -> &'static [f32] { noise.values(count).leak() };
+    let mut dense = |inputs, outputs| Dense {
+        weight: take(inputs * outputs),
+        bias: take(outputs),
+    };
+    let layers: Vec<_> = (0..SHAPE.layers)
+        .map(|_| {
+            let [query, key, value, output] = [(); 4].map(|()| dense(width, width));
+            let (up, down) = (dense(width, wide), dense(wide, width));
+            let [first, second] = [(); 2].map(|()| dense(1, width));
+            Layer {
+                query,
+                key,
+                value,
+                output,
+                attention_norm: [first.weight, first.bias],
+                up,
+                down,
+                output_norm: [second.weight, second.bias],
+            }
+        })
+        .collect();
+
+    // Every beginning of a piece is one node of the trie.
+    let mut nodes = BTreeMap::from([(&b""[..], u32::MAX)]);
+    for piece in PIECES {
+        for end in 1..=piece.len() {
+            nodes.entry(&piece.as_bytes()[..end]).or_insert(u32::MAX);
+        }
+    }
+    for (id, piece) in PIECES.iter().enumerate() {
+        nodes.insert(piece.as_bytes(), id as u32);
+    }
+    let (mut child_start, mut edge_byte, mut edge_child) = (vec![0], vec![], vec![]);
+    for node in nodes.keys() {
+        for (child, path) in nodes.keys().enumerate() {
+            if let Some((byte, parent)) = path.split_last()
+                && parent == *node
+            {
+                edge_byte.push(*byte);
+                edge_child.push(child as u32);
+            }
+        }
+        child_start.push(edge_byte.len() as u32);
+    }
+    let terminal: Vec<u32> = nodes.into_values().collect();
+    let scores: Vec<f32> = (0..PIECES.len()).map(|id| -(id as f32)).collect();
+
+    let norm = noise.values(2 * width);
+    let mut words = noise.values(PIECES.len() * width);
+    words[0] = 0.25;
+    let mut parts = Parts {
+        space: "small mean l2",
+        sources: "noise",
+        query_prefix: "a: ",
+        passage_prefix: "b: ",
+        width,
+        heads: SHAPE.heads,
+        feed_forward: wide,
+        eps: SHAPE.eps,
+        words: &words,
+        positions: &noise.values(512 * width),
+        embedding_norm: [&norm[..width], &norm[width..]],
+        layers,
+        tokenizer: Tokenizer {
+            units: &[0],
+            pool: "x\0",
+            classes: &[[0x300, 0x36f, 1]],
+            child_start: &child_start,
+            edge_byte: &edge_byte,
+            edge_child: &edge_child,
+            terminal: &terminal,
+            scores: &scores,
+            added: &[("<pad>".into(), 1)],
+            min_score: -10.0,
+            bos: 0,
+            eos: 2,
+            unk: 3,
+        },
+    };
+    edit(&mut parts);
+    let mut bytes = Vec::new();
+    let result = write(&parts, &mut bytes);
+    assert!(result.is_ok() || bytes.is_empty());
+    result.map(|()| bytes)
+}
+
+/// `values` with another first value.
+fn with_first(first: f32, values: &[f32]) -> &'static [f32] {
+    let mut values = values.to_vec();
+    values[0] = first;
+    values.leak()
+}
+
+fn file(bytes: &[u8]) -> File {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let name = format!(
+        "lattice-encoder-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = std::env::temp_dir().join(name);
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all(bytes).unwrap();
+    file
+}
+
+fn small_encoder() -> Encoder {
+    Encoder::open(file(&small_model())).unwrap()
+}
+
+/// Why a file is refused that has these bytes and then a hole of `more` bytes, which takes no space
+/// on the disk.
+fn refused(bytes: &[u8], more: u64) -> &'static str {
+    let file = file(bytes);
+    file.set_len(bytes.len() as u64 + more).unwrap();
+    match Encoder::open(file) {
+        Err(Error::File(what)) => what,
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("opened"),
+    }
+}
+
+const REPLACEMENT: &str = "a replacement is too long";
+const RANGES: &str = "the character ranges are not in order";
+const TRIE: &str = "the piece trie is not in order or deeper than 255 bytes";
+
+#[test]
+fn the_crate_has_no_dependency() {
+    // The word stands in the heading of a table, or before the equals sign of a line.
+    for line in include_str!("../Cargo.toml").lines() {
+        let heading = line.trim_start().starts_with('[');
+        let key = line.split('=').next().unwrap();
+        let name = if heading { line } else { key };
+        assert!(!name.contains("dependencies"), "{line}");
+    }
+}
+
+#[test]
+fn only_the_lanes_allow_the_unsafe_lint() {
+    let lint = concat!("unsafe", "_code");
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    for entry in std::fs::read_dir(source).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|line| line.contains(lint)).collect();
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("lib.rs") => assert_eq!(lines, [format!("#![deny({lint})]")]),
+            Some("lanes.rs") => assert!(!lines.is_empty()),
+            name => assert!(lines.is_empty(), "{name:?}: {lines:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_model_file_has_the_recorded_bytes() {
+    // Recorded once. Every machine has to write these bytes.
+    let bytes = small_model().into_iter().map(u32::from);
+    assert_eq!(digest(bytes), 0x73fa_ef81_9f5b_7887);
+}
+
+#[test]
+fn a_vector_has_the_recorded_bits() {
+    let encoder = small_encoder();
+    assert_eq!(encoder.space(), "small mean l2");
+    assert_eq!(encoder.sources(), "noise");
+    assert_eq!(
+        encoder.tokenize(Role::Query, "ab  é<pad>x").unwrap(),
+        [0, 8, 9, 4, 7, 4, 10, 1, 4, 3, 2]
+    );
+    // Recorded once. Every processor has to give these bits.
+    let digests = [
+        (Role::Query, "ab  é<pad>x"),
+        (Role::Passage, ""),
+        (Role::Passage, &*"ab a".repeat(40)),
+    ]
+    .map(|(role, text)| {
+        let vector = encoder.encode(role, text).unwrap();
+        let length: f32 = vector.iter().map(|x| x * x).sum();
+        assert!((length - 1.0).abs() < 1e-6);
+        digest(bits(&vector))
+    });
+    assert_eq!(
+        digests,
+        [
+            0xf8e9_f858_1020_6bc1,
+            0x72d9_6209_4dcd_cf34,
+            0x2d6c_f4d8_8534_912e
+        ],
+        "{digests:#x?}"
+    );
+}
+
+#[test]
+fn a_vector_of_another_length_is_an_error() {
+    let mut encoder = small_encoder();
+    let shift = encoder.weights.len() - SHAPE.width;
+    // The last normalization gives its shift for every piece. Squares near 1e-45 lose their digits,
+    // and those below it are 0.
+    encoder.weights[shift - SHAPE.width..].fill(0.0);
+    for (x, fits) in [
+        (1e-3, true),
+        (1e-23, false),
+        (1e-30, false),
+        (f32::NAN, false),
+    ] {
+        encoder.weights[shift..][..2].copy_from_slice(&[x, -x]);
+        let result = encoder.encode(Role::Passage, "");
+        assert_eq!(result.is_ok(), fits, "{x}: {result:?}");
+    }
+}
+
+#[test]
+fn threads_that_share_one_encoder_get_the_bits_of_one_thread() {
+    let encoder = small_encoder();
+    let texts: Vec<String> = (1..40).map(|n| "ab a é".repeat(n)).collect();
+    let encode = || -> Vec<_> {
+        texts
+            .iter()
+            .map(|text| bits(&encoder.encode(Role::Passage, text).unwrap()))
+            .collect()
+    };
+    let alone = encode();
+    std::thread::scope(|scope| {
+        let threads = [(); 4].map(|()| scope.spawn(encode));
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), alone);
+        }
+    });
+}
+
+#[test]
+fn a_long_text_is_cut_after_510_pieces() {
+    let encoder = small_encoder();
+    // The prefix is "\u{2581}", "b", ":", "\u{2581}", and then every letter is one piece.
+    let text = "b".repeat(506);
+    let longer = format!("{text}é");
+    let pieces = encoder.tokenize(Role::Passage, &longer).unwrap();
+    assert_eq!(pieces.len(), 512);
+    assert_eq!(pieces[510..], [6, 2]);
+    let vector = |text: &str| bits(&encoder.encode(Role::Passage, text).unwrap());
+    assert_eq!(vector(&longer), vector(&text));
+    assert_ne!(vector(&text), vector(&text[1..]));
+    let count = |text: &str| encoder.pieces(Role::Passage, text).unwrap();
+    assert_eq!(MAX_PIECES, 510);
+    assert_eq!(count(&text), 510);
+    assert_eq!(count(&longer), 511);
+}
+
+#[test]
+fn the_pieces_of_a_word_do_not_depend_on_the_text_before_it() {
+    // "ab" costs a little more than "a" and "b". After 400 pieces f32 has no digit for so little.
+    let bytes = write_small_model(|parts| {
+        let mut scores = parts.tokenizer.scores.to_vec();
+        scores[5..8].copy_from_slice(&[-1.0, -2.0, -3.00001]);
+        parts.tokenizer.scores = scores.leak();
+    });
+    let encoder = Encoder::open(file(&bytes.unwrap())).unwrap();
+    for before in [0, 400] {
+        let text = "b".repeat(before) + "ab";
+        let pieces = encoder.tokenize(Role::Passage, &text).unwrap();
+        assert_eq!(pieces[pieces.len() - 3..], [5, 6, 2], "{before}");
+    }
+}
+
+#[test]
+fn the_number_of_pieces_is_that_of_the_whole_text() {
+    let encoder = small_encoder();
+    let b = |count| "b".repeat(count);
+    // The prefix has 4 pieces, and 3 when nothing follows it. A text after an added token starts
+    // with a "\u{2581}" again.
+    for (text, count) in [
+        (String::new(), 3),
+        (b(1), 5),
+        (b(5000), 5004),
+        (b(600) + "<pad>b", 607),
+        ("<pad>".repeat(700), 703),
+        // An unknown character is piece 510, and a known one follows it.
+        (b(505) + "\u{4e00}b", 511),
+    ] {
+        assert_eq!(encoder.pieces(Role::Passage, &text).unwrap(), count);
+        let read = encoder.tokenize(Role::Passage, &text).unwrap();
+        assert_eq!(read.len(), count.min(MAX_PIECES) + 2);
+    }
+}
+
+#[test]
+fn a_damaged_file_is_refused_before_its_sizes_are_used() {
+    let good = small_model();
+    let set = |number: usize, value: u32| {
+        let mut bytes = good.clone();
+        bytes[8 + 4 * number..][..4].copy_from_slice(&value.to_le_bytes());
+        bytes
+    };
+    let unfit = "the sizes in its header do not fit its length";
+    assert_eq!(refused(&good[..79], 0), "it is shorter than its header");
+    assert_eq!(refused(&good[..good.len() - 1], 0), unfit);
+    assert_eq!(refused(&good, 1), unfit);
+    for at in 0..8 {
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        assert_eq!(refused(&bytes, 0), "it is not an encoder file of version 1");
+    }
+    // The last number is the lowest score. For the one before it, epsilon, these values are 0, a NaN,
+    // almost 2 and almost 0.
+    for number in 0..17 {
+        for value in [0, u32::MAX, u32::MAX / 4, 1 << 20] {
+            let id = (13..16).contains(&number);
+            if !(id && value == 0) {
+                refused(&set(number, value), 0);
+            }
+        }
+    }
+    // Files of the length that their headers ask for: a pool of 1 GiB, and 1025 added tokens.
+    for (number, value, more) in [(6, 1 << 30, (1 << 30) - 2), (12, 1025, 4 * 1024)] {
+        assert_eq!(
+            refused(&set(number, value), more),
+            "an encoder of its sizes needs too much memory"
+        );
+    }
+    let layers = |layers| 2 * Shape { layers, ..SHAPE }.weights() as u64;
+    assert_eq!(
+        refused(&set(1, 25), layers(25) - layers(2)),
+        "its shape is not supported"
+    );
+}
+
+#[test]
+fn a_damaged_table_is_refused() {
+    // Two replacements of 600 bytes.
+    let pool = ["x".repeat(600), "y".repeat(600), String::new()].join("\0");
+    let pool: &'static str = pool.leak();
+    let good = write_small_model(|parts| parts.tokenizer.pool = pool).unwrap();
+    assert!(Encoder::open(file(&good)).is_ok());
+
+    let size = |number: usize| -> usize {
+        let bytes = good[8 + 4 * number..][..4].try_into().unwrap();
+        u32::from_le_bytes(bytes) as usize
+    };
+    let texts = 80;
+    let pool = texts + size(5);
+    let units = pool + size(6) + size(7);
+    let ranges = units + 4 * size(8);
+    let child_start = ranges + 12 * size(9);
+    let edge_child = child_start + 4 * (size(10) + 1);
+    let terminal = edge_child + 4 * size(7);
+    let end_mark = 8 + 4 * 14;
+    let number = |value: u32| value.to_le_bytes().to_vec();
+    let no_row = "a piece has no word row";
+    for (at, new, what) in [
+        (texts, vec![0xff], "a text is not UTF-8"),
+        (texts, vec![0], "it has a text too many"),
+        (
+            texts + "small mean l2".len(),
+            vec![b' '],
+            "a text is missing",
+        ),
+        (pool + 600, vec![b' '], REPLACEMENT),
+        (ranges, number(0x370), RANGES),
+        (child_start, number(1), TRIE),
+        (edge_child, number(0), TRIE),
+        (terminal, number(PIECES.len() as u32), no_row),
+        (end_mark, number(PIECES.len() as u32), no_row),
+    ] {
+        let mut bytes = good.clone();
+        assert_ne!(bytes[at..][..new.len()], new);
+        bytes[at..][..new.len()].copy_from_slice(&new);
+        assert_eq!(refused(&bytes, 0), what, "{at}");
+    }
+}
+
+#[test]
+fn the_writer_refuses_a_table_that_the_reader_would_refuse() {
+    let result = |edit: &dyn Fn(&mut Tokenizer<'_>)| {
+        write_small_model(|parts| edit(&mut parts.tokenizer)).map_err(|error| error.to_string())
+    };
+    let refused = |edit: &dyn Fn(&mut Tokenizer<'_>)| result(edit).unwrap_err();
+
+    let pool = |size: usize| -> &'static str { format!("x\0{}\0", "y".repeat(size)).leak() };
+    assert!(result(&|tables| tables.pool = pool(1024)).is_ok());
+    assert_eq!(refused(&|tables| tables.pool = pool(1025)), REPLACEMENT);
+
+    let ranges = |ranges: &[[u32; 3]]| -> &'static [[u32; 3]] { ranges.to_vec().leak() };
+    let whole = [[0x300, 0x36f, 17], [0x370, 0x10_ffff, 0]];
+    assert!(result(&|tables| tables.classes = ranges(&whole)).is_ok());
+    for wrong in [
+        &[[0x36f, 0x300, 1]][..],
+        &[[0x300, 0x36f, 1], [0x36f, 0x400, 1]],
+        &[[0x370, 0x400, 1], [0x300, 0x36f, 1]],
+        &[[0x300, 0x11_0000, 1]],
+        &[[0x300, 0x36f, 18]],
+    ] {
+        let what = refused(&|tables| tables.classes = ranges(wrong));
+        assert_eq!(what, RANGES, "{wrong:x?}");
+    }
+
+    let changed = |values: &[u32], at: usize, value: u32| -> &'static [u32] {
+        let mut values = values.to_vec();
+        values[at] = value;
+        values.leak()
+    };
+    // Six edges leave the first node, and the second node is the piece ":".
+    let starts = |at, value| {
+        refused(&|tables| {
+            assert_eq!(tables.child_start[..3], [0, 6, 6]);
+            tables.child_start = changed(tables.child_start, at, value);
+        })
+    };
+    let edges = PIECES.len() as u32;
+    assert_eq!(starts(0, 1), TRIE);
+    assert_eq!(starts(2, 5), TRIE);
+    let last = |by: i64| {
+        refused(&|tables| {
+            let at = tables.child_start.len() - 1;
+            let value = i64::from(tables.child_start[at]) + by;
+            tables.child_start = changed(tables.child_start, at, value as u32);
+        })
+    };
+    assert_eq!(last(1), TRIE);
+    assert!(edges > 1);
+    let child = |at: &dyn Fn(usize) -> usize, value: &dyn Fn(usize) -> usize| {
+        refused(&|tables| {
+            let at = at(tables.edge_child.len());
+            let value = value(tables.terminal.len()) as u32;
+            tables.edge_child = changed(tables.edge_child, at, value);
+        })
+    };
+    assert_eq!(child(&|_| 0, &|_| 0), TRIE);
+    assert_eq!(child(&|edges| edges - 1, &|_| 1), TRIE);
+    assert_eq!(child(&|_| 0, &|nodes| nodes), TRIE);
+    for bytes in [[1, 0], [0, 0]] {
+        let what = refused(&|tables| {
+            let mut edge_byte = tables.edge_byte.to_vec();
+            let first = [edge_byte[0], edge_byte[1]];
+            edge_byte[..2].copy_from_slice(&bytes.map(|i: usize| first[i]));
+            tables.edge_byte = edge_byte.leak();
+        });
+        assert_eq!(what, TRIE, "{bytes:?}");
+    }
+
+    // A trie from the children of each node.
+    let trie = |children: &[Vec<u32>]| {
+        result(&|tables| {
+            let mut starts = vec![0];
+            let mut bytes = Vec::new();
+            for children in children {
+                bytes.extend((b'a'..).take(children.len()));
+                starts.push(bytes.len() as u32);
+            }
+            tables.child_start = starts.leak();
+            tables.edge_byte = bytes.leak();
+            tables.edge_child = children.concat().leak();
+            tables.terminal = vec![u32::MAX; children.len()].leak();
+        })
+    };
+    // One piece of `depth` bytes.
+    let chain = |depth: u32| -> Vec<Vec<u32>> {
+        let nodes = (1..=depth).map(|child| vec![child]);
+        nodes.chain([Vec::new()]).collect()
+    };
+    assert!(trie(&chain(255)).is_ok());
+    assert_eq!(trie(&chain(256)).unwrap_err(), TRIE);
+    // A second and shorter way to a node, over one that comes after the long way.
+    for (depth, fits) in [(256, true), (257, false)] {
+        let mut children = chain(depth);
+        children[0].push(200);
+        children[199] = vec![201];
+        assert_eq!(trie(&children).is_ok(), fits, "{depth}");
+    }
+}
+
+#[test]
+fn the_writer_refuses_an_id_without_a_word_row() {
+    let end = |id| write_small_model(|parts| parts.tokenizer.eos = id);
+    assert!(end(PIECES.len() as u32 - 1).is_ok());
+    assert!(end(PIECES.len() as u32).is_err());
+}
+
+#[test]
+fn half_precision_holds_a_weight_or_the_writer_refuses_it() {
+    for bits in 0..=u16::MAX {
+        let (exponent, fraction) = (bits >> 10 & 31, f64::from(bits & 1023) / 1024.0);
+        let size = match exponent {
+            0 => fraction * 2_f64.powi(-14),
+            31 => continue,
+            _ => (1.0 + fraction) * 2_f64.powi(i32::from(exponent) - 15),
+        };
+        let value = if bits < 0x8000 { size } else { -size } as f32;
+        let bytes = bits.to_le_bytes();
+        assert_eq!(widen(bytes).to_bits(), value.to_bits(), "{bits:#x}");
+        assert_eq!(narrow(value), Some(bytes), "{bits:#x}");
+        // The next number of f32 is never a number of half precision.
+        assert_eq!(narrow(f32::from_bits(value.to_bits() + 1)), None);
+    }
+    for x in [65536.0, 65520.0, f32::INFINITY, -f32::INFINITY, f32::NAN] {
+        assert_eq!(narrow(x), None, "{x}");
+    }
+    let word = |x| write_small_model(|parts| parts.words = with_first(x, parts.words));
+    assert!(word(65504.0).is_ok());
+    assert!(word(1.0 / 3.0).is_err());
+    let scale = |x| {
+        write_small_model(|parts| {
+            parts.embedding_norm[0] = with_first(x, parts.embedding_norm[0]);
+        })
+    };
+    assert!(scale(65504.0).is_ok());
+    assert!(scale(1.0 / 3.0).is_err());
+}
+
+#[test]
+fn a_product_is_the_sum_of_its_terms() {
+    let mut noise = Noise(1);
+    let (inner, columns) = (37, 3 * PANEL);
+    for count in 1..=14 {
+        let (a_stride, out_stride) = (inner + 3, columns + 5);
+        let a = noise.values(count * a_stride);
+        let b = noise.values(inner * columns);
+        let start = noise.values(columns);
+        let mut out = vec![9.0; count * out_stride];
+        let rows = Rows {
+            data: &a,
+            stride: a_stride,
+        };
+        product::<Fast>(rows, &b, inner, Some(&start), &mut out, out_stride);
+        for (r, out) in out.chunks(out_stride).enumerate() {
+            for (c, x) in out[..columns].iter().enumerate() {
+                let terms = (0..inner).map(|k| {
+                    let b = b[c / PANEL * PANEL * inner + k * PANEL + c % PANEL];
+                    f64::from(a[r * a_stride + k]) * f64::from(b)
+                });
+                let exact = f64::from(start[c]) + terms.sum::<f64>();
+                assert!(
+                    (f64::from(*x) - exact).abs() < 1e-5,
+                    "{count} rows, {r}, {c}"
+                );
+            }
+            assert!(out[columns..].iter().all(|x| *x == 9.0));
+        }
+    }
+}
+
+#[test]
+fn softmax_and_gelu_are_close_to_their_definitions() {
+    let mut noise = Noise(2);
+    for count in [1, 3, 4, 17] {
+        let scores: Vec<f32> = noise.values(count).iter().map(|x| x * 40.0).collect();
+        let mut weights = scores.clone();
+        let sum = f64::from(weigh::<Fast>(&mut weights, 0.5));
+        let max = scores.iter().copied().fold(f32::MIN, f32::max);
+        let exact = scores.iter().map(|x| (f64::from(x - max) * 0.5).exp());
+        let total: f64 = exact.clone().sum();
+        for (x, exact) in weights.iter().zip(exact) {
+            assert!((f64::from(*x) / sum - exact / total).abs() < 1e-6);
+        }
+    }
+    let inputs: Vec<f32> = noise.values(4096).iter().map(|x| x * 12.0).collect();
+    let mut outputs = inputs.clone();
+    gelu::<Fast>(&mut outputs);
+    for (x, y) in inputs.iter().zip(outputs) {
+        let x = f64::from(*x);
+        let exact = x * normal_below(x);
+        assert!(
+            (f64::from(y) - exact).abs() < 1.6e-7 * x.abs().max(1.0),
+            "{x}"
+        );
+    }
+}
+
+/// The chance that a standard normal value lies below `x`:
+/// `1/2 + density(x) * (x + x^3 / 3 + x^5 / (3 * 5) + ...)`.
+fn normal_below(x: f64) -> f64 {
+    let (mut term, mut sum, mut odd) = (x, x, 1.0);
+    while term.abs() > 1e-17 * sum.abs() {
+        odd += 2.0;
+        term *= x * x / odd;
+        sum += term;
+    }
+    0.5 + sum * (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
+}
+
+#[test]
+fn both_kinds_of_lanes_give_the_same_bits() {
+    let special = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        3e38,
+        1e-40,
+    ];
+    fn results<L: Lanes>(a: f32, b: f32) -> Vec<u32> {
+        let (a, b) = (L::splat(a), L::splat(b));
+        let results = [
+            a.add(b),
+            a.sub(b),
+            a.mul(b),
+            a.plus_product(b, b),
+            a.max(b),
+            a.min(b),
+        ];
+        let lanes = results.map(|x| {
+            let mut out = [0.0; 4];
+            x.store(&mut out);
+            out
+        });
+        // The bits of a NaN are not part of the contract.
+        let bits = |x: f32| if x.is_nan() { u32::MAX } else { x.to_bits() };
+        lanes.as_flattened().iter().copied().map(bits).collect()
+    }
+    for a in special.into_iter().chain([f32::NAN]) {
+        for b in special.into_iter().chain([f32::NAN]) {
+            assert_eq!(results::<Fast>(a, b), results::<Plain>(a, b), "{a} {b}");
+        }
+    }
+    // Rounded twice, this sum is 0.
+    fn product_minus_one<L: Lanes>() -> f32 {
+        let (above, below) = (1.0 + f32::EPSILON, 1.0 - f32::EPSILON);
+        let sum = L::splat(-1.0).plus_product(L::splat(above), L::splat(below));
+        sum.sum()
+    }
+    let exact = -4.0 * f32::EPSILON * f32::EPSILON;
+    assert_eq!(product_minus_one::<Fast>(), exact);
+    assert_eq!(product_minus_one::<Plain>(), exact);
+    for count in [1, 2, 6, 7, 8, 15, 16, 17, 61] {
+        let mut noise = Noise(count as u32);
+        let hidden = noise.values(count * SHAPE.width);
+        let weights = noise.values(SHAPE.weights());
+        assert_eq!(
+            bits(&forward(SHAPE, &weights, hidden.clone())),
+            bits(&layers::<Plain>(SHAPE, &weights, hidden)),
+            "{count} pieces"
+        );
+    }
+}

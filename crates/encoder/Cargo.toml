@@ -1,0 +1,19 @@
+[package]
+name = "lattice-encoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The multilingual-e5-small sentence encoder on the CPU, with no dependencies"
+keywords = ["embeddings", "sentence-encoder", "semantic-search", "e5", "no-dependencies"]
+categories = ["mathematics", "science", "text-processing"]
+publish = false
+
+[features]
+# The function that writes a model file. An application that only reads one leaves it off.
+write = []
+
+[lints]
+workspace = true
