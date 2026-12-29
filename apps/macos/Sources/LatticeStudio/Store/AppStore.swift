@@ -91,6 +91,7 @@ final class AppStore {
     // Honest-label contract: this flag selects the binary AND anchors the label in each turn
     // bubble at send time. A GPU-flagged run NEVER appears with a CPU label, and vice versa.
     var chatUseGPU: Bool = false
+    var chatWindow: Int? { didSet { chatLoadError = nil } }
     // Selections — survive navigation.
     var chatSelectedModelName: String = "" { didSet { chatLoadError = nil } }
     var chatAdapter: AdapterInfo? { didSet { chatLoadError = nil } }
@@ -159,7 +160,11 @@ final class AppStore {
     private var chatSessionArgs: [String] = []
     private var residentAdapter: AdapterInfo?
     private weak var sessionTurn: LiveRun?
-    private enum ChatPhase { case idle, loading, closing }
+    private enum ChatPhase: Equatable {
+        case idle, closing
+        case loading(requested: Int?, firstLine: String?)
+        case ready(requested: Int?, actual: Int?)
+    }
     private var chatPhase = ChatPhase.idle
     private let startChat: ([String]) throws -> RunHandle?
 
@@ -192,8 +197,8 @@ final class AppStore {
     }
 
     func loadedForChat(_ model: ModelInfo?) -> Bool {
-        guard let model else { return false }
-        return !isChatModelLoading && residentModel?.id == model.id && residentAdapter == chatAdapter
+        guard let model, case let .ready(requested, _) = chatPhase else { return false }
+        return requested == chatWindow && residentModel?.id == model.id && residentAdapter == chatAdapter
     }
 
     private var idleChatSession: RunHandle? {
@@ -244,10 +249,15 @@ final class AppStore {
         return models.first { $0.id == chatSessionModelPath && $0.canServe }
     }
 
-    /// True from the moment a serve process is spawned until it emits `ready` (model resident).
-    /// The process is `isRunning` the instant it spawns, well before the weights finish loading,
-    /// so this flag — not `isChatSessionWarm` — is what gates the honest LOADED state.
-    var isChatModelLoading: Bool { chatPhase == .loading }
+    var isChatModelLoading: Bool {
+        if case .loading = chatPhase { return true }
+        return false
+    }
+
+    var activeChatWindow: Int? {
+        guard case let .ready(_, actual) = chatPhase else { return nil }
+        return actual
+    }
     /// Last chat-session spawn error (nil when none). Surfaced by the Load button.
     var chatLoadError: String? = nil
 
@@ -315,7 +325,7 @@ final class AppStore {
          startChat: @escaping ([String]) throws -> RunHandle? = { args in
              guard let spec = LatticeBridge.launchSpec(.chatMetal, args: args) else { return nil }
              let h = RunHandle()
-             try h.start(spec, recordLaunch: true)
+             try h.start(spec, recordLaunch: true, interactive: true)
              return h
          }) {
         self.startChat = startChat
@@ -421,13 +431,14 @@ final class AppStore {
         screen == .chat || !hasNoModels || jobsRunning > 0 || serveDisplayRunning
     }
 
-    enum Residency { case loaded, loading, perMessage, notLoaded }
+    enum Residency { case loaded, loading, closing, perMessage, notLoaded }
 
     /// Whether Chat holds `model` in memory. On the CPU it runs one process per message, so the
     /// model never stays between two of them. A 4-bit copy runs on the GPU only.
     func residency(of model: ModelInfo) -> Residency {
         if !chatUseGPU, model.supportsChat(useGPU: false) { return .perMessage }
         if isChatModelLoading { return chatWarmModelName == model.name ? .loading : .notLoaded }
+        if isClosingChat { return chatSessionModelPath == model.id ? .closing : .notLoaded }
         return loadedForChat(model) ? .loaded : .notLoaded
     }
 
@@ -493,7 +504,8 @@ final class AppStore {
     func chatConfig(for model: ModelInfo, environment: [String: String] = ProcessInfo.processInfo.environment) -> GenConfig {
         let binary: LatticeBinary = chatUseGPU ? .chatMetal : .generateLora
         return GenConfig(modelDir: model.path, tokenizerDir: model.tokenizerSibling(for: binary, environment: environment),
-                         adapter: chatAdapter, prompt: "", maxTokens: 1, useGPU: chatUseGPU)
+                         adapter: chatAdapter, prompt: "", maxTokens: 1, useGPU: chatUseGPU,
+                         maxContext: chatUseGPU ? chatWindow : nil)
     }
 
     /// Whether a job is currently running (drives the sidebar "Jobs" footer). The engine runs
@@ -640,9 +652,7 @@ final class AppStore {
             // download_done events are handled by downloadModel's dedicated RunHandle;
             // they should never reach a LiveRun's consume path.
             break
-        case .ready:
-            // ready (model-loaded) is intercepted in the chat session's onEvent handler to clear
-            // the loading flag; it carries no per-run state, so consume is a no-op.
+        case .ready, .chatReady:
             break
         case .httpRequest:
             // http_request telemetry is consumed by ServeController's own onEvent handler into
@@ -724,10 +734,7 @@ final class AppStore {
 
     /// Launch (or reuse) a persistent `chat_metal --json --serve` session and send one request.
     ///
-    /// Keeps the model resident in GPU memory between chat turns by writing JSON request objects
-    /// to the session's stdin. A new session is spawned on the first send, and on any subsequent
-    /// send where the model, tokenizer or adapter has changed. The existing session is reused for
-    /// sends that target the same weights.
+    /// Model, tokenizer, adapter and context are fixed for the lifetime of a Metal session.
     ///
     /// Isolated to the Chat GPU flow; Train/Eval screens continue to use `runGenerate` unchanged.
     @discardableResult
@@ -783,7 +790,7 @@ final class AppStore {
     ///
     /// Backs the "Load model" button: spawns (or reuses) the serve process so the weights become
     /// resident before the first message, turning the first turn's multi-second cold load into an
-    /// up-front, visible step. No-op when a session for these exact weights and tokenizer is already warm.
+    /// up-front, visible step. Only an identical launch can reuse the session.
     @MainActor
     func warmChatSession(_ config: GenConfig) {
         guard jobsRunning == 0 else { return }
@@ -798,7 +805,7 @@ final class AppStore {
         h.closeInput()
     }
 
-    /// Reuse or start a persistent chat_metal session for this model, tokenizer and adapter.
+    /// Reuse or start a persistent chat_metal session.
     /// A replacement resumes here after the old session exits. A preload sends no request.
     private func launchChat(_ next: ChatLaunch) {
         let config = next.config
@@ -826,7 +833,6 @@ final class AppStore {
         }
         let h: RunHandle
         if let current = chatSessionHandle {
-            // Tear down the existing session if the model, tokenizer or adapter has changed.
             guard isChatSessionWarm, matchesChatSession(config) else {
                 // terminate() only signals. Even an exited process may still have a pending callback.
                 pendingChat = next
@@ -847,6 +853,11 @@ final class AppStore {
             installChatSession(h, for: config, turn: turn)
         }
         guard let request = next.request, case let .metal(line) = request.input else { return }
+        if isChatModelLoading, let requested = config.maxContext {
+            // Older binaries ignore unknown flags. Keep the first line here until the engine confirms.
+            chatPhase = .loading(requested: requested, firstLine: line)
+            return
+        }
         do {
             try h.send(line: line)
         } catch {
@@ -854,6 +865,28 @@ final class AppStore {
             closeChatSession()
             fail(error.localizedDescription)
         }
+    }
+
+    private func chatReady(_ h: RunHandle, actual: Int?) {
+        guard case let .loading(requested, line) = chatPhase else { return }
+        func reject(_ reason: String) {
+            let turn = sessionTurn
+            sessionTurn = nil
+            chatLoadError = reason
+            closeChatSession()
+            guard let turn, turn === liveRun, turn.isActive else { return }
+            turn.failureReason = reason
+            finish(turn, code: 1)
+        }
+        if let requested, actual != requested {
+            let detail = actual.map { "The engine loaded a window of \($0.formatted()) tokens." }
+                ?? "This build of chat_metal didn’t report a window. Update chat_metal."
+            return reject("\(detail) You selected \(requested.formatted()) tokens. Choose Default to send a new message.")
+        }
+        chatPhase = .ready(requested: requested, actual: actual)
+        guard let line, let turn = sessionTurn, turn === liveRun, turn.isActive, !turn.cancelled else { return }
+        do { try h.send(line: line) }
+        catch { reject(error.localizedDescription) }
     }
 
     func matchesChatSession(_ config: GenConfig) -> Bool {
@@ -865,17 +898,15 @@ final class AppStore {
         chatSessionArgs = config.modelArgs
         residentAdapter = config.adapter
         sessionTurn = turn
-        // A spawn means the weights load now; surface that as model-loading so the UI shows
-        // the same LOADING state whether the user pressed Load first or sent a cold message.
-        chatPhase = .loading
+        chatPhase = .loading(requested: config.maxContext, firstLine: nil)
         h.onEvent = { [weak self, weak h] ev in
             guard let self, let h, self.chatSessionHandle === h, !h.stopped, !self.isClosingChat else { return }
-            // `ready` fires once when the weights finish loading. Clear the loading flag even
-            // when no generation turn is in flight (the Load button warms with no request).
-            if case .ready = ev {
-                self.chatPhase = .idle
-                return
+            switch ev {
+            case .ready: return self.chatReady(h, actual: nil)
+            case .chatReady(let limit): return self.chatReady(h, actual: limit)
+            default: break
             }
+            if case .loading(.some, _) = self.chatPhase { return }
             // Route generation events to the current chat LiveRun only while it is in flight.
             guard let lr = self.sessionTurn, lr === self.liveRun, lr.status == .running else { return }
             self.consume(ev, into: lr)
@@ -898,6 +929,10 @@ final class AppStore {
             // session or fail its active turn. Only the current handle can release a pending
             // launch, even if the user has switched back to the original model.
             guard let self, let h, self.chatSessionHandle === h else { return }
+            var earlyExit: String?
+            if case let .loading(requested?, _) = self.chatPhase, !h.stopped {
+                earlyExit = "chat_metal closed before confirming \(requested.formatted()) tokens. Check the model and engine version or choose Default."
+            }
             let unexpected = !self.isClosingChat && !h.stopped && code != 0
             let name = self.residentAdapter?.weightFile?.lastPathComponent ?? self.chatSessionModelPath
             self.chatSessionHandle = nil
@@ -917,7 +952,10 @@ final class AppStore {
                 }
                 self.launchChat(next)
             } else if let turn, turn.isActive {
+                if let earlyExit { turn.failureReason = earlyExit }
                 self.finish(turn, code: code == 0 ? 1 : code)
+            } else if let earlyExit {
+                self.chatLoadError = earlyExit
             } else if unexpected {
                 self.chatLoadError = "Couldn’t load \(name). Check the model and weights."
             }

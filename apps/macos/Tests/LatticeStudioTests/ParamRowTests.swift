@@ -27,6 +27,6 @@ final class ParamRowTests: XCTestCase {
     }
 
     func testModelMenuName() throws {
-        try check("ParamRowMenu", ".pickerStyle(.menu)")
+        try check("ParamRowMenu", ".menuIndicator(.hidden)")
     }
 }

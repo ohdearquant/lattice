@@ -68,6 +68,7 @@ struct MainColumn: View {
         let (text, dot, ink, help) = switch store.residency(of: model) {
         case .loaded: ("Loaded", Theme.Palette.success, Theme.Palette.success, "In GPU memory for Chat")
         case .loading: ("Loading…", Theme.Palette.signal, Theme.Palette.signal, "Loading into GPU memory")
+        case .closing: ("Closing…", Theme.Palette.signal, Theme.Palette.signal, "Leaving GPU memory")
         case .perMessage: ("Loads for each message", Theme.Palette.idle, Theme.Palette.textTertiary,
                            "On the CPU, Chat loads the model for every message and releases it after the answer.")
         case .notLoaded: ("Not loaded", Theme.Palette.idle, Theme.Palette.textTertiary,
@@ -108,14 +109,20 @@ struct MainColumn: View {
         guard let model = store.shownModel else { return nil }
         // The title of a catalog model already names its size, and that of a 4-bit copy its format.
         var parts = [model.params, model.format.label].compactMap { $0 }.filter { !model.title.contains($0) }
-        if let ctx = model.contextLength { parts.append(contextLabel(ctx)) }
+        // A loaded chat has a window of its own, usually far below what the model was trained for.
+        if store.selection == .chat, store.chatUseGPU, store.loadedForChat(model), let window = store.activeChatWindow {
+            parts.append("\(window.formatted())-token window")
+        } else if let ctx = model.contextLength {
+            parts.append(contextLabel(ctx))
+        }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    /// What the model was trained for. The window a chat runs with is a setting of its own.
     private func contextLabel(_ ctx: Int) -> String {
-        if ctx >= 1024 && ctx % 1024 == 0 { return "\(ctx / 1024)k context" }
-        if ctx >= 1000 { return "\(ctx / 1000)k context" }
-        return "\(ctx) context"
+        if ctx >= 1024 && ctx % 1024 == 0 { return "up to \(ctx / 1024)k context" }
+        if ctx >= 1000 { return "up to \(ctx / 1000)k context" }
+        return "up to \(ctx) context"
     }
 
     // MARK: Verb tab bar
@@ -190,7 +197,7 @@ private func studioPreviewStore() -> AppStore {
                   format: .bf16, dtype: "BF16", sizeBytes: 1_743_512_576, fileCount: 4, hasTokenizer: true,
                   layerSummary: "18 linear · 6 full attention", hidden: 1024, vocab: 248320, contextLength: 262144, canTrain: true),
         ModelInfo(name: "all-minilm-l6-v2", path: root.appendingPathComponent("all-minilm-l6-v2", isDirectory: true),
-                  format: .embedding, dtype: "Unknown", sizeBytes: 90_871_712, fileCount: 3, hasTokenizer: true,
+                  format: .embedding, sizeBytes: 90_871_712, fileCount: 3, hasTokenizer: true,
                   layerSummary: "6 layers", hidden: 384, isEmbedding: true)
     ]
     store.embedText = "A boat enters the harbor.\nA sailboat arrives in port.\nFresh bread from the oven."

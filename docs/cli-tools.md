@@ -210,9 +210,12 @@ printf '{"prompt":"Say hi in one word.","max_tokens":6}\n' \
 [chat_metal] GPU Metal bf16: 6 prompt + 6 gen in 109ms = 55.0 tok/s | cache: FullRefill reused 0/6
 ```
 
-The `ready` event fires once the model is fully loaded and resident, before any request is read,
-so the app can show an honest "loaded" state without sending a generation request first. The
-process exits cleanly on stdin EOF or a broken output pipe.
+The engine sends `ready` after loading and before reading the first request. New builds include
+`max_context`, the number of tokens available for the prompt and generation together after the
+model limit is applied. For example, a 16,384-token window produces
+`@@lattice {"ev":"ready","max_context":16384}`. The older recording above omits that field.
+A client that needs a particular window should wait for `ready` and check the reported limit
+before sending text. The process exits on stdin EOF or a broken output pipe.
 
 Interactive REPL mode (no `--json`), one line piped in over stdin:
 

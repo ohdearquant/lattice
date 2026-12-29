@@ -174,8 +174,8 @@ private struct ModelInspection: View {
             well("FORMAT", storageFormat),
             well("SIZE", inspectByteFormatter.string(fromByteCount: model.sizeBytes)),
             well("FILES", "\(model.fileCount)"),
-            well("CONFIG DTYPE", model.dtype),
         ]
+        if let dtype = model.dtype { ws.append(well("CONFIG DTYPE", dtype)) }
         if let params = model.params { ws.append(well("PARAMS", params)) }
         if let hidden = model.hidden { ws.append(well("HIDDEN", "\(hidden)")) }
         if let ffn = model.intermediateSize { ws.append(well("FFN", "\(ffn)")) }

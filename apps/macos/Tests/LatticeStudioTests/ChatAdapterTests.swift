@@ -464,10 +464,13 @@ import XCTest
         let training = LiveRun(kind: .train, modelName: model.name)
         XCTAssertTrue(store.begin(training))
         let unload = try XCTUnwrap(store.unloadChatAction)
+        store.chatUseGPU = true
         unload()
         XCTAssertTrue(h.stopped)
         XCTAssertNil(store.unloadChatAction)
+        XCTAssertEqual(store.residency(of: model), .closing)
         h.onExit?(15)
+        XCTAssertEqual(store.residency(of: model), .notLoaded)
         XCTAssertNil(store.chatWarmModelName)
         XCTAssertNil(store.chatLoadError)
         XCTAssertTrue(store.liveRun === training)
@@ -583,6 +586,190 @@ import XCTest
         store.installChatSession(h, for: store.chatConfig(for: model, environment: [:]), turn: nil)
         h.onEvent?(.ready)
         return h
+    }
+
+    func testChatWindowBelongsToTheMetalLaunchAndRetry() throws {
+        let (store, model, adapter, _) = try fixture()
+        let flags = ["--model-dir", model.path.path]
+        let weights = try XCTUnwrap(adapter.weightFile).path
+        store.chatUseGPU = true
+        XCTAssertEqual(store.chatConfig(for: model, environment: [:]).modelArgs, flags)
+        store.chatWindow = 16_384
+        store.chatAdapter = adapter
+        let long = store.chatConfig(for: model, environment: [:])
+        XCTAssertEqual(long.modelArgs, flags + ["--max-context", "16384", "--lora", weights])
+        let turn = model.chatTurn(prompt: "Hello", config: long, thinking: false)
+        store.chatUseGPU = false
+        let cpu = store.chatConfig(for: model, environment: [:])
+        XCTAssertNil(cpu.maxContext)
+        XCTAssertEqual(cpu.modelArgs, flags + ["--lora", weights])
+        var copy = long
+        copy.useGPU = false
+        XCTAssertFalse(copy.args.contains("--max-context"))
+        store.chatWindow = nil
+        XCTAssertEqual(turn.retryConfig?.modelArgs, long.modelArgs)
+    }
+
+    func testChatWindowDecodesOnlyConfirmedTokenCounts() {
+        for extra in ["", #","port":11435"#, #","max_context":0"#, #","max_context":-1"#,
+                      #","max_context":"16384""#, #","max_context":16384,"port":11435"#] {
+            XCTAssertEqual(LatticeEventParser.parse(line: #"@@lattice {"ev":"ready"\#(extra)}"#), .ready)
+        }
+        XCTAssertEqual(LatticeEventParser.parse(line: #"@@lattice {"ev":"ready","max_context":10752}"#), .chatReady(10_752))
+    }
+
+    func testChatWindowRejectsOldOrCappedSessionsAndEarlyExit() throws {
+        let (_, model, _, _) = try fixture()
+        let events: [LatticeEvent?] = [.ready, .chatReady(4096), .chatReady(32_768), nil]
+        for event in events {
+            let h = RunHandle()
+            let store = AppStore(historyFolder: nil, saveSession: false) { _ in h }
+            store.models = [model]
+            store.chatUseGPU = true
+            store.chatWindow = 16_384
+            let turn = store.runChatGPU(store.chatConfig(for: model, environment: [:]))
+            var completions = 0
+            turn.onComplete = { _ in completions += 1 }
+            h.onEvent?(.genToken(.init(token: "early", done: true)))
+            XCTAssertEqual(turn.status, .running)
+            if let event { h.onEvent?(event) } else { h.onExit?(0) }
+            XCTAssertEqual(turn.status, .failed)
+            XCTAssertEqual(turn.genText, "")
+            XCTAssertTrue(turn.failureReason?.contains("Default") == true)
+            XCTAssertNil(store.activeChatWindow)
+            h.onEvent?(.chatReady(16_384))
+            h.onExit?(1)
+            XCTAssertFalse(store.hasChatSession)
+            XCTAssertEqual(completions, 1)
+            XCTAssertEqual(store.runs.count, 1)
+        }
+    }
+
+    func testChatWindowDefaultShowsTheActualLimitAndCancelsPendingSwitch() throws {
+        let (_, model, _, _) = try fixture()
+        let store = AppStore(historyFolder: nil, saveSession: false) { _ in
+            XCTFail("A cancelled switch must never start")
+            return nil
+        }
+        store.models = [model]
+        store.chatUseGPU = true
+        let h = try chatHandle()
+        defer { h.closeInput() }
+        store.installChatSession(h, for: store.chatConfig(for: model, environment: [:]), turn: nil)
+        h.onEvent?(.chatReady(3072))
+        XCTAssertTrue(store.loadedForChat(model))
+        XCTAssertEqual(store.activeChatWindow, 3072)
+        store.chatWindow = 16_384
+        XCTAssertFalse(store.loadedForChat(model))
+        let turn = store.runChatGPU(store.chatConfig(for: model, environment: [:]))
+        XCTAssertNil(store.activeChatWindow)
+        let cancel = try XCTUnwrap(store.cancelChatSwitchAction)
+        cancel()
+        h.onExit?(15)
+        XCTAssertTrue(turn.cancelled)
+        XCTAssertEqual(turn.status, .failed)
+        XCTAssertNil(store.cancelChatSwitchAction)
+    }
+
+    func testChatWindowPreloadAndStopBeforeReady() throws {
+        let (_, model, _, _) = try fixture()
+        let h = try chatHandle()
+        defer { h.closeInput() }
+        let store = AppStore(historyFolder: nil, saveSession: false) { _ in h }
+        store.models = [model]
+        store.chatUseGPU = true
+        store.chatWindow = 16_384
+        let config = store.chatConfig(for: model, environment: [:])
+        store.warmChatSession(config)
+        XCTAssertTrue(store.isChatModelLoading)
+        XCTAssertNil(store.activeChatWindow)
+        let turn = store.runChatGPU(config)
+        XCTAssertTrue(store.isChatModelLoading)
+        store.stopRun()
+        h.onEvent?(.chatReady(16_384))
+        XCTAssertNil(store.activeChatWindow)
+        h.onExit?(15)
+        XCTAssertTrue(turn.cancelled)
+        XCTAssertEqual(turn.status, .failed)
+        XCTAssertNil(store.chatLoadError)
+        let old = RunHandle()
+        store.installChatSession(old, for: config, turn: nil)
+        old.onEvent?(.ready)
+        XCTAssertTrue(store.chatLoadError?.contains("chat_metal") == true)
+        XCTAssertTrue(store.isClosingChat)
+    }
+
+    func testChatWindowSwitchSendsOnceAfterConfirmation() async throws {
+        let (_, model, _, _) = try fixture()
+        var starts: [[String]] = []
+        var replacement: RunHandle?
+        let store = AppStore(historyFolder: nil, saveSession: false) { args in
+            starts.append(args)
+            replacement = try self.chatHandle()
+            return replacement
+        }
+        defer { replacement?.closeInput() }
+        let old = try readyChat(store, model)
+        let exit = try XCTUnwrap(old.onExit)
+        let retired = expectation(description: "old process exited")
+        old.onExit = { code in
+            exit(code)
+            retired.fulfill()
+        }
+        XCTAssertTrue(store.loadedForChat(model))
+        XCTAssertNil(store.activeChatWindow)
+        store.chatWindow = 16_384
+        var config = store.chatConfig(for: model, environment: [:])
+        config.prompt = "A new turn\n你好"
+        XCTAssertFalse(store.loadedForChat(model))
+        XCTAssertFalse(store.matchesChatSession(config))
+        store.warmChatSession(config)
+        XCTAssertTrue(store.isClosingChat)
+        XCTAssertTrue(starts.isEmpty)
+        await fulfillment(of: [retired], timeout: 5)
+        let h = try XCTUnwrap(replacement)
+        XCTAssertEqual(starts, [["--json", "--serve"] + config.modelArgs])
+        old.onEvent?(.chatReady(16_384))
+        XCTAssertTrue(store.isChatModelLoading)
+
+        // cat echoes in pipe order. The marker exposes an early write without a sleep.
+        let seen = expectation(description: "input up to marker drained")
+        let consume = try XCTUnwrap(h.onEvent)
+        var lines: [String] = []
+        h.onEvent = { event in
+            if case .status(let line) = event {
+                if line == "marker" {
+                    seen.fulfill()
+                    return
+                }
+                lines.append(line)
+            }
+            consume(event)
+        }
+        let turn = store.runChatGPU(config)
+        XCTAssertEqual(starts.count, 1)
+        try h.send(line: "marker")
+        await fulfillment(of: [seen], timeout: 5)
+        XCTAssertTrue(lines.isEmpty)
+        h.onEvent?(.chatReady(16_384))
+        h.onEvent?(.chatReady(4096))
+        XCTAssertEqual(store.activeChatWindow, 16_384)
+        XCTAssertTrue(store.loadedForChat(model))
+        let drained = expectation(description: "all requests drained")
+        let finish = try XCTUnwrap(h.onExit)
+        h.onExit = { _ in drained.fulfill() }
+        h.closeInput()
+        await fulfillment(of: [drained], timeout: 5)
+        XCTAssertEqual(lines.count, 1)
+        let line = try XCTUnwrap(lines.first)
+        let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        XCTAssertEqual(request?["prompt"] as? String, config.prompt)
+        XCTAssertNil(request?["max_context"])
+        h.onEvent?(.genToken(.init(token: "current", done: true)))
+        finish(0)
+        XCTAssertNil(store.activeChatWindow)
+        XCTAssertEqual(turn.status, .done)
+        XCTAssertEqual(store.runs.count, 1)
     }
 
     func testSwitchWaitsForExitAndSendsOneLineToTheReplacement() async throws {

@@ -269,14 +269,42 @@ struct ParamRowMenu: View {
             Text(label)
                 .instrumentLabel()
             Spacer()
-            Picker("", selection: $selection) {
-                ForEach(options, id: \.self) { opt in
-                    Text(title(opt)).tag(opt)
+            // The same well as an editable field, plus a chevron: this value can be changed.
+            Menu {
+                Picker(label, selection: $selection) {
+                    ForEach(options, id: \.self) { opt in
+                        Text(title(opt)).tag(opt)
+                    }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                HStack(spacing: Theme.Space.sm) {
+                    Text(title(selection))
+                        .font(Theme.Fonts.readout)
+                        .foregroundStyle(Theme.Palette.ink)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(Theme.Fonts.micro)
+                        .foregroundStyle(Theme.Palette.inkDim)
+                }
+                .padding(.horizontal, Theme.Space.sm)
+                .padding(.vertical, Theme.Space.xs)
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(Theme.Palette.wellSink)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .strokeBorder(Theme.Palette.borderStrong, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
             }
-            .pickerStyle(.menu).accessibilityLabel(Text(label))
-            .labelsHidden()
-            .font(Theme.Fonts.readout)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden).accessibilityLabel(Text(label))
+            .accessibilityValue(Text(title(selection)))
             .fixedSize()
         }
         .frame(height: Theme.Space.rowHeightComfortable)

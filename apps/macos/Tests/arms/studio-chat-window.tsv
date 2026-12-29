@@ -1,0 +1,5 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/Drivers.swift	if useGPU, let maxContext { a += ["--max-context", String(maxContext)] }		ChatAdapterTests/testChatWindowBelongsToTheMetalLaunchAndRetry
+apps/macos/Sources/LatticeStudio/Bridge/LatticeEvents.swift	return .chatReady(chat.max_context)	return .ready	ChatAdapterTests/testChatWindowDecodesOnlyConfirmedTokenCounts
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	if let requested, actual != requested {	if let requested, actual != nil, actual != requested {	ChatAdapterTests/testChatWindowRejectsOldOrCappedSessionsAndEarlyExit
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	if isChatModelLoading, let requested = config.maxContext {	if isClosingChat, let requested = config.maxContext {	ChatAdapterTests/testChatWindowSwitchSendsOnceAfterConfirmation

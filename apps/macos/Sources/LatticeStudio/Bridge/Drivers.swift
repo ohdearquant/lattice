@@ -201,6 +201,9 @@ struct TrainConfig: Equatable {
 enum QuantMethod {
     case q4        // `quantize_q4` — plain Q4_0, no rotation
     case quarot    // `quantize_quarot` — Hadamard-rotated Q4_0; requires a seed
+
+    /// What Studio adds to a model folder's name for the copy it saves beside it.
+    var folderSuffix: String { self == .q4 ? "-q4" : "-q4-quarot" }
 }
 
 /// Configuration for `quantize_q4` or `quantize_quarot`.
@@ -222,7 +225,7 @@ struct QuantConfig {
     private let token = UUID()
     private var parent: URL { modelDir.deletingLastPathComponent() }
     var outputDir: URL {
-        parent.appendingPathComponent(modelDir.lastPathComponent + (method == .q4 ? "-q4" : "-q4-quarot"), isDirectory: true)
+        parent.appendingPathComponent(modelDir.lastPathComponent + method.folderSuffix, isDirectory: true)
     }
     var staging: URL { parent.appendingPathComponent(".quantizing-\(token)", isDirectory: true) }
 
@@ -350,6 +353,8 @@ struct GenConfig {
     /// When true, dispatch to `chat_metal` (GPU Metal) instead of `generate_lora` (CPU).
     /// Setting this to true on a non-bf16 model is valid: chat_metal auto-detects Q4.
     var useGPU: Bool = false
+    /// Metal session limit. Leave unset to use the engine default.
+    var maxContext: Int? = nil
 
     var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
 
@@ -404,6 +409,7 @@ struct GenConfig {
         if let tokDir = tokenizerDir {
             a += ["--tokenizer-dir", tokDir.path]
         }
+        if useGPU, let maxContext { a += ["--max-context", String(maxContext)] }
         if let adapter { a += ["--lora", (adapter.weightFile ?? adapter.path).path] }
         return a
     }

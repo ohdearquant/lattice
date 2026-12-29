@@ -1,0 +1,4 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	if isClosingChat { return chatSessionModelPath == model.id ? .closing : .notLoaded }	if isClosingChat { return .notLoaded }	ChatAdapterTests/testUnloadIdleChatPreservesTrainingAndConversation
+apps/macos/Sources/LatticeStudio/Bridge/Drivers.swift	var folderSuffix: String { self == .q4 ? "-q4" : "-q4-quarot" }	var folderSuffix: String { self == .q4 ? "-q4-quarot" : "-q4" }	ModelLibraryTests/testSavedCopiesAreNamedAfterTheirModel
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	format: format, params: params, dtype: dtype,	format: format, params: params, dtype: dtype ?? "Unknown",	ModelLibraryTests/testInspectSeparatesFormatFromConfiguredTextDtype
