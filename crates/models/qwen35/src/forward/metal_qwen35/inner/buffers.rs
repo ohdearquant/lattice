@@ -114,7 +114,7 @@ impl Q4WeightBuf {
     /// Wrap a no-copy Metal buffer backed by `mmap` with a non-zero payload offset.
     ///
     /// The GPU is the only thing that will ever read these bytes, so the
-    /// caller must present the [`Q4BlocksChecked`](lattice_weights::q4_weights::Q4BlocksChecked) witness that
+    /// caller must present the [`Q4BlocksChecked`] witness that
     /// `open_and_mmap_q4_file` issues for an eagerly checked mapping.
     /// A caller that deferred the block check has no witness to pass and
     /// cannot reach this constructor without visibly unwrapping a `None`.

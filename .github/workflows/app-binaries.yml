@@ -88,6 +88,7 @@ jobs:
       swift: ${{ steps.filter.outputs.swift }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 5 || 360 }}
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 3 || 0 }}
       - id: filter
