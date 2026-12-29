@@ -64,8 +64,9 @@ fn search(
 - **The caller brings SHA-256** by implementing the trait `Sha256`, so this crate stays without packages.
 - **Nothing is cut.** A blank text, or one of more than 512 tokens, refuses the whole request and names its position.
   `count` gives the number of tokens before the call, and each row says how many were read.
-- **Requests can be stopped.** The last argument of `embed` is asked before each text. A text that has started runs to its
-  end.
+- **Requests can be stopped.** `embed` checks the caller's stop signal before tokenizing each text, before reading
+  its word rows, between successive layers and before returning. It finishes the current layer and discards the
+  entire batch if stopped.
 - **Every batch carries an `Identity`.** Store it beside the vectors, and compare two vectors only when all its fields are
   equal. The last step uses `f64`, so the final bits differ from those of `Encoder::encode`: do not mix the two.
 - **Word rows** stay in the file (`WordStorage::PrivateFile`, when nothing else can write to it) or are kept in memory as

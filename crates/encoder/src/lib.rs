@@ -33,7 +33,8 @@ mod lanes;
 mod strict;
 mod tokenizer;
 pub use strict::{
-    Batch, Embedding, Identity, Pin, RequestError, Sha256, StrictEncoder, WordStorage,
+    Batch, Embedding, Identity, Mean, MeanBatch, Pin, RequestError, Sha256, StrictEncoder,
+    WordStorage,
 };
 #[cfg(any(test, feature = "write"))]
 pub mod write;
@@ -91,14 +92,19 @@ impl Encoder {
     /// When a word row cannot be read, or the content of the file gives no vector.
     pub fn encode(&self, role: Role, text: &str) -> Result<Vec<f32>, Error> {
         let hidden = self.embed(&self.tokenize(role, text)?)?;
-        let vector = lanes::forward(self.shape, &self.weights, hidden, kernels::Output::Unit);
-        // Where the squares are too small or too large for f32, the length comes out wrong.
-        let square: f32 = vector.iter().map(|x| x * x).sum();
-        if (square - 1.0).abs() < 1e-3 {
-            Ok(vector)
-        } else {
-            Err(Error::File("the weights give no vector of length 1"))
-        }
+        lanes::forward(
+            self.shape,
+            &self.weights,
+            hidden,
+            kernels::Output::Unit,
+            &mut || false,
+        )
+        .filter(|vector| {
+            // Where the squares are too small or too large for f32, the length comes out wrong.
+            let square: f32 = vector.iter().map(|x| x * x).sum();
+            (square - 1.0).abs() < 1e-3
+        })
+        .ok_or(Error::File("the weights give no vector of length 1"))
     }
 
     /// The number of pieces of `text` with the prefix of its role, however many there are.

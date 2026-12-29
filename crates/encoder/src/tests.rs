@@ -745,8 +745,11 @@ fn both_kinds_of_lanes_give_the_same_bits() {
         let weights = noise.values(SHAPE.weights());
         for output in [Output::Unit, Output::Sum] {
             assert_eq!(
-                bits(&forward(SHAPE, &weights, hidden.clone(), output)),
-                bits(&layers::<Plain>(SHAPE, &weights, hidden.clone(), output)),
+                bits(&forward(SHAPE, &weights, hidden.clone(), output, &mut || false).unwrap()),
+                bits(
+                    &layers::<Plain>(SHAPE, &weights, hidden.clone(), output, &mut || false)
+                        .unwrap()
+                ),
                 "{count} pieces"
             );
         }
@@ -855,6 +858,16 @@ mod strict {
         }
     }
 
+    fn reference(mean: &[f32]) -> Vec<u32> {
+        let length = mean
+            .iter()
+            .fold(0.0_f64, |acc, &x| acc + f64::from(x) * f64::from(x))
+            .sqrt();
+        mean.iter()
+            .map(|&x| ((f64::from(x) / length) as f32).to_bits())
+            .collect::<Vec<_>>()
+    }
+
     #[test]
     fn same_rows_until_the_last_normalization() {
         let bytes = artifact();
@@ -871,7 +884,14 @@ mod strict {
         );
         let old_vector = old.encode(role, text).unwrap();
         assert_eq!(digest(bits(&old_vector)), 0xf8e9_f858_1020_6bc1);
-        let sum = layers::<Plain>(SHAPE, &old.weights, old.embed(&ids).unwrap(), Output::Sum);
+        let sum = layers::<Plain>(
+            SHAPE,
+            &old.weights,
+            old.embed(&ids).unwrap(),
+            Output::Sum,
+            &mut || false,
+        )
+        .unwrap();
         assert_eq!(
             bits(&crate::kernels::pool::<Plain>(
                 &sum,
@@ -880,15 +900,6 @@ mod strict {
             )),
             bits(&old_vector)
         );
-        let reference = |mean: &[f32]| {
-            let length = mean
-                .iter()
-                .fold(0.0_f64, |acc, &x| acc + f64::from(x) * f64::from(x))
-                .sqrt();
-            mean.iter()
-                .map(|&x| ((f64::from(x) / length) as f32).to_bits())
-                .collect::<Vec<_>>()
-        };
         let mean = sum.iter().map(|x| x / ids.len() as f32).collect::<Vec<_>>();
         let batch = checked.embed(role, &[text], || false).unwrap();
         assert_eq!(batch.identity, checked.identity());
@@ -898,6 +909,8 @@ mod strict {
         assert_eq!(batch.identity.dimension, SHAPE.width as u32);
         assert_eq!(batch.role, role);
         assert_eq!(batch.rows[0].tokens, ids.len());
+        let raw = checked.means(role, &[text], || false).unwrap();
+        assert_eq!(bits(&raw.rows[0].values), bits(&mean));
         assert_eq!(bits(&batch.rows[0].vector), reference(&mean));
         assert_ne!(bits(&batch.rows[0].vector), reference(&old_vector));
     }
@@ -923,8 +936,14 @@ mod strict {
             let batch = m.embed(role, &texts, || false).unwrap();
             assert_eq!(batch.identity, model.identity());
             assert_eq!(batch.rows.len(), texts.len());
-            for (row, text) in batch.rows.iter().zip(texts) {
+            let raw = m.means(role, &texts, || false).unwrap();
+            assert_eq!(raw.identity, batch.identity);
+            assert_eq!(raw.role, role);
+            assert_eq!(raw.rows.len(), texts.len());
+            for ((row, text), mean) in batch.rows.iter().zip(texts).zip(raw.rows) {
                 assert_eq!(row.tokens, m.count(role, text).unwrap());
+                assert_eq!(mean.tokens, row.tokens);
+                assert_eq!(reference(&mean.values), bits(&row.vector));
             }
             batch
                 .rows
@@ -982,39 +1001,79 @@ mod strict {
         ));
         // Force a read failure if the first item is evaluated before validating the last.
         writer.set_len(0).unwrap();
-        let embed = |texts: &[&str]| model.embed(role, texts, || false);
-        assert!(matches!(embed(&[]), Err(RequestError::EmptyBatch)));
-        for blank in ["", " \t\n"] {
+        for raw in [false, true] {
+            let embed = |texts: &[&str]| {
+                if raw {
+                    model.means(role, texts, || false).map(drop)
+                } else {
+                    model.embed(role, texts, || false).map(drop)
+                }
+            };
+            assert!(matches!(embed(&[]), Err(RequestError::EmptyBatch)));
+            for blank in ["", " \t\n"] {
+                assert!(matches!(
+                    embed(&["b", blank]),
+                    Err(RequestError::Empty { index: 1 })
+                ));
+            }
             assert!(matches!(
-                embed(&["b", blank]),
-                Err(RequestError::Empty { index: 1 })
+                embed(&["b", &over]),
+                Err(RequestError::TooLong {
+                    index: 1,
+                    actual: 513,
+                    limit: 512
+                })
+            ));
+            assert!(matches!(
+                embed(&["b"]),
+                Err(RequestError::Model(Error::Io(_)))
             ));
         }
-        assert!(matches!(
-            embed(&["b", &over]),
-            Err(RequestError::TooLong {
-                index: 1,
-                actual: 513,
-                limit: 512
-            })
-        ));
-        assert!(matches!(
-            embed(&["b"]),
-            Err(RequestError::Model(Error::Io(_)))
-        ));
+    }
+
+    #[test]
+    fn stop_does_not_read_the_next_layer() {
+        let one = Shape { layers: 1, ..SHAPE };
+        let weights = vec![0.0; one.weights()];
+        // The second layer is deliberately absent. Even its first read would panic.
+        let hidden = vec![0.0; SHAPE.width];
+        assert!(forward(one, &weights, hidden.clone(), Output::Sum, &mut || true).is_some());
+        assert!(forward(SHAPE, &weights, hidden, Output::Sum, &mut || true).is_none());
     }
 
     #[test]
     fn stop_discards_even_a_fully_computed_batch() {
         let model = open(&artifact());
-        for at in 1..=5 {
-            let mut n = 0;
-            let request = model.embed(Role::Query, &["a", "b"], || {
-                n += 1;
-                n == at
-            });
-            assert!(matches!(request, Err(RequestError::Stopped)));
-            assert_eq!(n, at);
+        let texts = ["a", "b"];
+        let total = texts.len() * (1 + SHAPE.layers) + 1;
+        for at in 1..=total {
+            for raw in [false, true] {
+                let mut n = 0;
+                let stop = || {
+                    n += 1;
+                    n == at
+                };
+                let request = if raw {
+                    model.means(Role::Query, &texts, stop).map(drop)
+                } else {
+                    model.embed(Role::Query, &texts, stop).map(drop)
+                };
+                assert!(matches!(request, Err(RequestError::Stopped)));
+                assert_eq!(n, at);
+            }
+        }
+        let mut polls = 0;
+        let result = model
+            .embed(Role::Query, &texts, || {
+                polls += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(polls, total);
+        assert_eq!(result.rows.len(), texts.len());
+        for (&text, row) in texts.iter().zip(&result.rows) {
+            let solo = model.embed(Role::Query, &[text], || false).unwrap();
+            assert_eq!(bits(&row.vector), bits(&solo.rows[0].vector));
         }
     }
 }
