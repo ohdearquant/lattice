@@ -23,6 +23,7 @@ sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx.workspace = true
+lattice-encoder = { workspace = true, features = ["write"] }
 tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true

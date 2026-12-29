@@ -1034,3 +1034,72 @@ fn sentencepiece_normalizer_sequence_depth_checks_after_precompiled_sibling() {
         "{error}"
     );
 }
+
+#[test]
+fn encoder_export_checks_the_normalizer_and_orders_specials() {
+    let fixture = |pattern: &str, replacement: &str| {
+        let map = test_precompiled_a_to_b();
+        let norm = format!(
+            r#"{{"type":"Sequence","normalizers":[{{"type":"Precompiled","precompiled_charsmap":"{map}"}},{{"type":"Replace","pattern":{{"Regex":"{pattern}"}},"content":"{replacement}"}}]}}"#
+        );
+        let mut t = SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(&norm))
+            .unwrap()
+            .into_limited(512);
+        let m = Arc::make_mut(&mut t.inner);
+        m.add_bos = true;
+        m.add_eos = true;
+        m.bos_id = Some(1);
+        m.eos_id = Some(2);
+        m.added_tokens = HashMap::from([("c".into(), 1), ("a".into(), 3), ("b".into(), 1)]);
+        t
+    };
+    for (pattern, to, reason) in [
+        (" +", " ", "regex"),
+        (" {2,}", "_", "single replacement space"),
+    ] {
+        let bad = fixture(pattern, to);
+        assert!(
+            bad.encoder_tables()
+                .is_err_and(|e| e.to_string().contains(reason)),
+            "ENCODER_MAP {reason}"
+        );
+    }
+    let mut t = fixture(" {2,}", " ");
+    let tables = t.encoder_tables().unwrap();
+    assert_eq!(
+        tables.added,
+        [
+            (String::from("b"), 1),
+            (String::from("c"), 1),
+            (String::from("a"), 3)
+        ],
+        "ENCODER_ORDER"
+    );
+    assert_eq!(tables.units, test_a_to_b_units(256));
+    assert_eq!(tables.pool, "B\0");
+    assert_eq!(tables.classes.len(), 828);
+    assert_eq!(tables.scores.len(), 6);
+    let inner = Arc::make_mut(&mut t.inner);
+    inner.byte_fallback_ids[0] = Some(1);
+    assert!(
+        t.encoder_tables()
+            .is_err_and(|e| e.to_string().contains("byte fallback")),
+        "ENCODER_BYTE"
+    );
+    let inner = Arc::make_mut(&mut t.inner);
+    inner.byte_fallback_ids.fill(None);
+    inner.escape_whitespaces = false;
+    assert!(
+        t.encoder_tables()
+            .is_err_and(|e| e.to_string().contains("escape_whitespaces")),
+        "ENCODER_SPACE"
+    );
+    let inner = Arc::make_mut(&mut t.inner);
+    inner.escape_whitespaces = true;
+    Arc::make_mut(&mut inner.pieces)[1].piece = "é".repeat(128);
+    assert!(
+        t.encoder_tables()
+            .is_err_and(|e| e.to_string().contains("255 bytes")),
+        "ENCODER_LENGTH"
+    );
+}

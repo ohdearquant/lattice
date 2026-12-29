@@ -242,6 +242,27 @@ fn has_precompiled(value: &JsonValue, sequence_depth: usize) -> Result<bool, Inf
 }
 
 impl Pipeline {
+    pub(super) fn encoder_map(&self) -> Result<(&[u32], &str), InferenceError> {
+        let [
+            Step::Precompiled(map),
+            Step::Regex {
+                pattern, content, ..
+            },
+        ] = self.steps.as_slice()
+        else {
+            return Err(invalid(
+                "encoder requires Precompiled followed by one Replace regex",
+            ));
+        };
+        if pattern != " {2,}" {
+            return Err(invalid("encoder requires the Replace regex ' {2,}'"));
+        }
+        if content != " " {
+            return Err(invalid("encoder requires a single replacement space"));
+        }
+        Ok((&map.trie, &map.pool))
+    }
+
     pub(super) fn from_json(root: &JsonValue) -> Result<Option<Self>, InferenceError> {
         let Some(normalizer) = root.get("normalizer") else {
             return Ok(None);

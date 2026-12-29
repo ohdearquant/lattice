@@ -1684,7 +1684,9 @@ fn parse_config_json_if_present(path: &Path) -> Result<Option<BertConfig>, Infer
     BertConfig::from_json_str(&text).map(Some)
 }
 
-fn infer_config_from_safetensors(file: &SafetensorsFile) -> Result<BertConfig, InferenceError> {
+/// Infer the standalone encoder geometry for a two-file BERT checkpoint.
+#[doc(hidden)]
+pub fn infer_config_from_safetensors(file: &SafetensorsFile) -> Result<BertConfig, InferenceError> {
     let word_shape = file
         .tensor_shape("embeddings.word_embeddings.weight")
         .ok_or_else(|| InferenceError::MissingTensor("embeddings.word_embeddings.weight".into()))?;

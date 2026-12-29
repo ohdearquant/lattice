@@ -1840,6 +1840,7 @@ dependencies = [
  "approx",
  "lattice-arch",
  "lattice-compute",
+ "lattice-encoder",
  "lattice-inference-core",
  "lattice-model-io",
  "lattice-tokenizer",
