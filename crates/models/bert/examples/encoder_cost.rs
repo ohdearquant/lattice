@@ -1,7 +1,7 @@
 //! Time and memory of one sentence encoder on this machine, for an application that
 //! embeds questions while a user waits and documents in the background.
 //!
-//! `cargo run --release -p lattice-model-bert --example encoder_cost -- MODEL_DIR [q8]`
+//! `cargo run --release -p lattice-model-bert --example encoder_cost -- MODEL_DIR [f32|q8]`
 //!
 //! Prints the machine, the load time, the median time of one question and of one document, the
 //! median time of 32 documents on one and on four threads, and, on Linux, resident memory. The
@@ -69,19 +69,23 @@ fn memory(when: &str) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let directory = args.first().ok_or("usage: encoder_cost MODEL_DIR [q8]")?;
+    let (directory, arm) = match args.as_slice() {
+        [directory] => (directory, "f32"),
+        [directory, arm] if matches!(arm.as_str(), "f32" | "q8") => (directory, arm.as_str()),
+        _ => return Err("usage: encoder_cost MODEL_DIR [f32|q8]".into()),
+    };
     println!(
         "{} {}, {} threads available, gemm {}, arm {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         std::thread::available_parallelism()?,
         cfg!(any(feature = "aarch64-gemm", feature = "x86-gemm")),
-        args.get(1).map_or("f32", String::as_str),
+        arm,
     );
     memory("at start");
     let start = Instant::now();
     let mut model = BertModel::from_directory(Path::new(directory))?;
-    if args.get(1).is_some_and(|arm| arm == "q8") {
+    if arm == "q8" {
         model = model.with_q8_feed_forward()?;
     }
     model.set_pooling(BertPooling::Mean);
@@ -102,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (language, text) in ["en", "zh"].into_iter().zip(texts) {
             let pieces = model.embedding_token_counts(text).embedded;
             let ms = median_ms(21, || {
-                std::hint::black_box(model.encode(text).unwrap_or_default());
+                std::hint::black_box(model.encode(text).expect("timed single encode failed"));
             });
             println!("{kind} {language} {pieces} pieces {ms:.2} ms");
         }
@@ -115,7 +119,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for part in batch.chunks(batch.len() / threads) {
                     let model = &model;
                     scope.spawn(move || {
-                        std::hint::black_box(model.encode_batch(part).unwrap_or_default())
+                        std::hint::black_box(
+                            model.encode_batch(part).expect("timed batch encode failed"),
+                        )
                     });
                 }
             });
