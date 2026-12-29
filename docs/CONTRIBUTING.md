@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Rust stable (current release). AVX-512 kernels additionally require nightly.
+- Rust 1.93 or later. CI uses the toolchain pinned in the workflow files.
 - No system Python, ONNX Runtime, or external ML library required.
 
 ## Building
@@ -50,6 +50,14 @@ Or if a `Makefile` is present:
 make ci
 ```
 
+### Documentation checks
+
+`make lint-docs` checks the format of tracked Markdown with Deno, and runs the capability-fixture,
+path and source-marker checks. The source-marker check needs ripgrep (`rg`) and fails without it.
+Without Deno the command runs the other checks and names the skipped ones in its last line. Set
+`LATTICE_REQUIRE_DENO=1` to fail instead of skipping, as CI does. `./scripts/lint-docs.sh --format`
+rewrites the Markdown and always needs Deno.
+
 ## Code Style
 
 **Formatting**: `cargo fmt`. No exceptions. The CI check is `--check` mode.
@@ -86,7 +94,8 @@ cargo fmt --all --check && cargo clippy --workspace -- -D warnings
 2. Keep PRs focused — one logical change per PR.
 3. Run `cargo test --workspace` and `cargo fmt --all --check` locally before pushing.
 4. PRs touching any `unsafe` block require a second reviewer (label: `unsafe-review`).
-5. Update `docs/` if the change affects a public API, a supported model, or a benchmark.
+5. Update the README and `docs/` in the same PR if the change affects a public API, a supported
+   model, a command, an HTTP route or a benchmark.
 6. Squash fixup commits before requesting review.
 
 ### Studio checks on integration branches
@@ -122,10 +131,11 @@ Steps:
 
 ## Adding a New Embedding Model
 
-See `docs/models.md §Adding a New Model` for the full checklist. Short version:
+See [Adding a New Model](models.md#adding-a-new-model) for every kind of model. For an embedding
+model:
 
-1. Add `BertConfig` or `QwenConfig` in `crates/inference/src/model/`
-2. Wire the HuggingFace ID into `crates/inference/src/download.rs`
+1. Add its configuration and forward pass in a crate under `crates/models/`
+2. Pin the Hugging Face ID, revision and checksums in `crates/model-io/src/download.rs`
 3. Add the `EmbeddingModel` variant in `crates/embed/src/model.rs`
 4. Implement all match arms (`dimensions`, `max_input_tokens`, `query_instruction`, `model_id`)
 5. Wire the new variant into `NativeEmbeddingService` in `crates/embed/src/service/native.rs`
@@ -134,72 +144,9 @@ See `docs/models.md §Adding a New Model` for the full checklist. Short version:
 
 ## Workspace Structure
 
-```
-lattice/
-  Cargo.toml              — workspace manifest, shared dependencies, workspace lints
-  crates/
-    inference/            — transformer kernels (experimental, high churn)
-      src/
-        model/            — BertConfig, QwenConfig, cross_encoder
-        tokenizer/        — WordPiece, SentencePiece, BPE
-        weights.rs        — re-exports lattice-weights; model and compute compatibility paths
-        attention/        — standard, GQA, Flash, GDN
-        forward/          — CPU (AVX2/NEON/tiled), Metal, WGPU
-      benches/            — Criterion benchmarks
-      examples/           — end-to-end bench_* programs
-    weights/              — weight storage and model-format detection
-      src/                — f32, f16, Q3, Q4 and Q8 storage; safetensors loading
-    quant/                — quantization; depends on inference-core, weights and arch
-      src/                — Q4 manifests, Hadamard rotations and the QuaRot conversion
-    arch/                 — model configurations; depends on inference-core and weights
-      src/                — Qwen3.5, Gemma 4, EmbeddingGemma 2 and BitNet config parsing
-    compute/              — host-side compute; depends on inference-core
-      src/                — rotary position embedding tables and KV caches
-    model-io/             — model files and environment switches; depends on inference-core
-      src/                — cache directory, checksum-verified downloads, by-value switches
-    metal-runtime/        — shared Metal helpers; depends on inference-core
-      src/                — shared Metal buffers, encoding and pipeline construction
-    simd/                 — SIMD vector math (distances, normalize, quantized tiers); no internal deps
-    embed/                — public embedding service
-      src/
-        model.rs          — EmbeddingModel enum + ModelConfig
-        service/          — EmbeddingService trait, NativeEmbeddingService, CachedEmbeddingService
-        lib.rs            — re-exports lattice-simd as `simd`
-        backfill/         — re-embedding coordinator
-        migration/        — zero-downtime model swap controller
-      benches/
-    fann/                 — fast tiny neural nets
-      src/
-        network.rs        — Network, NetworkBuilder
-        layer.rs          — Layer
-        activation.rs     — Activation enum
-        training/         — BackpropTrainer, TrainingConfig
-    tune/                 — training pipeline
-      src/
-        data/             — TrainingExample, Dataset
-        distill/          — teacher API, DistillationPipeline
-        train/            — TrainingLoop, Optimizer, JIT
-        registry/         — ModelRegistry, RollbackController
-        lora/             — LoraAdapter, LoraLayer
-    encoder/              — sentence encoder without outside packages
-      src/                — model file, tokenizer, layers and kernels for multilingual-e5-small
-    transport/            — optimal transport math
-      src/
-        sinkhorn.rs       — balanced Sinkhorn
-        sinkhorn_log.rs   — log-domain, epsilon-scaling
-        unbalanced.rs     — KL-relaxed marginals
-        barycenter.rs     — Wasserstein barycenters
-        drift.rs          — embedding drift detection
-      benches/
-  docs/                   — this documentation
-    architecture.md
-    getting-started.md
-    models.md
-    benchmarks.md
-    safety.md
-    CONTRIBUTING.md
-    adr/                  — Architecture Decision Records
-```
+The crates and what each one holds are listed in [architecture.md](architecture.md#crates). Outside
+`crates/`, `apps/macos/` is Lattice Studio, `docs/adr/` holds the decision records, `scripts/` the
+checks and benchmark drivers, and `tests/` the Python tests of those scripts.
 
 ## License
 
