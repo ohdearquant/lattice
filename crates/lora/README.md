@@ -117,7 +117,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-lora` or `crates/lora/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-lora` or `crates/lora/`:
 
 - [ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts](../../docs/adr/ADR-105-lattice-lora.md)
 - [ADR-123: Running Qwen4-35B-A3B on Metal](../../docs/adr/ADR-123-qwen4-moe-metal.md)

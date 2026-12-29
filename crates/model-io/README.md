@@ -126,7 +126,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-model-io` or `crates/model-io/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-io` or `crates/model-io/`:
 
 - [ADR-063: Serving Architecture --- CLI, HTTP Server, API Compatibility](../../docs/adr/ADR-063-serving-architecture.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
