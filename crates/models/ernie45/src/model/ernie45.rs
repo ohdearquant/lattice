@@ -1,36 +1,20 @@
-//! ERNIE-4.5 dense text decoder (PaddleOCR-VL family): CPU f32 reference
-//! forward.
+//! PaddleOCR-VL's ERNIE-4.5 dense text decoder, CPU f32 reference.
 //!
-//! The supported layout is PaddleOCR-VL's ERNIE-4.5 text decoder at revision
-//! `c5630abae1d940eafe0697512a0325494b02ab42`; the loader is fail-closed on
-//! any other tensor layout.
+//! The loader requires the tensor layout of revision `c5630abae1d940eafe0697512a0325494b02ab42`.
+//! The text component of `PaddleOCRVLForConditionalGeneration` (`Ernie4_5ForCausalLM`) has
+//! 18 pre-norm layers, a SiLU gate/up/down MLP, RMSNorm (`w * x * rsqrt(mean(x^2) + eps)`)
+//! and an untied `lm_head`. Its GQA projects Q from 1024 to 2048, K/V from 1024 to 256
+//! and the output from 2048 to 1024, so `num_heads * head_dim != hidden_size`.
 //!
-//! Scope is the language-model slice of `PaddleOCRVLForConditionalGeneration`
-//! (`Ernie4_5ForCausalLM` in the checkpoint's own modeling source): 18-layer
-//! pre-norm dense decoder, GQA with expanded heads (`num_heads * head_dim !=
-//! hidden_size`: q 1024->2048, k/v 1024->256, o 2048->1024), SiLU gate/up/down
-//! MLP, RMSNorm (`w * x * rsqrt(mean(x^2) + eps)`), untied `lm_head`. No
-//! sampling here — this module exists to be held against the HF reference
-//! activations captured in
-//! `tests/fixtures/paddleocr_vl/decoder/decoder_goldens.json`, with greedy
-//! generation built on top of the verified forward: the uncached entry
-//! points re-run the whole sequence per step (the differential reference),
-//! and the caller-owned [`Ernie45KvCache`] prefills once, then steps one
-//! token at a time.
+//! The HF forward reference is in `tests/fixtures/paddleocr_vl/decoder/decoder_goldens.json`.
+//! Greedy generation uses no sampling. The uncached reference reruns the entire sequence
+//! each step. The caller's [`Ernie45KvCache`] prefills once and advances one token at a time.
 //!
-//! RoPE: the reference applies Qwen2-VL-style multimodal-section RoPE
-//! (`apply_multimodal_rotary_pos_emb`, `mrope_section` doubled and chunks
-//! gathered per position row `i % 3`) with **stride-half** `rotate_half`
-//! pairing. Every rotary lane `i` in the half dimension reads the cos/sin of
-//! its token's position on row `i % 3` (`t`, `h`, `w`); the sections are
-//! doubled to cover both halves of the stride-half layout. For text-only
-//! input the reference model derives all three position rows from the same
-//! `arange`, which makes the section gather a no-op: every lane reads
-//! identical angles, so the result is bit-identical to plain 1-D neox RoPE
-//! at `rope_theta` (unit-tested). The sectioned form becomes load-bearing
-//! for the vision slice: `forward_embeds_trace` accepts pre-built
-//! embeddings (with the vision projector rows spliced in) and per-token
-//! 3-row positions from `paddleocr_vl::rope_index`.
+//! `apply_multimodal_rotary_pos_emb` repeats `mrope_section` as in Qwen2-VL for the stride-half
+//! pairs in `rotate_half`. All lanes in section `i` use row `i % 3` (time, height, width).
+//! Text repeats one `arange` across rows, matching 1-D NeoX RoPE at `rope_theta` bit for bit.
+//! For vision, `forward_embeds_trace` takes embeddings with projected image rows and each
+//! token's three positions from `paddleocr_vl::rope_index`.
 
 use std::path::Path;
 
