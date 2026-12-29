@@ -117,7 +117,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-backward` or `crates/backward/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-backward` or `crates/backward/`:
 
 - [ADR-083: Backward SIMD Dispatch Contract](../../docs/adr/ADR-083-backward-simd-dispatch.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)

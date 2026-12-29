@@ -81,7 +81,7 @@ Other tracked files (the README excluded):
 
 | Extension | Files | Size     |
 | --------- | ----- | -------- |
-| `.metal`  | 5     | 21.3 KiB |
+| `.metal`  | 4     | 16.3 KiB |
 | `.toml`   | 1     | 1.2 KiB  |
 
 <!-- generated:stats:end -->
@@ -118,7 +118,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-No ADR under `docs/adr/` names `lattice-model-embeddinggemma2` or `crates/models/embeddinggemma2/`.
+No ADR under `docs/adr/` or `docs/decisions/` names `lattice-model-embeddinggemma2` or `crates/models/embeddinggemma2/`.
 
 <!-- generated:adrs:end -->
 

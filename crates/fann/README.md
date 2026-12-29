@@ -482,7 +482,7 @@ Default set: `simd`, `std`. Each description is the first sentence of the commen
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-fann` or `crates/fann/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-fann` or `crates/fann/`:
 
 <details>
 <summary>25 ADRs</summary>

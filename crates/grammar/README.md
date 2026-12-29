@@ -128,7 +128,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-grammar` or `crates/grammar/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-grammar` or `crates/grammar/`:
 
 - [ADR-046: XGrammar Structured Output Engine](../../docs/adr/ADR-046-structured-output.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)

@@ -131,7 +131,7 @@ The manifest declares no features.
 
 ### Architecture decisions
 
-No ADR under `docs/adr/` names `lattice-simd` or `crates/simd/`.
+No ADR under `docs/adr/` or `docs/decisions/` names `lattice-simd` or `crates/simd/`.
 
 <!-- generated:adrs:end -->
 

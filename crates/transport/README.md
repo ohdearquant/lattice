@@ -257,7 +257,7 @@ Default set: `parallel`, `serde`. Each description is the first sentence of the 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-transport` or `crates/transport/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-transport` or `crates/transport/`:
 
 - [ADR-014: Embedding Service](../../docs/adr/ADR-014-embedding-service.md)
 - [ADR-035: Sinkhorn-Knopp Balanced OT Solver](../../docs/adr/ADR-035-sinkhorn-solver.md)
