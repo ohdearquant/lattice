@@ -23,6 +23,8 @@
 
 ## Pre-release
 
+- [ ] The documentation gate in [`docs/RELEASE.md`](../RELEASE.md#documentation-gate) is done
+
 ```sh
 # 1. Ensure main is clean
 git checkout main && git pull
@@ -39,11 +41,8 @@ make ci  # fmt + clippy + doc lint + test + release build
 make publish-dry
 ```
 
-`make publish-dry` validates only the leaf crates (`lattice-lora`,
-`lattice-transport`, `lattice-inference-core`). The dependent crates, including
-`lattice-fann`, `lattice-tokenizer`, `lattice-grammar`, `lattice-weights`, `lattice-metal-runtime`, `lattice-compute`, `lattice-model-io`, `lattice-quant` and `lattice-arch`, need their dependencies
-published first.
-Run `scripts/package-size-check.sh` for all fifteen crates before publishing.
+`make publish-dry` validates only the leaf crates. The others need their dependencies published first.
+Run `scripts/package-size-check.sh` before publishing.
 
 ## Publish
 
@@ -52,7 +51,7 @@ Run `scripts/package-size-check.sh` for all fifteen crates before publishing.
 git tag -a v{VERSION} -m "v{VERSION}"
 git push origin v{VERSION}
 
-# 6. Publish to crates.io (leaves → tokenizer, grammar, weights, metal-runtime, model-io → arch → quant → inference → embed, tune, with indexing waits)
+# 6. Publish to crates.io in dependency order, with indexing waits
 make publish
 
 # 7. Create the tagged GitHub release as a draft
@@ -80,9 +79,8 @@ the Rollback below, with a new version.
 
 - [ ] Verify on GitHub: the `release-binaries` run for v{VERSION} succeeded, and the published
       release carries the `lattice` CLI archives for every target and the macOS app
-- [ ] Verify on crates.io: all fifteen crates show v{VERSION}
+- [ ] Verify on crates.io: every crate named in `scripts/publish.sh` shows v{VERSION}
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project
-- [ ] Update getting-started.md if API changed
 - [ ] Close relevant milestone/issues
 
 ## Rollback
@@ -99,7 +97,7 @@ gh release create v{NEW_VERSION} --draft --title "v{NEW_VERSION}" --notes-file d
 gh workflow run release-binaries.yml --repo ohdearquant/lattice --ref main -f tag=v{NEW_VERSION}
 
 # Only after the replacement is live and the asset workflow succeeds:
-for c in lattice-lora lattice-fann lattice-transport lattice-inference-core lattice-tokenizer lattice-grammar lattice-weights lattice-metal-runtime lattice-quant lattice-arch lattice-compute lattice-model-io lattice-inference lattice-embed lattice-tune lattice-serve; do
+for c in $(sed -n 's/^publish_crate \(lattice-[a-z0-9-]*\)$/\1/p' scripts/publish.sh); do
   cargo yank --version {VERSION} "$c"
 done
 ```

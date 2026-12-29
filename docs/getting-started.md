@@ -1,193 +1,256 @@
 # Getting Started
 
-## Add as a Dependency
+This page covers the `lattice` command, the embedding library, feature flags and Raspberry Pi.
+[models.md](models.md) lists what can run.
+
+## Install the command-line tool
+
+### With Cargo
+
+```bash
+# macOS with Metal
+cargo install lattice-serve --bin lattice --features f16,metal-gpu
+
+# Linux, or macOS without the GPU
+cargo install lattice-serve --bin lattice --features f16
+```
+
+This needs Rust 1.93 or later and installs `~/.cargo/bin/lattice`. BF16 and F16 weights load with
+any feature set; `f16` adds the F8_E4M3 and F8_E5M2 types. Releases before 0.16 shipped the command
+in `lattice-inference`.
+
+### Prebuilt binaries
+
+[GitHub releases](https://github.com/ohdearquant/lattice/releases) carry
+`lattice-<version>-<target>.tar.gz` and a `.sha256` file for `aarch64-apple-darwin` (with Metal),
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (CPU only). Early releases have no
+binaries, so check the release's file list first.
+
+```bash
+VERSION=<version>
+TARGET=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
+
+curl -LO "https://github.com/ohdearquant/lattice/releases/download/v${VERSION}/lattice-${VERSION}-${TARGET}.tar.gz"
+curl -LO "https://github.com/ohdearquant/lattice/releases/download/v${VERSION}/lattice-${VERSION}-${TARGET}.tar.gz.sha256"
+
+# Verify before extracting
+shasum -a 256 -c "lattice-${VERSION}-${TARGET}.tar.gz.sha256"
+
+tar -xzf "lattice-${VERSION}-${TARGET}.tar.gz"
+./lattice-${VERSION}-${TARGET}/lattice --help
+```
+
+### From source
+
+```bash
+git clone https://github.com/ohdearquant/lattice
+cd lattice
+
+cargo build --release -p lattice-serve --bin lattice --features f16             # CPU
+cargo build --release -p lattice-serve --bin lattice --features f16,metal-gpu   # macOS with Metal
+```
+
+The binary is `target/release/lattice`. Metal needs macOS 14 or later.
+
+## Get a model and chat
+
+```bash
+lattice pull qwen3.5-0.8b     # download a pinned snapshot and check every file
+lattice chat qwen3.5-0.8b     # interactive
+
+# One answer, then exit. The prompt is used literally and stdin is not read.
+lattice chat qwen3.5-0.8b -p "Hello"
+```
+
+`lattice pull` knows five snapshots: `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3-embedding-0.6b`,
+`qwen3-embedding-4b` and `embeddinggemma-2`. For another supported model, download its files
+yourself and pass the directory:
+
+```bash
+lattice chat --model /path/to/checkpoint
+lattice doctor --model /path/to/checkpoint   # check memory and files without loading weights
+```
+
+`lattice list` shows the models in the cache, and `lattice info <name>` checks one of them.
+
+## Serve a model
+
+```bash
+lattice serve --model ~/.lattice/models/qwen3.5-0.8b --port 8080
+```
+
+The server listens on 127.0.0.1 unless `--host` says otherwise, and it has no authentication.
+Routes, streaming and errors are in [serve-http-api.md](serve-http-api.md).
+
+## Use 4-bit weights on a Mac
+
+```bash
+lattice quantize qwen3.5-0.8b --to q4
+
+lattice chat --model ~/.lattice/models/qwen3.5-0.8b-q4 \
+  --tokenizer-dir ~/.lattice/models/qwen3.5-0.8b
+```
+
+The original model stays as it is. 4-bit weights run on Metal only.
+[q4-quantization.md](q4-quantization.md) covers QuaRot and a quality check.
+
+## Embed text from Rust
 
 ```toml
 [dependencies]
-lattice-embed = { git = "https://github.com/ohdearquant/lattice" }
+lattice-embed = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-The default feature set (`native` + `download`) pulls in `lattice-inference` and enables
-model downloads, so the first call will fetch the model weights from HuggingFace if they
-are not already cached. `native` is the embedding compute API and `download` adds the HTTP
-fetcher; to build without the fetcher (a wasm target, or a cross-compile where its TLS
-stack will not build) use `--no-default-features --features native`.
-
-## Generate an Embedding
-
-```rust
-use lattice_embed::{EmbeddingService, EmbeddingModel, NativeEmbeddingService};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let service = NativeEmbeddingService::default();
-
-    let embedding = service
-        .embed_one("The quick brown fox", EmbeddingModel::default())
-        .await?;
-
-    // Default model is BGE-small-en-v1.5: 384 dimensions
-    println!("dimensions: {}", embedding.len());
-
-    Ok(())
-}
-```
-
-`NativeEmbeddingService::default()` selects `EmbeddingModel::BgeSmallEnV15` (384 dimensions,
-~33M parameters, English). On first run the model weights are downloaded to
-`~/.lattice/models/bge-small-en-v1.5/` and cached there for all subsequent calls.
-
-## Cosine Similarity
-
 ```rust
 use lattice_embed::{
-    EmbeddingService, EmbeddingModel, NativeEmbeddingService,
-    utils::cosine_similarity,
+    EmbeddingModel, EmbeddingService, NativeEmbeddingService, utils::cosine_similarity,
 };
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = NativeEmbeddingService::default();
-    let model = EmbeddingModel::default();
+    let model = EmbeddingModel::default(); // BGE-small-en-v1.5, 384 dimensions
 
-    let a = service.embed_one("Rust is a systems programming language", model).await?;
-    let b = service.embed_one("Rust targets performance and memory safety", model).await?;
-    let c = service.embed_one("The weather in Paris today", model).await?;
+    let texts = vec![
+        "Rust is a systems programming language".to_string(),
+        "Rust targets performance and memory safety".to_string(),
+        "The weather in Paris today".to_string(),
+    ];
+    let vectors = service.embed(&texts, model).await?;
 
-    println!("related:   {:.4}", cosine_similarity(&a, &b)); // ~0.85+
-    println!("unrelated: {:.4}", cosine_similarity(&a, &c)); // ~0.3–0.5
-
+    println!("related:   {:.4}", cosine_similarity(&vectors[0], &vectors[1]));
+    println!("unrelated: {:.4}", cosine_similarity(&vectors[0], &vectors[2]));
     Ok(())
 }
 ```
 
-`cosine_similarity` is SIMD-accelerated and dispatches at runtime to AVX2 or NEON where
-available.
+The first call downloads the weights to `~/.lattice/models/bge-small-en-v1.5/`. Later calls use
+that copy. `embed_one` takes a single text.
 
-## Batch Embedding
-
-```rust
-let texts = vec![
-    "first document".to_string(),
-    "second document".to_string(),
-    "third document".to_string(),
-];
-
-let embeddings = service
-    .embed(&texts, EmbeddingModel::default())
-    .await?;
-
-assert_eq!(embeddings.len(), 3);
-```
-
-## Choosing a Model
+### Choose a model
 
 ```rust
 use lattice_embed::EmbeddingModel;
 
-// Fast English model — good default
-let _ = EmbeddingModel::BgeSmallEnV15;    // 384d, 512 tokens
+// English, from fastest to largest
+let _ = EmbeddingModel::BgeSmallEnV15;  // 384 dimensions, 512 tokens
+let _ = EmbeddingModel::BgeBaseEnV15;   // 768 dimensions, 512 tokens
+let _ = EmbeddingModel::BgeLargeEnV15;  // 1024 dimensions, 512 tokens
 
-// Higher quality English
-let _ = EmbeddingModel::BgeBaseEnV15;    // 768d, 512 tokens
-let _ = EmbeddingModel::BgeLargeEnV15;  // 1024d, 512 tokens
+// Multilingual
+let _ = EmbeddingModel::MultilingualE5Small;  // 384 dimensions, 512 tokens
+let _ = EmbeddingModel::MultilingualE5Base;   // 768 dimensions, 512 tokens
 
-// Multilingual (100+ languages)
-let _ = EmbeddingModel::MultilingualE5Small;  // 384d — prefix "query: " / "passage: "
-let _ = EmbeddingModel::MultilingualE5Base;   // 768d — prefix "query: " / "passage: "
+// Longer input and adjustable size. Get these with `lattice pull` first.
+let _ = EmbeddingModel::Qwen3Embedding0_6B;  // 1024 dimensions, 2048 tokens
+let _ = EmbeddingModel::Qwen3Embedding4B;    // 2560 dimensions, 2048 tokens
+let _ = EmbeddingModel::EmbeddingGemma2;     // 768 dimensions, 8192 tokens, text and images
 
-// Decoder-based (2048 tokens)
-let _ = EmbeddingModel::Qwen3Embedding0_6B;  // 1024d, MRL-capable
-let _ = EmbeddingModel::Qwen3Embedding4B;    // 2560d, MRL-capable
-
-// Sentence Transformers family
-let _ = EmbeddingModel::AllMiniLmL6V2;                      // 384d, 256 tokens
-let _ = EmbeddingModel::ParaphraseMultilingualMiniLmL12V2; // 384d, 128 tokens
+// Sentence Transformers
+let _ = EmbeddingModel::AllMiniLmL6V2;                      // 384 dimensions, 256 tokens
+let _ = EmbeddingModel::ParaphraseMultilingualMiniLmL12V2;  // 384 dimensions, 128 tokens
 ```
 
-Parse from string (flexible, case-insensitive):
+A model can also be parsed from its name, in any letter case:
 
 ```rust
 let model: EmbeddingModel = "bge-base".parse()?;
 let model: EmbeddingModel = "BAAI/bge-large-en-v1.5".parse()?;
 ```
 
-## Asymmetric Retrieval (E5 and Qwen3 Models)
+### Queries and documents
 
-E5 and Qwen3 models are trained with different prefixes for queries vs. documents. The
-`EmbeddingModel` API exposes these:
+Several models expect different text in front of a search query and a document. Use these calls and
+the right text is added for the model you chose:
 
 ```rust
-let model = EmbeddingModel::MultilingualE5Small;
-// model.query_instruction() == Some("query: ")
-// model.document_instruction() == None (apply "passage: " to documents manually)
-
-// Correct asymmetric usage:
-let query_text = format!("query: {}", user_query);
-let doc_text = format!("passage: {}", document);
+let queries = service.embed_query(&query_texts, model).await?;
+let documents = service.embed_passage(&document_texts, model).await?;
 ```
 
-## MRL / Matryoshka Dimension Truncation
+`embed` and `embed_one` use the text exactly as given.
 
-Qwen3 models support configurable output dimensions (Matryoshka Representation Learning):
+### Shorter vectors
+
+Qwen3-Embedding and EmbeddingGemma 2 can return fewer dimensions, from 32 up to their full size:
 
 ```rust
 use lattice_embed::{EmbeddingModel, ModelConfig};
 
-// Truncate Qwen3-4B to 512 dimensions for cheaper storage
 let config = ModelConfig::try_new(EmbeddingModel::Qwen3Embedding4B, Some(512))?;
-// config.dimensions() == 512
+assert_eq!(config.dimensions(), 512);
 ```
 
-Minimum truncation dimension: 32. Maximum: the model's native dimension.
+Vectors of different sizes cannot be compared, so store them separately.
 
-Two `ModelConfig` values with different `output_dim` produce different embedding spaces
-and must be stored in separate namespaces.
+## Feature flags
 
-## Feature Flags
+### lattice-embed
 
-| Feature     | Default | Description                                                                                                                                                                                                                                 |
-| ----------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `native`    | yes     | Enable `NativeEmbeddingService` via `lattice-inference`                                                                                                                                                                                     |
-| `image`     | yes     | PNG/JPEG decoding for vision embeddings (implies `native`)                                                                                                                                                                                  |
-| `metal-gpu` | no      | Metal GPU backend for Apple Silicon                                                                                                                                                                                                         |
-| `avx512`    | no      | Deprecated no-op — the AVX-512 VNNI int8 kernel is compiled unconditionally on stable x86_64 (no Cargo feature, no nightly toolchain) and is selected at runtime only when AVX-512F/BW/VNNI are all detected; otherwise AVX2 or scalar runs |
+| Feature                    | Default | Description                                                               |
+| -------------------------- | ------- | ------------------------------------------------------------------------- |
+| `native`                   | yes     | The embedding models and `NativeEmbeddingService`                         |
+| `image`                    | yes     | PNG and JPEG decoding for image embeddings                                |
+| `download`                 | yes     | Downloads on first use                                                    |
+| `metal-gpu`                | no      | Metal on macOS for Qwen3-Embedding and EmbeddingGemma 2                   |
+| `x86-gemm`, `aarch64-gemm` | no      | The `gemm` crate for matrix products                                      |
+| `wasm`                     | no      | WebAssembly bindings, used without `native`                               |
+| `avx512`                   | no      | Does nothing and is kept for old manifests; AVX-512 is chosen at run time |
 
-```toml
-# Apple Silicon with GPU acceleration
-lattice-embed = { git = "...", features = ["metal-gpu"] }
-```
+To build without the downloader, for WebAssembly or a cross-compile, use
+`--no-default-features --features native`.
 
-## Model Cache Directory
+### lattice-inference
 
-Models are cached at `~/.lattice/models/<model-name>/`. Each model directory contains:
+| Feature     | Default | Description                                |
+| ----------- | ------- | ------------------------------------------ |
+| `download`  | yes     | Model downloads with checksum verification |
+| `image`     | yes     | PNG and JPEG decoding                      |
+| `f16`       | no      | F8_E4M3 and F8_E5M2 tensors                |
+| `metal-gpu` | no      | Metal backend                              |
+| `wgpu-gpu`  | no      | WGPU backend for Qwen3-Embedding           |
+| `backfill`  | no      | Re-embedding coordinator (uses `rusqlite`) |
 
-```
-~/.lattice/models/bge-small-en-v1.5/
-    model.safetensors   # weight file (mmap'd at inference time)
-    vocab.txt           # WordPiece vocabulary for this model
-```
+`mixture` and `router-learning` add LoRA routing, and `train-backward` adds gradients. Each model
+family is also a feature, and all of them are on by default: `bert`, `qwen3`,
+`embeddinggemma2`, `qwen35`, `gemma4`, `ernie45` and `paddleocr-vl`.
 
-On first download, the tokenizer file is chosen by a substring match on the model name
-(`crates/inference/src/download.rs`), not by model family: names containing `e5-` or `multilingual`
-fetch `tokenizer.json`, everything else fetches `vocab.txt` — so `paraphrase-multilingual-minilm-l12-v2`,
-a MiniLM model, fetches `tokenizer.json` rather than `vocab.txt`. Nothing prevents both files from
-being present in a model directory (e.g. if placed there manually). When both exist, the loader
-probes `tokenizer.json` first and returns as soon as the JSON declares a recognized tokenizer model
-type, falling through to `vocab.txt`/legacy files only when the JSON declares no model type
-(`crates/tokenizer/src/common.rs`). Tokenizer kind is auto-detected from the file's
-contents when `tokenizer.json` is used; when the loader falls through to legacy files, kind is
-selected by which files are present instead, checked in this order: `vocab.json` + `merges.txt`
-or `vocab.txt` + `merges.txt` → BPE, `vocab.txt` when neither merge-file BPE condition matched →
-WordPiece, `tokenizer.model` → SentencePiece — see [`docs/models.md`](models.md) §4 for the
-precedence order and per-family notes.
+### lattice-serve
 
-The `download` feature in `lattice-inference` (enabled by default) fetches from
-`https://huggingface.co/{model_id}/resolve/{revision}/` on first use, where
-`{revision}` is a commit pinned for each supported model together with its file
-checksums, so an upstream change cannot alter what is downloaded. Subsequent
-calls skip the download.
+`download` is on by default. `f16` and `metal-gpu` do the same as above. `mixture` and
+`router-learning` add routing between LoRA adapters to the server.
 
-To use pre-downloaded weights, place them in the expected directory before calling
-`embed_one`. The service checks for the files before attempting any download.
+## JavaScript
+
+Two npm packages run the BERT-family embedding models:
+
+- [`@khive-ai/lattice-embed`](../npm/lattice-embed-native/README.md): native Node.js bindings. It
+  reads a model directory on disk.
+- [`@khive-ai/lattice-embed-wasm`](../npm/lattice-embed-wasm/README.md): WebAssembly, for browsers and
+  other JavaScript runtimes.
+
+## Raspberry Pi and other ARM Linux boards
+
+Lattice runs on 64-bit ARM Linux with NEON kernels and no GPU. CI builds and tests on
+`ubuntu-24.04-arm`.
+
+- **A 64-bit system is required.** `uname -m` must print `aarch64`.
+- **Install Rust with rustup** (1.93 or later) and build with `--features f16`. Leave `metal-gpu`
+  off.
+- **Use 8 GB of memory for chat models.** By default the CPU path converts BF16 weights to f32, so
+  Qwen3.5-0.8B takes about 3.2 GB while running and more while loading. Embedding models are much
+  smaller: bge-small is about 130 MB and runs on a 4 GB board.
+- **Expect a long build**, tens of minutes on a Pi 5. You can also cross-compile for
+  `aarch64-unknown-linux-gnu`.
+- **Expect slow generation.** The CPU path is limited by memory bandwidth, so a Pi is good for
+  trying the engine and for embeddings.
+
+## Where models are stored
+
+Models live in `~/.lattice/models/<name>/`, or under `LATTICE_MODEL_CACHE` if it is set. Downloads
+come from a commit pinned for each model, with a checksum for each file, so a change upstream cannot
+alter what you get. `LATTICE_OFFLINE=1` refuses downloads.
+
+To use files you already have, put them in the directory named after the model before the first
+call. How the tokenizer is chosen from those files is in [models.md](models.md#tokenizers).

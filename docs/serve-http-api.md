@@ -1,6 +1,6 @@
 # `lattice serve` HTTP API
 
-The README shows one bare `curl` example against `/v1/chat/completions`. This document covers
+The README shows one `curl` example against `/v1/chat/completions`. This document covers
 the rest of the surface: exact request/response shapes, streaming, error responses, validation
 order, and behavior that is easy to get wrong if you only read the happy path. Everything below
 was verified against `crates/serve/src/bin/lattice/main.rs`'s `mod serve` (the `lattice serve`
@@ -13,18 +13,18 @@ This codebase has **two** separately built HTTP servers with confusingly similar
 
 - **`lattice serve`** — a subcommand of the unified `lattice` CLI binary
   (`crates/serve/src/bin/lattice/main.rs`). This is the general-purpose, OpenAI-compatible server
-  the README documents (Quick Start and "### HTTP API" sections), with an active development
+  the README documents (its Quick start), with an active development
   history (unified-CLI ADR-063, SSE streaming, stop sequences, native Q4 checkpoint support,
   `lattice doctor` preflight). **This document is about `lattice serve`.**
 - **`lattice_serve`** — a separate, standalone binary
   (`crates/serve/src/bin/lattice_serve/main.rs`), purpose-built as the internal HTTP daemon the
   macOS Lattice Studio app spawns and talks to (introduced in PR #435). It has its own, narrower
   route set (`GET /`, `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
-  `POST /v1/embeddings`, `GET /v1/lora`, `POST /v1/lora/load`, `POST /v1/lora/unload`,
+  `POST /v1/messages`, `POST /v1/embeddings`, `GET /v1/lora`, `POST /v1/lora/load`, `POST /v1/lora/unload`,
   `GET /metrics`) and its own disconnect-cancellation behavior (PR
   #552/#606); `lattice serve` gained an equivalent mechanism later (ADR-080 C2, issue #744 — see
   "Streaming" below), so this is no longer a difference between the two binaries. It is not what
-  the README's HTTP API section documents, and it is out of scope for this document -- with one
+  the README documents, and it is out of scope for this document -- with one
   exception worth flagging here: `lattice_serve`'s `GET /metrics` (issue #583) carries the same
   "no authentication" posture described below for `lattice serve`'s routes, and it is bound by the
   same `--host`/loopback-default rule. Do not point `--host` at a non-loopback address for either
@@ -70,7 +70,7 @@ cargo build --release -p lattice-serve --bin lattice --features f16
 # Metal GPU (native Q4 checkpoint) — see docs/q4-quantization.md for producing one
 cargo build --release -p lattice-serve --bin lattice --features metal-gpu,f16
 ./target/release/lattice serve \
-  --model ~/.lattice/models/qwen3.5-0.8b-q4-quarot \
+  --model ~/.lattice/models/qwen3.5-0.8b-quarot-q4 \
   --tokenizer-dir ~/.lattice/models/qwen3.5-0.8b \
   --port 8080
 ```
@@ -80,7 +80,7 @@ The model directory's contents pick the backend automatically: a `model.safetens
 selects the Metal path (requires the `metal-gpu` feature at build time — without it, a Q4
 directory is rejected with a clear error rather than silently falling back to CPU). `--model-id`
 lets you set the identifier clients must send back in `"model"`; if omitted, it's derived from the
-model directory's basename (`qwen3.5-0.8b`, `qwen3.5-0.8b-q4-quarot`, etc.).
+model directory's basename (`qwen3.5-0.8b`, `qwen3.5-0.8b-quarot-q4`, etc.).
 
 The model family is read from the top-level `model_type` in the directory's `config.json`. A Gemma 4
 E2B text checkpoint (`model_type` `gemma4`, safetensors) is served on the CPU backend, streaming and
@@ -88,7 +88,9 @@ non-streaming, with the checkpoint's own chat template; `logprobs`, `stop` strin
 `reasoning_budget`, images and typed content parts are refused, and runtime LoRA adapters are not
 available. Gemma 4 has no Metal
 backend: a Gemma 4 checkpoint in the Q4 format is refused at startup with
-`gemma_metal_unsupported`, and the server does not start. Every other directory is routed as Qwen3.5.
+`gemma_metal_unsupported`, and the server does not start. An Inkling 2 checkpoint (`model_type`
+`inkling2_loop`, safetensors) is served on the CPU backend, text only. Every other directory is routed
+as Qwen3.5.
 
 On a Qwen3.5 route the template's `<|im_start|>`, `<|im_end|>`, `<think>` and `</think>` are written as
 their tokens and never come from message text: those spellings inside a message, and the spelling of any
@@ -126,21 +128,27 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/lora", get(lora_list))
         .route("/v1/lora/load", post(lora_load))
         .route("/v1/lora/unload", post(lora_unload))
+        .route("/v1/router/feedback", post(router_feedback))
+        .route("/v1/router/episodes", get(router_episodes))
         .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
         .with_state(state)
 }
 ```
 
 `GET /` and `GET /v1/models` return an engine-identity document and a single-entry OpenAI model
-list, respectively. `POST /v1/embeddings` is always routed, but requires the server to have been
-started with `--model` pointed at a vision-language checkpoint; otherwise every request to it
-returns 400 `vision_unsupported` (see "`POST /v1/embeddings`" below). The three `/v1/lora*` routes
-are covered in "Resident LoRA adapters and per-request selection" below. There is no
-`/v1/completions` or any admin/metrics endpoint.
+list, respectively. `POST /v1/embeddings` is always routed, but needs an embedding checkpoint:
+either `--model` names an unquantized vision-language checkpoint, or `--embedding-model <DIR>` loads
+one of its own. Without either, every request to it returns 400 `vision_unsupported` (see "`POST /v1/embeddings`" below). The three `/v1/lora*` routes
+are covered in "Resident LoRA adapters and per-request selection" below. `POST /v1/messages` takes
+requests in the Anthropic Messages format. The two `/v1/router` routes belong to a server started
+with `--router-state`. A checkpoint with a `decider_config.json` also gets `POST /v1/systemone`, see
+the [serve README](../crates/serve/README.md). There is no `/v1/completions` or any admin/metrics
+endpoint.
 
 Shut down with Ctrl-C, or with SIGTERM on Unix:
 
@@ -210,8 +218,8 @@ thing from rate limiting: they bound outstanding work on the backend, not reques
 per unit time.
 
 - **No authentication.** There is no API-key check, bearer-token check, or any other
-  `Authorization` handling anywhere in the router — none of the five routes shown above (or the
-  body-size layer wrapping them) add one. Anyone who can reach the listening address can call
+  `Authorization` handling anywhere in the router — none of the routes shown above (or the
+  body-size layer wrapping them) adds one. Anyone who can reach the listening address can call
   any of them.
 - **No rate limiting.** There is no request-count or IP-based throttling middleware in front of the
   handlers. The only overload/admission controls are the 1 MiB body-size cap already shown above
@@ -356,8 +364,10 @@ pub struct ChatCompletionRequest {
     pub repetition_penalty: Option<f32>,             // accepted, ignored by this server (a daemon-only sampling extension)
     pub seed: Option<u64>,
     pub stream: Option<bool>,
+    pub stream_options: Option<ChatStreamOptions>,   // {"include_usage": true}; only with stream: true
     pub stop: Option<Value>,                         // string, or array of 1-4 non-empty strings
     pub reasoning_budget: Option<usize>,             // optional; see "reasoning_budget" below
+    pub chat_template_kwargs: Option<Value>,         // only {"enable_thinking": true or false} is accepted
     pub reasoning_effort: Option<String>,            // Inkling 2 only (ADR-106 section i); accepted and ignored by Qwen3.5 and Gemma 4
     pub response_format: Option<ResponseFormat>,     // only {"type": "text"} accepted
     pub tools: Option<Value>,                        // rejected if present
@@ -412,12 +422,6 @@ explicitly named and rejected (`"role 'tool' is not supported by this server"`);
 gets a generic `"unsupported role '...'"` message.
 Nonempty or malformed `messages[].tool_calls` is rejected with `unsupported_feature`; omitted,
 `null`, or empty arrays are accepted as absent.
-
-The struct's own doc comment on the `stream` field currently reads "SSE streaming — not yet
-supported; rejected with 400" — **this is stale and wrong**. Streaming is fully implemented (see
-below); the comment simply wasn't updated when it was added. Trust the behavior below (confirmed
-both by the passing test `reject_unsupported_stream_true_ok` and by a live request), not that
-comment.
 
 ### Validation order
 
@@ -511,7 +515,7 @@ but **not** into the cross-turn prefix-cache-aware Metal path
 Metal worker now uses for every text Metal-backed request, streaming or not — vision requests take
 a separate `generate_multimodal_vision_with_cancel` path that never reaches it, see
 [`docs/cross-turn-cache.md`](cross-turn-cache.md)
-(`check_logprobs_not_set` in `crates/inference/src/model/qwen35/generation.rs` fails closed on it).
+(`check_logprobs_not_set` in `crates/models/qwen35/src/model/qwen35/generation.rs` fails closed on it).
 `logprobs: true` against a Qwen CPU (safetensors) server works as documented above. The Metal/Q4
 provider refuses `logprobs: true` or any `top_logprobs` during request preparation, before
 prompt tokenization or worker submission, with HTTP 400 `unsupported_feature` and the message
@@ -561,7 +565,7 @@ One caveat worth knowing before you build on this:
 
 - **Disconnect-cancellation is implemented.** If the client disconnects mid-stream, generation
   stops early instead of running to the `max_tokens` cap (ADR-080 C2, issue #744): the handler
-  builds a `cancel_pair()` (`lattice_inference::serve::cancel_pair`) whose receiver both backends
+  builds a `cancel_pair()` (`lattice_serve::serve::cancel_pair`) whose receiver both backends
   poll before prefill, immediately after prefill, and at the top of every decode iteration; a
   `cancel_guard` is tied to the SSE stream's own lifetime, so the instant axum drops the response
   stream (client disconnect), the guard drops with it, flipping the receiver and stopping
@@ -576,8 +580,8 @@ One caveat worth knowing before you build on this:
 
 ## `POST /v1/embeddings`
 
-Requires the server to have been started with `--model` pointed at a vision-language checkpoint
-(see "Extra memory when embeddings are enabled" below). Text items, inline-image items, or a mixed
+Needs an embedding checkpoint: either `--model` names an unquantized vision-language checkpoint, or
+`--embedding-model <DIR>` loads one of its own (see "Extra memory when embeddings are enabled" below). Text items, inline-image items, or a mixed
 batch of both in one request:
 
 ```bash
@@ -634,15 +638,15 @@ Caps, all enforced before an item is processed:
 | Per-image decoded bytes  | 48,000      |
 | Per-image base64 payload | 64,000      |
 | `input` array length     | 4,096 items |
+| Tokens in all items      | 32,768      |
 | Request body             | 1 MiB       |
 
 Unlike chat, `/v1/embeddings` does not limit a request to one image — each `input` item is
 embedded independently, so a batch of many images in one request is the expected use, bounded by
 the 4,096-item cap above rather than a single-image rule.
 
-If no vision-language checkpoint is loaded, every request to this route is rejected with 400
-`vision_unsupported`, naming `--model` as the remedy — restart the server pointed at a
-vision-language checkpoint directory to enable the route.
+If neither is loaded, every request to this route is rejected with 400 `vision_unsupported`. Restart
+the server with one of the two to enable the route.
 
 ### Extra memory when embeddings are enabled
 
@@ -940,14 +944,14 @@ not read; reasoning is taken only from a `<think>...</think>` block in `content`
 
 - `lattice serve` (not the separate `lattice_serve` binary) is the OpenAI-compatible server this
   document covers: `GET /`, `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
-  `POST /v1/embeddings` (see above; that one requires a vision-language checkpoint at startup), and
-  `GET /v1/lora`, `POST /v1/lora/load` / `POST /v1/lora/unload` (Metal backend only).
+  `POST /v1/embeddings` (see above; that one needs an embedding checkpoint at startup), and
+  `GET /v1/lora`, `POST /v1/lora/load` / `POST /v1/lora/unload` (Metal backend only), plus
+  `POST /v1/messages`, the two `/v1/router` routes and, for decision checkpoints,
+  `POST /v1/systemone`.
   The standalone `lattice_serve` binary also carries a `POST /v1/embeddings` route (issue #584),
   through a separately loaded `--embedding-model` `BertModel` -- see the "Both binaries also have
   a `POST /v1/embeddings` route" note above and [`docs/capability-matrix.md`](capability-matrix.md).
-- Non-streaming and streaming (SSE) both work today; the request struct's doc comment claiming
-  streaming is unsupported is stale — verify against `reject_unsupported` and its tests, not that
-  comment.
+- Non-streaming and streaming (SSE) both work.
 - Every error is the OpenAI error envelope shape (`error.message`/`type`/`code`/`param`), with
   `code` distinguishing specific failure reasons; malformed-JSON parser detail and internal
   generation failures are logged server-side only, never returned to the client.
