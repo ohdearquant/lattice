@@ -123,15 +123,15 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`   | 46    | 14332 | 1528    | 843   | 128   | 257         | 57       |
+| `src/`   | 46    | 14333 | 1530    | 844   | 128   | 258         | 57       |
 | `tests/` | 1     | 345   | 31      | 18    | 1     | 0           | 2        |
-| total    | 47    | 14677 | 1559    | 861   | 129   | 257         | 59       |
+| total    | 47    | 14678 | 1561    | 862   | 129   | 258         | 59       |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
-| `.metal`  | 22    | 119.8 KiB |
+| `.metal`  | 23    | 124.7 KiB |
 | `.toml`   | 1     | 1.7 KiB   |
 
 <!-- generated:stats:end -->
@@ -170,7 +170,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-metal-runtime` or `crates/metal-runtime/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-metal-runtime` or `crates/metal-runtime/`:
 
 - [ADR-102: Reorganising Metal execution around shared mechanisms and typed model sessions](../../docs/adr/ADR-102-metal-execution-reorganisation.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)

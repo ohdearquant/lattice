@@ -130,7 +130,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-model-inkling2` or `crates/models/inkling2/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-inkling2` or `crates/models/inkling2/`:
 
 - [ADR-106: Running Inkling 2 Mini, a Looped Mixture-of-Experts Text Model, on the CPU](../../../docs/adr/ADR-106-inkling2-loop-model.md)
 

@@ -341,10 +341,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 129   | 8988  | 2616    | 958   | 101   | 433         | 1        |
-| `tests/`    | 124   | 42069 | 2615    | 2444  | 599   | 74          | 18       |
+| `tests/`    | 124   | 42196 | 2643    | 2454  | 599   | 74          | 18       |
 | `benches/`  | 29    | 11930 | 1470    | 1148  | 0     | 1           | 28       |
-| `examples/` | 44    | 12455 | 1355    | 1155  | 35    | 0           | 32       |
-| total       | 326   | 75442 | 8056    | 5705  | 735   | 508         | 79       |
+| `examples/` | 44    | 12468 | 1355    | 1155  | 35    | 0           | 32       |
+| total       | 326   | 75582 | 8084    | 5715  | 735   | 508         | 79       |
 
 Other tracked files (the README excluded):
 
@@ -354,10 +354,10 @@ Other tracked files (the README excluded):
 | `.f32`    | 6     | 72.0 KiB  |
 | `.jinja`  | 2     | 19.6 KiB  |
 | `.json`   | 49    | 81.7 MiB  |
-| `.md`     | 4     | 93.3 KiB  |
+| `.md`     | 4     | 93.8 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
-| `.toml`   | 2     | 20.9 KiB  |
+| `.toml`   | 2     | 21.1 KiB  |
 | `.txt`    | 2     | 452.9 KiB |
 
 <!-- generated:stats:end -->
@@ -379,6 +379,7 @@ Other tracked files (the README excluded):
 
 Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`, `paddleocr-vl`, `qwen3`, `qwen35`, `std`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
+- `aarch64-gemm`: Enables `lattice-compute/aarch64-gemm`, `lattice-model-bert?/aarch64-gemm`, `lattice-model-qwen3-embedding?/aarch64-gemm`, `lattice-model-gemma4?/aarch64-gemm`, `lattice-model-ernie45?/aarch64-gemm`.
 - `backfill`: Enables `dep:rusqlite`, `f16`.
 - `backward-dispatch-observer`: Enables only the backward benchmark's opt-in matmul observation/fallback probes. Enables `lattice-compute/test-utils`.
 - `bench-internals`: Enables `lattice-compute/bench-internals`, `lattice-grammar/bench-internals`, `lattice-model-qwen35?/bench-internals`.
@@ -404,7 +405,7 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 - `test-utils`: Exposes test-only fixtures and probes as `pub` library API, gated so they never ship in a normal build. Enables `lattice-backward?/test-utils`, `lattice-model-bert?/test-utils`, `lattice-model-gemma4?/test-utils`, `lattice-model-qwen35?/test-utils`, `lattice-model-qwen3-embedding?/test-utils`.
 - `train-backward`: Enables `dep:lattice-backward`, `lattice-model-qwen35?/train-backward`.
 - `wgpu-gpu`: WGPU benchmark arms take the shared GPU measurement lock on macOS. Enables `dep:lattice-metal-runtime`, `lattice-metal-runtime/measurement`, `lattice-compute/wgpu-gpu`, `dep:lattice-model-qwen3-embedding`, `lattice-model-qwen3-embedding/wgpu-gpu`.
-- `x86-gemm`: Stock `gemm` for multi-row `matmul_bt` on Linux x86_64 (ADR-099 F1, step 1). Enables `lattice-compute/x86-gemm`, `lattice-model-bert?/x86-gemm`, `lattice-model-qwen3-embedding?/x86-gemm`, `lattice-model-gemma4?/x86-gemm`, `lattice-model-ernie45?/x86-gemm`.
+- `x86-gemm`: Opt in per architecture to stock `gemm` for multi-row `matmul_bt` outside macOS (ADR-099). Enables `lattice-compute/x86-gemm`, `lattice-model-bert?/x86-gemm`, `lattice-model-qwen3-embedding?/x86-gemm`, `lattice-model-gemma4?/x86-gemm`, `lattice-model-ernie45?/x86-gemm`.
 
 <!-- generated:features:end -->
 
@@ -423,7 +424,7 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `crates/inference/`:
 
 <details>
 <summary>81 ADRs</summary>
@@ -438,7 +439,6 @@ ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
 - [ADR-008: LoRA Injection via Trait Hook](../../docs/adr/ADR-008-lora-injection.md)
 - [ADR-009: Model Architecture Support (BERT and Qwen3)](../../docs/adr/ADR-009-model-architectures.md)
 - [ADR-010: Attention Mechanisms](../../docs/adr/ADR-010-attention-mechanisms.md)
-- [ADR-011: Sampling Strategies](../../docs/adr/ADR-011-sampling-strategies.md)
 - [ADR-013: lattice-embed as SIMD Foundation Layer](../../docs/adr/ADR-013-simd-foundation.md)
 - [ADR-017: NativeEmbeddingService Orchestration](../../docs/adr/ADR-017-native-embedding-service.md)
 - [ADR-031: LoRA Adapter Management](../../docs/adr/ADR-031-lora-adapter-management.md)
@@ -509,6 +509,7 @@ ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
 - [Architecture Decision Records](../../docs/adr/INDEX.md)
 - [R00 rollout and measurement ledger](../../docs/adr/R00-ROLLOUT.md)
+- [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
 
 </details>
 

@@ -172,7 +172,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-model-qwen4` or `crates/models/qwen4/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-qwen4` or `crates/models/qwen4/`:
 
 - [ADR-123: Running Qwen4-35B-A3B on Metal](../../../docs/adr/ADR-123-qwen4-moe-metal.md)
 

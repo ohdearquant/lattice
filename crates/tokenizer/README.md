@@ -96,8 +96,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 23    | 12667 | 1568    | 1134  | 320   | 147         | 6        |
-| total  | 23    | 12667 | 1568    | 1134  | 320   | 147         | 6        |
+| `src/` | 23    | 12691 | 1569    | 1138  | 321   | 147         | 6        |
+| total  | 23    | 12691 | 1569    | 1138  | 321   | 147         | 6        |
 
 Other tracked files (the README excluded):
 
@@ -139,7 +139,7 @@ Default set: `parallel`. Each description is the first sentence of the comment a
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-tokenizer` or `crates/tokenizer/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-tokenizer` or `crates/tokenizer/`:
 
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-106: Running Inkling 2 Mini, a Looped Mixture-of-Experts Text Model, on the CPU](../../docs/adr/ADR-106-inkling2-loop-model.md)

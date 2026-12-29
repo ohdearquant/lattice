@@ -72,7 +72,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | ------- |
 | `.json`   | 2     | 5.2 KiB |
 | `.md`     | 1     | 449 B   |
-| `.toml`   | 1     | 925 B   |
+| `.toml`   | 1     | 973 B   |
 
 <!-- generated:stats:end -->
 
@@ -90,6 +90,7 @@ Other tracked files (the README excluded):
 
 Default set: empty. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
+- `aarch64-gemm`: Enables `lattice-compute/aarch64-gemm`.
 - `f16`: Enables `lattice-weights/f16`.
 - `serving-support`: Enables nothing.
 - `test-utils`: Enables nothing.
@@ -112,7 +113,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-No ADR under `docs/adr/` names `lattice-model-gemma4` or `crates/models/gemma4/`.
+No ADR under `docs/adr/` or `docs/decisions/` names `lattice-model-gemma4` or `crates/models/gemma4/`.
 
 <!-- generated:adrs:end -->
 

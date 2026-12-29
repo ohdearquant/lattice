@@ -154,7 +154,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ### Workspace dependencies
 
 - Depends on: `lattice-inference-core`
-- Used by: `lattice-arch`, `lattice-compute`, `lattice-embed` (optional), `lattice-forecast`, `lattice-inference`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-quant`, `lattice-router`, `lattice-serve`, `lattice-tune` (optional)
+- Used by: `lattice-arch`, `lattice-compute`, `lattice-embed` (optional), `lattice-forecast`, `lattice-inference`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-muse-glimmer`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-quant`, `lattice-router`, `lattice-serve`, `lattice-tune` (optional)
 - Used in tests by: `lattice-compute`, `lattice-inference`, `lattice-metal-runtime`, `lattice-model-bert`, `lattice-model-gemma4`, `lattice-model-qwen35`
 
 <!-- generated:dependencies:end -->
@@ -163,10 +163,10 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-weights` or `crates/weights/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-weights` or `crates/weights/`:
 
 <details>
-<summary>13 ADRs</summary>
+<summary>14 ADRs</summary>
 
 - [ADR-003: SafeTensors Weight Loading](../../docs/adr/ADR-003-safetensors-loading.md)
 - [ADR-044: QuaRot — Hadamard-Rotated 4-bit Quantization](../../docs/adr/ADR-044-quarot-rotated-quantization.md)
@@ -180,6 +180,7 @@ ADRs under `docs/adr/` that name `lattice-weights` or `crates/weights/`:
 - [ADR-106: Running Inkling 2 Mini, a Looped Mixture-of-Experts Text Model, on the CPU](../../docs/adr/ADR-106-inkling2-loop-model.md)
 - [ADR-109: Versioned token shards and a checked memory-mapped reader](../../docs/adr/ADR-109-token-shards.md)
 - [ADR-124: Shared Metal parts for five model families](../../docs/adr/ADR-124-shared-metal-parts.md)
+- [ADR-127: 8-bit projections for BERT encoders on aarch64](../../docs/adr/ADR-127-q8-projections-for-bert-encoders.md)
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
 
 </details>

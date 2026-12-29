@@ -77,7 +77,7 @@ The manifest declares no features.
 ### Workspace dependencies
 
 - Depends on: no other crate in this workspace
-- Used by: `lattice-arch`, `lattice-compute`, `lattice-embed` (optional), `lattice-forecast`, `lattice-grammar`, `lattice-inference`, `lattice-metal-runtime`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-io`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-quant`, `lattice-tokenizer`, `lattice-weights`
+- Used by: `lattice-arch`, `lattice-compute`, `lattice-embed` (optional), `lattice-forecast`, `lattice-grammar`, `lattice-inference`, `lattice-metal-runtime`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-io`, `lattice-model-muse-glimmer`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-quant`, `lattice-tokenizer`, `lattice-weights`
 
 <!-- generated:dependencies:end -->
 
@@ -85,7 +85,7 @@ The manifest declares no features.
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-inference-core` or `crates/inference-core/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference-core` or `crates/inference-core/`:
 
 - [ADR-101: Time-series forecasting models in lattice-inference](../../docs/adr/ADR-101-time-series-forecasting.md)
 - [ADR-102: Reorganising Metal execution around shared mechanisms and typed model sessions](../../docs/adr/ADR-102-metal-execution-reorganisation.md)
