@@ -358,6 +358,8 @@ def _assert_filter_execution_envelope(contents: str, workflow: str) -> str:
         "uses": _CHECKOUT_ACTION,
         "with": {"fetch-depth": 0 if contract_key == ".github/workflows/e2e-parity.yml" else _PR_CHECKOUT_DEPTH},
     }
+    if contract_key == ".github/workflows/app-binaries.yml":
+        expected_checkout["timeout-minutes"] = "${{ github.event_name == 'pull_request' && 5 || 360 }}"
     if checkout != expected_checkout:
         raise AssertionError(
             f"{workflow} changes job must start with the canonical checkout step"

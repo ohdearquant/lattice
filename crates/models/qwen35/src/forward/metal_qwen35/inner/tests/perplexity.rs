@@ -59,6 +59,34 @@ fn metal_compute_token_nlls_matches_manual_forward_loop() {
 }
 
 #[test]
+fn metal_compute_token_nlls_matches_all_rows_across_chunks() {
+    let _gpu_guard = gpu_test_lock();
+    let Some(_) = Device::system_default() else {
+        return;
+    };
+    let (mut cfg, weights) = tiny_metal_qwen35_fixture();
+    cfg.max_position_embeddings = 1025;
+    let mut state = MetalQwen35State::new(&weights, &cfg, 1025).unwrap();
+    assert_eq!(state.session.max_prefill, 512);
+    let ids: Vec<u32> = (0..1025).map(|i| i % 61).collect();
+    let width = cfg.vocab_size;
+    for n in [2, 511, 512, 513, 514, 1024, 1025] {
+        state.reset_state();
+        let flat = state.forward_prefill_all_logits(&ids[..n]).unwrap();
+        assert_eq!(flat.len(), n * width);
+        let got = state.compute_token_nlls(&ids[..n]).unwrap();
+        assert_eq!(state.session.kv_cache.seq_len, n);
+        assert_eq!(got.len(), n - 1);
+        for (i, loss) in got.iter().enumerate() {
+            let row = &flat[i * width..(i + 1) * width];
+            let want = crate::model::qwen35::log_softmax_nll(row, ids[i + 1] as usize);
+            assert!(loss.is_finite());
+            assert_eq!(loss.to_bits(), want.to_bits(), "length {n}, position {i}");
+        }
+    }
+}
+
+#[test]
 fn metal_compute_token_nlls_is_repeatable_under_self_reset() {
     let _gpu_guard = gpu_test_lock();
     // The Metal harness resets recurrent state at the start of each

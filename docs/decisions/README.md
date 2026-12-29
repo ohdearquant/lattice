@@ -26,3 +26,4 @@ successor.
 | topic                           | what it covers                                  |
 | ------------------------------- | ----------------------------------------------- |
 | [GEN](GEN-generation/README.md) | Choosing the next token and ending a generation |
+| [EMB](EMB-embedding/README.md)  | Turning a text into a vector                    |

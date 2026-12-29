@@ -141,6 +141,58 @@ fn matmul_bt_bf16_stays_within_the_f32_error_bound_off_the_lane_and_block_sizes(
 }
 
 #[test]
+fn paired_dots_preserve_lane_order_and_column_placement_across_pools() {
+    fn reference(a: &[f32], b: &[u16]) -> f32 {
+        let mut lanes = [0.0f32; 16];
+        let mut tail = 0.0;
+        for (i, (&x, &w)) in a.iter().zip(b).enumerate() {
+            let product = x * widen(w);
+            if i < a.len() / 16 * 16 {
+                lanes[i % 16] += product;
+            } else {
+                tail += product;
+            }
+        }
+        lanes.iter().sum::<f32>() + tail
+    }
+
+    let pools = [1, 4].map(|n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    });
+    for k in [1, 15, 16, 17, 31, 48] {
+        let a = activations(47, 13 * k);
+        for n in [1, 63, 64, 65, 1000] {
+            let b = weight_bits(41, n * k);
+            let mut want = Vec::new();
+            for input in a.chunks_exact(k).take(12) {
+                want.extend(b.chunks_exact(k).map(|w| reference(input, w).to_bits()));
+            }
+            for m in 1..=13 {
+                if m == 13 {
+                    let wide: Vec<_> = b.iter().copied().map(widen).collect();
+                    let mut c = vec![0.0; m * n];
+                    matmul_bt(&a, &wide, &mut c, m, k, n);
+                    want = c.into_iter().map(f32::to_bits).collect();
+                }
+                for pool in &pools {
+                    let mut got = vec![f32::NEG_INFINITY; m * n + 5];
+                    pool.install(|| {
+                        matmul_bt_bf16(&a, &b, &mut got, m, k, n, &mut Bf16MatmulScratch::new());
+                    });
+                    for i in 0..m * n {
+                        assert_eq!(got[i].to_bits(), want[i], "m={m} k={k} n={n} index {i}");
+                    }
+                    assert_eq!(&got[m * n..], &[f32::NEG_INFINITY; 5]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn matmul_bt_bf16_takes_the_dot_product_path_up_to_twelve_rows() {
     let (k, n) = (32, 3 * BF16_TILE_ROWS + 5);
     let bits = weight_bits(9, n * k);

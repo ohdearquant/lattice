@@ -328,6 +328,31 @@ pub(crate) fn assert_q8_projection_widths(
     first_layer_only.layer_mask.truncate(1);
     first_layer_only.num_attention_heads = 31;
     constructor_storage(weights, &first_layer_only, rope, original_max);
+
+    let error = |cfg: &Qwen35Config| {
+        StandaloneCpuSession::new(StandaloneWeights::Q8(weights), cfg, rope, plan()).err()
+    };
+    let mut wide = cfg.clone();
+    wide.num_attention_heads = usize::MAX;
+    for tied in [true, false] {
+        wide.tie_word_embeddings = tied;
+        assert!(
+            matches!(error(&wide), Some(InferenceError::InvalidInput(s)) if s.contains("num_attention_heads"))
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut tile = cfg.clone();
+        tile.intermediate_size = usize::MAX;
+        assert!(
+            matches!(error(&tile), Some(InferenceError::InvalidInput(s)) if s.contains("TILE_N*k"))
+        );
+        tile.tie_word_embeddings = false;
+        assert!(matches!(
+            error(&tile),
+            Some(InferenceError::UnsupportedModel(_))
+        ));
+    }
 }
 
 fn constructor_storage(

@@ -1,5 +1,6 @@
 use super::*;
 use lattice_compute::forward::cpu::weight_matrix::WeightView;
+use lattice_weights::q4_weights::Q4BlocksChecked;
 
 // ---------------------------------------------------------------------------
 // GPU Buffer Structures
@@ -10,7 +11,7 @@ pub(crate) struct Q4WeightBuf {
     pub(super) buffer: Buffer,
     /// Byte offset of the first block. Q8_0 subranges use the offset-aware GEMM path.
     pub(super) payload_offset: u64,
-    // Keeps the mmap alive as long as the Metal buffer needs the memory.
+    // Exact no-copy buffers keep the owner here. Shared GDN views retain it in Metal.
     _mmap: Option<memmap2::Mmap>,
 }
 
@@ -62,10 +63,58 @@ impl Q4WeightBuf {
         Ok((qkv, z))
     }
 
+    pub(super) fn mmap_gdn_q4(
+        device: &Device,
+        path: &std::path::Path,
+        label: &str,
+        [qkv, z]: [Self; 2],
+        [qkv_rows, z_rows]: [usize; 2],
+        k: usize,
+    ) -> Result<[Self; 3], String> {
+        let rows = qkv_rows.checked_add(z_rows).ok_or("GDN Q4 row overflow")?;
+        let shape = [rows, k];
+        if qkv_rows != 0 && z_rows != 0 && k != 0 && k.is_multiple_of(QK4_0) {
+            let (base, mmap, _blocks_checked) = checked_q4_mapping(path, &shape)?;
+            // Use the checked file extent, never the last VM page's padding.
+            let stride = (k / QK4_0) * Q4_0_BLOCK_SIZE;
+            let invalid = "invalid GDN Q4 views";
+            let split = qkv_rows
+                .checked_mul(stride)
+                .and_then(|n| (base as usize).checked_add(n))
+                .ok_or(invalid)?;
+            let end = z_rows
+                .checked_mul(stride)
+                .and_then(|n| split.checked_add(n))
+                .ok_or(invalid)?;
+            if !base.is_multiple_of(4)
+                || !split.is_multiple_of(4)
+                || end != mmap.len()
+                || qkv.buffer.length().checked_sub(qkv.payload_offset) != Some(split as u64 - base)
+                || z.buffer.length().checked_sub(z.payload_offset) != Some((end - split) as u64)
+            {
+                return Err(invalid.into());
+            }
+            // The originals have already passed their own shape and block checks.
+            // Keep the mapping through the last Metal reference to any of the three bindings.
+            if let Ok(buffer) =
+                lattice_metal_runtime::wrap_mapped(device, std::sync::Arc::new(mmap), 0, label)
+            {
+                let view = |payload_offset| Self {
+                    buffer: buffer.clone(),
+                    payload_offset,
+                    _mmap: None,
+                };
+                return Ok([view(base), view(split as u64), view(base)]);
+            }
+        }
+        // A page-rounded registration can exceed a device limit even when the exact file fits.
+        Ok([qkv, z, mmap_q4_weight(device, path, label, &shape)?])
+    }
+
     /// Wrap a no-copy Metal buffer backed by `mmap` with a non-zero payload offset.
     ///
     /// The GPU is the only thing that will ever read these bytes, so the
-    /// caller must present the [`Q4BlocksChecked`](lattice_weights::q4_weights::Q4BlocksChecked) witness that
+    /// caller must present the [`Q4BlocksChecked`] witness that
     /// `open_and_mmap_q4_file` issues for an eagerly checked mapping.
     /// A caller that deferred the block check has no witness to pass and
     /// cannot reach this constructor without visibly unwrapping a `None`.
@@ -73,7 +122,7 @@ impl Q4WeightBuf {
         buffer: Buffer,
         payload_offset: u64,
         mmap: memmap2::Mmap,
-        _blocks_checked: lattice_weights::q4_weights::Q4BlocksChecked,
+        _blocks_checked: Q4BlocksChecked,
     ) -> Self {
         Q4WeightBuf {
             buffer,
@@ -81,6 +130,30 @@ impl Q4WeightBuf {
             _mmap: Some(mmap),
         }
     }
+}
+
+fn checked_q4_mapping(
+    path: &std::path::Path,
+    expected_shape: &[usize],
+) -> Result<(u64, memmap2::Mmap, Q4BlocksChecked), String> {
+    use lattice_weights::q4_weights::{Q4BlockCheck, open_and_mmap_q4_file};
+
+    let tensor_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("native Q4 tensor");
+    let (header, mmap, blocks_checked) = open_and_mmap_q4_file(
+        path,
+        Some(expected_shape),
+        Q4BlockCheck::Now { tensor_name },
+    )?;
+    let blocks_checked = blocks_checked.ok_or_else(|| {
+        format!(
+            "{}: block metadata was not checked before no-copy GPU publication",
+            path.display()
+        )
+    })?;
+    Ok((header.payload_offset, mmap, blocks_checked))
 }
 
 /// Open `path`, mmap the whole file, and register it as a Metal no-copy
@@ -111,23 +184,7 @@ pub(super) fn mmap_q4_weight(
     label: &str,
     expected_shape: &[usize],
 ) -> Result<Q4WeightBuf, String> {
-    use lattice_weights::q4_weights::{Q4BlockCheck, open_and_mmap_q4_file};
-
-    let tensor_name = path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or("native Q4 tensor");
-    let (header, mmap, blocks_checked) = open_and_mmap_q4_file(
-        path,
-        Some(expected_shape),
-        Q4BlockCheck::Now { tensor_name },
-    )?;
-    let blocks_checked = blocks_checked.ok_or_else(|| {
-        format!(
-            "{}: block metadata was not checked before no-copy GPU publication",
-            path.display()
-        )
-    })?;
+    let (payload_offset, mmap, blocks_checked) = checked_q4_mapping(path, expected_shape)?;
 
     // The mmap pointer is page-aligned (guaranteed by the OS).  We create the Metal
     // buffer over the *whole* file so the pointer alignment requirement of
@@ -141,7 +198,7 @@ pub(super) fn mmap_q4_weight(
 
     Ok(Q4WeightBuf::from_mmap(
         buf,
-        header.payload_offset,
+        payload_offset,
         mmap,
         blocks_checked,
     ))
@@ -488,18 +545,40 @@ fn pack_q8_block(b: usize, block: &[f32; QK8_0]) -> Result<[u8; Q8_0_BLOCK_SIZE]
     Ok(bytes)
 }
 
-pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
-    let bytes = std::mem::size_of_val(blocks);
-    let chunks = blocks.iter().map(|block| {
-        let mut out = [0u8; 2 * QK8_0];
-        for (dest, &word) in out.chunks_exact_mut(2).zip(block) {
-            dest.copy_from_slice(
-                &f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(word)).to_ne_bytes(),
-            );
+pub(super) fn f16_lookup(device: &Device, matrix: WeightView<'_>) -> Result<Buffer, String> {
+    fn upload<T: Copy>(
+        device: &Device,
+        values: &[T],
+        widen: impl Fn(T) -> f32,
+    ) -> Result<Buffer, String> {
+        use lattice_metal_runtime::upload_bytes;
+        let bytes = values.len().checked_mul(2).ok_or("lookup size overflow")?;
+        let label = "embed_tokens.f16";
+        let half = |v| f32_to_f16(widen(v)).to_ne_bytes();
+        let (blocks, tail) = values.as_chunks::<QK8_0>();
+        if !tail.is_empty() {
+            // An untied lookup need not fill the head's quantization blocks.
+            return upload_bytes(device, bytes, label, values.iter().map(|&v| Ok(half(v))));
         }
-        Ok(out)
-    });
-    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.f16", chunks)
+        let chunks = blocks.iter().map(|block| {
+            let mut out = [0u8; 2 * QK8_0];
+            for (dest, &v) in out.chunks_exact_mut(2).zip(block) {
+                dest.copy_from_slice(&half(v));
+            }
+            Ok(out)
+        });
+        upload_bytes(device, bytes, label, chunks)
+    }
+    match matrix {
+        WeightView::F32(values) => upload(device, values, std::convert::identity),
+        WeightView::Bf16(words) => {
+            upload(device, words, lattice_weights::half_bits::bf16_bits_to_f32)
+        }
+    }
+}
+
+pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
+    f16_lookup(device, WeightView::Bf16(blocks.as_flattened()))
 }
 
 fn bf16_blocks(

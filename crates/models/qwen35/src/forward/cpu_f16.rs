@@ -15,7 +15,7 @@ use crate::attention::gdn_fused::{
 use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace, require_tied_head};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::{
-    ForwardScratch, KvCache, qwen35_rms_norm, resize, sample_token, should_stop_token,
+    ForwardScratch, KvCache, qwen35_rms_norm, sample_token, should_stop_token,
 };
 use crate::stop_reason::StopReason;
 use crate::vision::multimodal::Qwen35VisionRequest;
@@ -806,7 +806,6 @@ pub(crate) fn forward_step_f16(
     // hidden [1, hidden] @ embed_tokens^T [hidden, vocab] = logits [1, vocab]
     // embed_tokens is [vocab, hidden] in row-major f16, so matmul_bt_f16 computes
     // hidden @ embed_tokens^T correctly.
-    resize(&mut scratch.logits, cfg.vocab_size);
     matmul_bt_f16(
         &scratch.hidden[..hidden],
         &weights.embed_tokens,
@@ -825,7 +824,7 @@ pub(crate) fn forward_step_f16(
 /// projection reads the whole tied embedding table, so a prompt position
 /// whose logits are never read skips it.
 #[allow(clippy::too_many_arguments)]
-fn forward_step_f16_hidden(
+pub(crate) fn forward_step_f16_hidden(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
     rope: &RopeTable,

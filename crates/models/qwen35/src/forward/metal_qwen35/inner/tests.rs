@@ -820,7 +820,7 @@ fn snapshot_shared_bytes(buf: &Buffer) -> Vec<u8> {
 /// including unwritten rows beyond `seq_len`. Used to prove a rejected
 /// call performed no GPU write anywhere in the cache, not just that
 /// `seq_len` held still.
-fn snapshot_kv_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
+pub(super) fn snapshot_kv_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
     state
         .session
         .kv_cache
@@ -832,7 +832,7 @@ fn snapshot_kv_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
 }
 
 /// Byte-for-byte snapshot of every live GDN recurrent-state buffer.
-fn snapshot_gdn_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
+pub(super) fn snapshot_gdn_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
     state
         .session
         .gdn_gpu_state

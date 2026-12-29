@@ -1,0 +1,250 @@
+//! The model file.
+//!
+//! All numbers are little-endian. The file starts with [`MAGIC`] and the numbers of [`Header`].
+//! These follow without gaps: the texts, the pool, the edge bytes, the units, the classes, the child
+//! starts, the edge children, the terminals, the scores, the ids of the added tokens, the positions,
+//! the weights and the word rows. So a wrong size never fits the length of the file.
+//!
+//! The texts are the space, the sources, the two prefixes and the added tokens, with a zero byte
+//! between them. The weights and the word rows are in half precision, which holds every value of
+//! the published model. [`widen`] gives them back unchanged.
+
+use crate::forward::Shape;
+use crate::kernels::PANEL;
+use crate::{Encoder, Error};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
+/// The last byte is the version of the format.
+pub(crate) const MAGIC: [u8; 8] = *b"LATTENC\x01";
+/// Bytes of the magic and the header.
+pub(crate) const HEADER: u64 = 80;
+/// Rows of the position table, and the most pieces of one text.
+pub(crate) const POSITIONS: usize = 512;
+/// The most bytes before the word rows, twenty times those of the published model. An open encoder
+/// keeps at most twice as many bytes in memory, and a few for each added token.
+const MOST: u64 = 1 << 30;
+const MOST_ADDED: u64 = 1024;
+
+/// Width, layers, heads, feed-forward width, word rows; bytes of the texts and of the pool; edges,
+/// units, classes, nodes, pieces, added tokens; ids of the start, the end and the unknown piece;
+/// the bits of the normalization's epsilon and of the lowest score.
+pub(crate) type Header = [u32; 18];
+
+/// The shape that a header states, if this crate can run it.
+pub(crate) fn shape(&[width, layers, heads, feed_forward, .., eps, _]: &Header) -> Option<Shape> {
+    let shape = Shape {
+        width: width as usize,
+        layers: layers as usize,
+        heads: heads as usize,
+        feed_forward: feed_forward as usize,
+        eps: f32::from_bits(eps),
+    };
+    let panels = |size: usize, most| (PANEL..=most).contains(&size) && size.is_multiple_of(PANEL);
+    let runs = panels(shape.width, 1024)
+        && panels(shape.feed_forward, 4096)
+        && (1..=24).contains(&layers)
+        && shape.width.is_multiple_of(shape.heads)
+        && panels(shape.width / shape.heads, shape.width)
+        && (f32::MIN_POSITIVE..=1.0).contains(&shape.eps);
+    runs.then_some(shape)
+}
+
+/// Bytes between the header and the word rows, if an encoder may keep so many.
+pub(crate) fn resident(header: &Header, shape: Shape) -> Option<u64> {
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        texts,
+        pool,
+        edges,
+        units,
+        classes,
+        nodes,
+        pieces,
+        added,
+        ..,
+    ] = header.map(u64::from);
+    let numbers = units + 3 * classes + (nodes + 1) + edges + nodes + pieces + added;
+    let positions = (POSITIONS * shape.width) as u64;
+    let bytes = texts + pool + edges + 4 * (numbers + positions) + 2 * shape.weights() as u64;
+    (bytes <= MOST && added <= MOST_ADDED).then_some(bytes)
+}
+
+/// Whether every id that the tokenizer can give has a word row.
+pub(crate) fn ids_fit(header: &Header, added: &[u32], terminal: &[u32]) -> bool {
+    let &[_, _, _, _, rows, .., pieces, _, bos, eos, unk, _, _] = header;
+    pieces <= rows
+        && [bos, eos, unk].iter().chain(added).all(|id| *id < rows)
+        && terminal.iter().all(|&id| id == u32::MAX || id < pieces)
+}
+
+/// The value of a number in half precision. Exponent 31 is no infinity here and never written.
+#[inline]
+pub(crate) fn widen(half: [u8; 2]) -> f32 {
+    let half = u32::from(u16::from_le_bytes(half));
+    // The exponent of f32 is larger by 112. The product is exact for the smallest numbers too.
+    let size = f32::from_bits((half & 0x7fff) << 13) * f32::from_bits((112 + 127) << 23);
+    f32::from_bits(size.to_bits() | (half & 0x8000) << 16)
+}
+
+struct Reader<'a> {
+    file: &'a File,
+    at: u64,
+}
+
+impl Reader<'_> {
+    fn bytes(&mut self, count: usize) -> Result<Vec<u8>, Error> {
+        let mut bytes = vec![0; count];
+        self.file.read_exact_at(&mut bytes, self.at)?;
+        self.at += count as u64;
+        Ok(bytes)
+    }
+
+    fn text(&mut self, count: usize) -> Result<String, Error> {
+        String::from_utf8(self.bytes(count)?).map_err(|_| Error::File("a text is not UTF-8"))
+    }
+
+    fn values<T, const N: usize>(
+        &mut self,
+        count: usize,
+        value: impl Fn([u8; N]) -> T,
+    ) -> Result<Vec<T>, Error> {
+        let mut values = Vec::with_capacity(count);
+        while values.len() < count {
+            let block = self.bytes(N * (count - values.len()).min(1 << 14))?;
+            values.extend(block.as_chunks().0.iter().map(|bytes| value(*bytes)));
+        }
+        Ok(values)
+    }
+
+    fn numbers(&mut self, count: usize) -> Result<Vec<u32>, Error> {
+        self.values(count, u32::from_le_bytes)
+    }
+
+    fn floats(&mut self, count: usize) -> Result<Vec<f32>, Error> {
+        self.values(count, f32::from_le_bytes)
+    }
+}
+
+impl Encoder {
+    /// Reads a model file, all but its word rows.
+    ///
+    /// # Errors
+    /// When reading fails, or the file is not one that this crate can run. The sizes in the header
+    /// are compared with the length of the file before any memory is reserved for them.
+    pub fn open(file: File) -> Result<Self, Error> {
+        let length = file.metadata()?.len();
+        if length < HEADER {
+            return Err(Error::File("it is shorter than its header"));
+        }
+        let mut head = [0; HEADER as usize];
+        file.read_exact_at(&mut head, 0)?;
+        let (magic, numbers) = head.split_at(MAGIC.len());
+        if magic != MAGIC {
+            return Err(Error::File("it is not an encoder file of version 1"));
+        }
+        let numbers = numbers.as_chunks().0;
+        let header: Header = std::array::from_fn(|i| u32::from_le_bytes(numbers[i]));
+        let shape = shape(&header).ok_or(Error::File("its shape is not supported"))?;
+        let resident = resident(&header, shape)
+            .ok_or(Error::File("an encoder of its sizes needs too much memory"))?;
+        let words_at = HEADER + resident;
+        let end = words_at + u64::from(header[4]) * 2 * shape.width as u64;
+        if end != length {
+            return Err(Error::File("the sizes in its header do not fit its length"));
+        }
+
+        let [.., bos, eos, unk, _, min_score] = header;
+        let [
+            _,
+            _,
+            _,
+            _,
+            _,
+            texts,
+            pool,
+            edges,
+            units,
+            classes,
+            nodes,
+            pieces,
+            added,
+            ..,
+        ] = header.map(|count| count as usize);
+        let mut from = Reader {
+            file: &file,
+            at: HEADER,
+        };
+        let texts = from.text(texts)?;
+        let pool = from.text(pool)?;
+        let edge_byte = from.bytes(edges)?;
+        let units = from.numbers(units)?;
+        let classes = from.numbers(3 * classes)?.as_chunks().0.to_vec();
+        let child_start = from.numbers(nodes + 1)?;
+        let edge_child = from.numbers(edges)?;
+        let terminal = from.numbers(nodes)?;
+        let scores = from.floats(pieces)?;
+        let added = from.numbers(added)?;
+        let positions = from.floats(POSITIONS * shape.width)?;
+        let weights = from.values(shape.weights(), widen)?;
+
+        if !ids_fit(&header, &added, &terminal) {
+            return Err(Error::File("a piece has no word row"));
+        }
+        let mut texts = texts.split('\0').map(String::from);
+        let mut text = || texts.next().ok_or(Error::File("a text is missing"));
+        let encoder = Self {
+            space: text()?,
+            sources: text()?,
+            query_prefix: text()?,
+            passage_prefix: text()?,
+            added: added
+                .into_iter()
+                .map(|id| Ok((text()?, id)))
+                .collect::<Result<_, Error>>()?,
+            words_at,
+            shape,
+            weights,
+            positions,
+            units,
+            pool,
+            classes,
+            child_start,
+            edge_byte,
+            edge_child,
+            terminal,
+            scores,
+            min_score: f32::from_bits(min_score),
+            bos,
+            eos,
+            unk,
+            file,
+        };
+        if texts.next().is_some() {
+            return Err(Error::File("it has a text too many"));
+        }
+        encoder.tokenizer().check().map_err(Error::File)?;
+        Ok(encoder)
+    }
+
+    /// The sum of the word row and the position row for each piece.
+    pub(crate) fn embed(&self, pieces: &[u32]) -> Result<Vec<f32>, Error> {
+        let width = self.shape.width;
+        let mut hidden = vec![0.0; pieces.len() * width];
+        let mut word = vec![0; 2 * width];
+        let rows = hidden.chunks_exact_mut(width);
+        let positions = self.positions.chunks_exact(width);
+        for ((piece, row), position) in pieces.iter().zip(rows).zip(positions) {
+            let at = self.words_at + u64::from(*piece) * word.len() as u64;
+            self.file.read_exact_at(&mut word, at)?;
+            for ((x, word), position) in row.iter_mut().zip(word.as_chunks().0).zip(position) {
+                *x = widen(*word) + position;
+            }
+        }
+        Ok(hidden)
+    }
+}

@@ -300,3 +300,62 @@ fn real_table_bytes() {
     assert_eq!(bits.len(), 248320 * 1024);
     check_tables(&device, bits, 1024);
 }
+
+#[test]
+fn f32_lookup_rounding_and_partial_tables_match_the_whole_upload() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    let compare = |matrix: WeightView<'_>| {
+        let expected = make_buffer_f16(&device, &matrix.to_f32(), "reference");
+        let actual = buffers::f16_lookup(&device, matrix).unwrap();
+        assert_eq!(actual.length(), matrix.len() as u64 * 2);
+        assert!(snapshot_shared_bytes(&actual) == snapshot_shared_bytes(&expected));
+    };
+    let mut values = Vec::new();
+    for h in 0u16..=0x7bff {
+        let next = if h == 0x7bff {
+            65_536.0
+        } else {
+            f16_to_f32(h + 1)
+        };
+        let mid = f16_to_f32(h).midpoint(next);
+        for (v, expected) in [
+            (mid.next_down(), h),
+            (mid, h + (h & 1)),
+            (mid.next_up(), h + 1),
+        ] {
+            assert_eq!(f32_to_f16(v), expected);
+            assert_eq!(f32_to_f16(-v), expected | 0x8000);
+            values.extend([v, -v]);
+        }
+    }
+    compare(WeightView::F32(&values));
+    let special = [
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0xffc1_4321),
+    ];
+    for start in [0, 30, 61, 95] {
+        values[start..start + special.len()].copy_from_slice(&special);
+    }
+    let bf16: Vec<_> = values[..128]
+        .iter()
+        .map(|v| (v.to_bits() >> 16) as u16)
+        .collect();
+    for n in [1, 3, 31, 32, 33, 63, 64, 65, 96, 127, 128] {
+        compare(WeightView::F32(&values[..n]));
+        compare(WeightView::Bf16(&bf16[..n]));
+    }
+    assert!(buffers::f16_lookup(&device, WeightView::F32(&[])).is_err());
+    for (rows, cols) in [(0, 32), (2, 17), (usize::MAX, 2)] {
+        let lookup = buffers::f16_lookup(&device, WeightView::F32(&values[..32])).unwrap();
+        assert!(EmbeddingTable::f16(lookup, rows, cols).is_err());
+    }
+    let odd = buffers::f16_lookup(&device, WeightView::F32(&values[..33])).unwrap();
+    assert!(EmbeddingTable::f16(odd, 3, 11).is_ok());
+}

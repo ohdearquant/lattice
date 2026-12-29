@@ -56,9 +56,15 @@ fn bench_l2_normalize(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("dispatched", width), |b| {
             run(b, &input, l2_normalize);
         });
+        // Checked once here: an assertion in the closure below would be timed, and the
+        // dispatched kernel returns nothing to check.
+        assert_eq!(
+            l2_normalize_ordered(&mut input.clone()),
+            Ok(L2Outcome::Normalized)
+        );
         group.bench_function(BenchmarkId::new("ordered_f64_v1", width), |b| {
             run(b, &input, |row| {
-                assert_eq!(l2_normalize_ordered(row), Ok(L2Outcome::Normalized));
+                let _ = black_box(l2_normalize_ordered(row));
             });
         });
     }

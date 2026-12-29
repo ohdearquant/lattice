@@ -1714,6 +1714,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-encoder"
+version = "0.21.0"
+
+[[package]]
 name = "lattice-fann"
 version = "0.21.0"
 dependencies = [
@@ -2148,6 +2152,7 @@ dependencies = [
  "lattice-fann",
  "lattice-inference",
  "lattice-lora",
+ "lattice-model-qwen35",
  "lattice-tokenizer",
  "lattice-weights",
  "memmap2",

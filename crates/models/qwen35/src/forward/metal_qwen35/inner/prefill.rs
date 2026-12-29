@@ -6,6 +6,12 @@ use super::{
 use crate::model::qwen35::{OPTION_PROMPT_LABEL, SCORING_PREFIX_LABEL, check_scoring_prompt};
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 
+#[derive(Clone, Copy)]
+pub(super) enum AllRows {
+    Logits,
+    TokenNlls,
+}
+
 impl MetalQwen35State {
     /// **Unstable**: fallible batch prompt prefill; kernel strategy may change.
     ///
@@ -41,7 +47,7 @@ impl MetalQwen35State {
         self.cross_turn_prefix_cache.clear();
         crate::forward::batch_prefill::not_cancelled(self.forward_prefill_impl(
             token_ids,
-            false,
+            None,
             &mut || false,
         )?)
     }
@@ -161,7 +167,7 @@ impl MetalQwen35State {
         self.reset_state();
         self.check_raw_prefill_fresh_session("score_option_letters")?;
         self.cross_turn_prefix_cache.clear();
-        let Some(logits) = self.forward_prefill_impl(prompt_ids, false, should_cancel)? else {
+        let Some(logits) = self.forward_prefill_impl(prompt_ids, None, should_cancel)? else {
             self.reset_state();
             return Ok(None);
         };
@@ -199,7 +205,7 @@ impl MetalQwen35State {
         self.reset_state();
         self.check_raw_prefill_fresh_session("prefill_scoring_prefix")?;
         if self
-            .forward_prefill_impl(prefix_ids, false, should_cancel)?
+            .forward_prefill_impl(prefix_ids, None, should_cancel)?
             .is_none()
         {
             self.reset_state();
@@ -442,9 +448,8 @@ impl MetalQwen35State {
     /// just the last. Output is `n * vocab_size` f32 values, row-major:
     /// `logits[i * vocab_size .. (i+1) * vocab_size]` predicts `tokens[i+1]`.
     ///
-    /// Used by perplexity evaluation. Allocates a per-call buffer of size
-    /// `n * vocab_size * 4` bytes — for `vocab_size=248K` and `n=128` that's
-    /// ~127MB. Callers should cap `n` accordingly (typical PPL window: 128).
+    /// The result needs `n * vocab_size * 4` bytes. For perplexity,
+    /// [`Self::compute_token_nlls`] scores each physical chunk as it arrives.
     ///
     /// # Fresh-prompt semantics
     ///
@@ -478,6 +483,14 @@ impl MetalQwen35State {
         token_ids: &[u32],
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         self.check_raw_prefill_fresh_session("forward_prefill_all_logits")?;
+        self.prefill_all_rows(token_ids, AllRows::Logits)
+    }
+
+    pub(super) fn prefill_all_rows(
+        &mut self,
+        token_ids: &[u32],
+        output: AllRows,
+    ) -> CommandResult<Vec<f32>> {
         if token_ids.len() > 1 && self.lora.is_some() {
             return Err(lattice_inference_core::InferenceError::Inference(
                 "forward_prefill_all_logits: all-position prefill does not apply LoRA \
@@ -489,17 +502,18 @@ impl MetalQwen35State {
         self.cross_turn_prefix_cache.clear();
         crate::forward::batch_prefill::not_cancelled(self.forward_prefill_impl(
             token_ids,
-            true,
+            Some(output),
             &mut || false,
         )?)
     }
 
+    /// By default only the last row is returned.
     /// Asks `should_cancel` before each chunk or token and, with an MTP head, before a chunk's
     /// logit buffer, and returns `None` when it fires; the state is then left partly advanced.
     fn forward_prefill_impl(
         &mut self,
         token_ids: &[u32],
-        all_positions: bool,
+        all_rows: Option<AllRows>,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> CommandResult<Option<Vec<f32>>> {
         // Start of a fresh prompt pass: drop any hidden states captured by a
@@ -518,10 +532,9 @@ impl MetalQwen35State {
             );
         }
         if n == 0 {
-            return Ok(Some(if all_positions {
-                vec![]
-            } else {
-                vec![0.0; vocab]
+            return Ok(Some(match all_rows {
+                None => vec![0.0; vocab],
+                _ => Vec::new(),
             }));
         }
         if n == 1 {
@@ -548,72 +561,41 @@ impl MetalQwen35State {
             self.session.kv_cache.max_cache_len
         );
         let max_prefill = self.session.max_prefill;
-        if n <= max_prefill {
+        let mut result = match all_rows {
+            Some(AllRows::TokenNlls) => Vec::with_capacity(n - 1),
+            Some(AllRows::Logits) if n > max_prefill => Vec::with_capacity(n * vocab),
+            _ => Vec::new(),
+        };
+        let mut start = 0;
+        for chunk in token_ids.chunks(max_prefill) {
             if should_cancel() {
                 return Ok(None);
             }
-            // Only/last chunk — its logits are always the caller's answer.
-            return self.forward_prefill_batched_chunk_with_cancel(
-                token_ids,
-                0,
-                if all_positions {
-                    ChunkOutput::All
-                } else {
-                    ChunkOutput::Last
-                },
-                should_cancel,
-            );
-        }
-        // Chunked batched prefill: each chunk is one command buffer (preserving the
-        // n≤512 fast path within each chunk). GDN recurrent state threads across
-        // boundaries automatically — session GPU buffers are mutated in place and
-        // never reset between chunks within a single request.
-        if all_positions {
-            let mut all_logits = Vec::with_capacity(n * vocab);
-            let mut start_pos = 0usize;
-            for chunk in token_ids.chunks(max_prefill) {
-                if should_cancel() {
-                    return Ok(None);
+            let end = start + chunk.len();
+            let emit = match all_rows {
+                None => ChunkOutput::last(end == n),
+                _ => ChunkOutput::All,
+            };
+            let Some(logits) =
+                self.forward_prefill_batched_chunk_with_cancel(chunk, start, emit, should_cancel)?
+            else {
+                return Ok(None);
+            };
+            match all_rows {
+                Some(AllRows::TokenNlls) => {
+                    // A chunk's boundary row predicts the first ID of the next chunk.
+                    // Only the last row of the whole window lacks a target.
+                    debug_assert_eq!(logits.len(), chunk.len() * vocab);
+                    for (row, &target) in logits.chunks_exact(vocab).zip(&token_ids[start + 1..]) {
+                        result.push(crate::model::qwen35::log_softmax_nll(row, target as usize));
+                    }
                 }
-                // Perplexity needs every chunk's per-position logits.
-                let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
-                    chunk,
-                    start_pos,
-                    ChunkOutput::All,
-                    should_cancel,
-                )?
-                else {
-                    return Ok(None);
-                };
-                all_logits.extend(logits);
-                start_pos += chunk.len();
+                Some(AllRows::Logits) if n > max_prefill => result.extend(logits),
+                _ => result = logits,
             }
-            Ok(Some(all_logits))
-        } else {
-            let mut last_logits = Vec::new();
-            let mut start_pos = 0usize;
-            for chunk in token_ids.chunks(max_prefill) {
-                if should_cancel() {
-                    return Ok(None);
-                }
-                // Only the LAST chunk's tail (RMSNorm+lm_head+MTP+top-k) is ever kept —
-                // intermediate chunks still commit their layer work and advance
-                // set_position, they just skip the terminal tail (Experiment B).
-                let is_last = start_pos + chunk.len() == n;
-                let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
-                    chunk,
-                    start_pos,
-                    ChunkOutput::last(is_last),
-                    should_cancel,
-                )?
-                else {
-                    return Ok(None);
-                };
-                last_logits = logits;
-                start_pos += chunk.len();
-            }
-            Ok(Some(last_logits))
+            start = end;
         }
+        Ok(Some(result))
     }
 
     pub(super) fn copy_prefill_embeddings(&self, token_ids: &[u32], hidden: usize) {
