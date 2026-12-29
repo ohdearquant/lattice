@@ -858,6 +858,16 @@ mod strict {
         }
     }
 
+    fn reference(mean: &[f32]) -> Vec<u32> {
+        let length = mean
+            .iter()
+            .fold(0.0_f64, |acc, &x| acc + f64::from(x) * f64::from(x))
+            .sqrt();
+        mean.iter()
+            .map(|&x| ((f64::from(x) / length) as f32).to_bits())
+            .collect::<Vec<_>>()
+    }
+
     #[test]
     fn same_rows_until_the_last_normalization() {
         let bytes = artifact();
@@ -890,15 +900,6 @@ mod strict {
             )),
             bits(&old_vector)
         );
-        let reference = |mean: &[f32]| {
-            let length = mean
-                .iter()
-                .fold(0.0_f64, |acc, &x| acc + f64::from(x) * f64::from(x))
-                .sqrt();
-            mean.iter()
-                .map(|&x| ((f64::from(x) / length) as f32).to_bits())
-                .collect::<Vec<_>>()
-        };
         let mean = sum.iter().map(|x| x / ids.len() as f32).collect::<Vec<_>>();
         let batch = checked.embed(role, &[text], || false).unwrap();
         assert_eq!(batch.identity, checked.identity());
@@ -908,6 +909,8 @@ mod strict {
         assert_eq!(batch.identity.dimension, SHAPE.width as u32);
         assert_eq!(batch.role, role);
         assert_eq!(batch.rows[0].tokens, ids.len());
+        let raw = checked.means(role, &[text], || false).unwrap();
+        assert_eq!(bits(&raw.rows[0].values), bits(&mean));
         assert_eq!(bits(&batch.rows[0].vector), reference(&mean));
         assert_ne!(bits(&batch.rows[0].vector), reference(&old_vector));
     }
@@ -933,8 +936,14 @@ mod strict {
             let batch = m.embed(role, &texts, || false).unwrap();
             assert_eq!(batch.identity, model.identity());
             assert_eq!(batch.rows.len(), texts.len());
-            for (row, text) in batch.rows.iter().zip(texts) {
+            let raw = m.means(role, &texts, || false).unwrap();
+            assert_eq!(raw.identity, batch.identity);
+            assert_eq!(raw.role, role);
+            assert_eq!(raw.rows.len(), texts.len());
+            for ((row, text), mean) in batch.rows.iter().zip(texts).zip(raw.rows) {
                 assert_eq!(row.tokens, m.count(role, text).unwrap());
+                assert_eq!(mean.tokens, row.tokens);
+                assert_eq!(reference(&mean.values), bits(&row.vector));
             }
             batch
                 .rows
@@ -992,26 +1001,34 @@ mod strict {
         ));
         // Force a read failure if the first item is evaluated before validating the last.
         writer.set_len(0).unwrap();
-        let embed = |texts: &[&str]| model.embed(role, texts, || false);
-        assert!(matches!(embed(&[]), Err(RequestError::EmptyBatch)));
-        for blank in ["", " \t\n"] {
+        for raw in [false, true] {
+            let embed = |texts: &[&str]| {
+                if raw {
+                    model.means(role, texts, || false).map(drop)
+                } else {
+                    model.embed(role, texts, || false).map(drop)
+                }
+            };
+            assert!(matches!(embed(&[]), Err(RequestError::EmptyBatch)));
+            for blank in ["", " \t\n"] {
+                assert!(matches!(
+                    embed(&["b", blank]),
+                    Err(RequestError::Empty { index: 1 })
+                ));
+            }
             assert!(matches!(
-                embed(&["b", blank]),
-                Err(RequestError::Empty { index: 1 })
+                embed(&["b", &over]),
+                Err(RequestError::TooLong {
+                    index: 1,
+                    actual: 513,
+                    limit: 512
+                })
+            ));
+            assert!(matches!(
+                embed(&["b"]),
+                Err(RequestError::Model(Error::Io(_)))
             ));
         }
-        assert!(matches!(
-            embed(&["b", &over]),
-            Err(RequestError::TooLong {
-                index: 1,
-                actual: 513,
-                limit: 512
-            })
-        ));
-        assert!(matches!(
-            embed(&["b"]),
-            Err(RequestError::Model(Error::Io(_)))
-        ));
     }
 
     #[test]
@@ -1030,13 +1047,20 @@ mod strict {
         let texts = ["a", "b"];
         let total = texts.len() * (1 + SHAPE.layers) + 1;
         for at in 1..=total {
-            let mut n = 0;
-            let request = model.embed(Role::Query, &texts, || {
-                n += 1;
-                n == at
-            });
-            assert!(matches!(request, Err(RequestError::Stopped)));
-            assert_eq!(n, at);
+            for raw in [false, true] {
+                let mut n = 0;
+                let stop = || {
+                    n += 1;
+                    n == at
+                };
+                let request = if raw {
+                    model.means(Role::Query, &texts, stop).map(drop)
+                } else {
+                    model.embed(Role::Query, &texts, stop).map(drop)
+                };
+                assert!(matches!(request, Err(RequestError::Stopped)));
+                assert_eq!(n, at);
+            }
         }
         let mut polls = 0;
         let result = model
