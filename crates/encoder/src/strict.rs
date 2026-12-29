@@ -93,6 +93,28 @@ pub struct Embedding {
     pub vector: Vec<f32>,
 }
 
+/// Checked means for a caller that owns the final normalization.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MeanBatch<'a> {
+    /// Target space after the caller applies ordered L2 once.
+    pub identity: &'a Identity,
+    /// The selected prefix.
+    pub role: Role,
+    /// One mean per input, in request order.
+    pub rows: Vec<Mean>,
+}
+
+/// A pooled row before L2 normalization.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Mean {
+    /// Token count including the prefix and both boundary marks.
+    pub tokens: usize,
+    /// Finite, nonzero vector of component means in f32.
+    pub values: Vec<f32>,
+}
+
 /// Why an entire request was refused.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -274,8 +296,51 @@ impl StrictEncoder {
         &self,
         role: Role,
         texts: &[&str],
-        mut stop: impl FnMut() -> bool,
+        stop: impl FnMut() -> bool,
     ) -> Result<Batch<'_>, RequestError> {
+        let rows = self.collect_rows(role, texts, stop, |tokens, mut vector| {
+            ordered_mean(&mut vector, tokens, self.encoder.shape.width)?;
+            Ok(Embedding { tokens, vector })
+        })?;
+        Ok(Batch {
+            identity: &self.identity,
+            role,
+            rows,
+        })
+    }
+
+    /// Return the same pooled means as [`Self::embed`] before L2 normalization.
+    ///
+    /// The caller must apply the final step once to enter the reported space.
+    /// Sum the squares in component order in f64, take the square root, divide
+    /// each component by that length in f64 and round each quotient to f32.
+    ///
+    /// # Errors
+    /// The same input checks, cancellation points and whole-batch rejection as [`Self::embed`].
+    pub fn means(
+        &self,
+        role: Role,
+        texts: &[&str],
+        stop: impl FnMut() -> bool,
+    ) -> Result<MeanBatch<'_>, RequestError> {
+        let rows = self.collect_rows(role, texts, stop, |tokens, mut values| {
+            checked_mean(&mut values, tokens, self.encoder.shape.width)?;
+            Ok(Mean { tokens, values })
+        })?;
+        Ok(MeanBatch {
+            identity: &self.identity,
+            role,
+            rows,
+        })
+    }
+
+    fn collect_rows<T>(
+        &self,
+        role: Role,
+        texts: &[&str],
+        mut stop: impl FnMut() -> bool,
+        finish: impl Fn(usize, Vec<f32>) -> Result<T, Error>,
+    ) -> Result<Vec<T>, RequestError> {
         let check = |stopped: bool| {
             if stopped {
                 Err(RequestError::Stopped)
@@ -299,26 +364,17 @@ impl StrictEncoder {
         for ids in inputs {
             check(stop())?;
             let hidden = model.embed(&ids).map_err(RequestError::Model)?;
-            let mut vector =
+            let vector =
                 lanes::forward(model.shape, &model.weights, hidden, Output::Sum, &mut stop)
                     .ok_or(RequestError::Stopped)?;
-            ordered_mean(&mut vector, ids.len(), model.shape.width).map_err(RequestError::Model)?;
-            rows.push(Embedding {
-                tokens: ids.len(),
-                vector,
-            });
+            rows.push(finish(ids.len(), vector).map_err(RequestError::Model)?);
         }
         check(stop())?;
-        Ok(Batch {
-            identity: &self.identity,
-            role,
-            rows,
-        })
+        Ok(rows)
     }
 }
 
-// l2-ordered-f64-v1 over the f32 mean, before any other normalization.
-fn ordered_mean(vector: &mut [f32], count: usize, width: usize) -> Result<(), Error> {
+fn checked_mean(vector: &mut [f32], count: usize, width: usize) -> Result<f64, Error> {
     if vector.len() != width || count == 0 {
         return Err(Error::File("invalid pooled shape"));
     }
@@ -331,7 +387,12 @@ fn ordered_mean(vector: &mut [f32], count: usize, width: usize) -> Result<(), Er
     if !sum.is_finite() || sum == 0.0 {
         return Err(Error::File("non-finite or zero mean"));
     }
-    let norm = sum.sqrt();
+    Ok(sum)
+}
+
+// l2-ordered-f64-v1 over the f32 mean, before any other normalization.
+fn ordered_mean(vector: &mut [f32], count: usize, width: usize) -> Result<(), Error> {
+    let norm = checked_mean(vector, count, width)?.sqrt();
     for x in vector {
         *x = (f64::from(*x) / norm) as f32;
     }

@@ -33,7 +33,8 @@ mod lanes;
 mod strict;
 mod tokenizer;
 pub use strict::{
-    Batch, Embedding, Identity, Pin, RequestError, Sha256, StrictEncoder, WordStorage,
+    Batch, Embedding, Identity, Mean, MeanBatch, Pin, RequestError, Sha256, StrictEncoder,
+    WordStorage,
 };
 #[cfg(any(test, feature = "write"))]
 pub mod write;
