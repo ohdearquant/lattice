@@ -20,7 +20,8 @@ fn main() -> Result<(), lattice_encoder::Error> {
 - **One model file.** The crate reads a converted file, not the published ones. The feature `write` has the writer.
 - **The caller owns threads, digests and logs.** Several threads can share one encoder. Check the digest of the model
   file before you open it: the crate finds wrong sizes, but not a changed weight.
-- **Long texts are cut** after 510 word pieces, the prefix among them.
+- **Long texts are cut** after 510 word pieces, the prefix among them. `Encoder::pieces` counts the pieces before the
+  cut.
 
 It builds on Unix systems. For other models, for downloads and for the fastest path on macOS, use
 [`lattice-embed`](https://crates.io/crates/lattice-embed).

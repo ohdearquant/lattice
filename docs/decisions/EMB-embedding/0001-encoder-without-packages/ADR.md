@@ -63,9 +63,10 @@ Violated when: one text gives another piece, or one number of a vector lies furt
 Vectors written on one machine are searched on another. So the arithmetic is written once, over four lanes of `f32`,
 with one order for all additions and with products that are added in a single rounding. The lanes exist twice: with NEON
 instructions, and in plain Rust for every other processor. On x86-64 the plain form is compiled a second time for AVX2
-and FMA, which changes the speed and not the bits. The exponential and the tanh are computed in the crate, because the
-mathematical library of a system may round in its own way. The name of the vector space (D9) therefore names no
-processor.
+and FMA, which changes the speed and not the bits. An x86-64 processor without these two runs the plain form as it is.
+Each product with a single rounding is then computed in software, which is slow. The crate accepts such a processor and
+does not warn. The exponential and the tanh are computed in the crate, because the mathematical library of a system may
+round in its own way. The name of the vector space (D9) therefore names no processor.
 
 The promise is about numbers, not about the bits inside a NaN, and it does not cover a process that has changed how its
 processor rounds.
@@ -93,21 +94,28 @@ Violated when: two runs of the writer give different bytes, or the crate reads a
 
 The reader compares the sizes in the header with the length of the file before it reserves memory for them. The parts
 follow each other without gaps, so one wrong size of a table never fits the length. Whatever fits still has limits:
-1 GiB before the word rows, 1,024 added tokens, 24 layers, a width of 1,024 and a feed-forward width of 4,096. A piece
-without a word row is refused as well.
+1 GiB before the word rows, 1,024 added tokens, 24 layers, a width of 1,024 and a feed-forward width of 4,096. The crate
+is meant for systems with 64 bits. A process with 32 bits may not get 1 GiB, and then the allocation ends it.
 
-The reader does not find a changed weight or a changed entry of a table. Those give a wrong vector, wrong pieces or an
-error. The digest of the file finds them, and D7 leaves that to the caller.
+The tables of the tokenizer are checked once more, so that no text can make a lookup run without an end or grow without
+a limit. A piece has a word row. A replacement of the normalization takes at most 1,024 bytes, as in
+`lattice-tokenizer`. The ranges of characters stand in order, do not overlap and name a known class. The edges of a node
+in the table of pieces stand in the order of their bytes and lead to later nodes, and no node is more than 255 bytes
+deep.
 
-Violated when: a file with one wrong size of a table is opened, or memory is reserved for a size before it is compared.
+The reader does not find a changed weight, or a changed entry that leaves a table in order. Those give a wrong vector,
+wrong pieces or an error. The digest of the file finds them, and D7 leaves that to the caller.
+
+Violated when: a file with one wrong size of a table or with a table out of order is opened, or memory is reserved for a
+size before it is compared.
 
 ### D6: The word rows stay in the file
 
 Opening a file reads everything but the word rows. Each text then reads the rows of its own pieces from the open file.
-On a Linux system on arm64, 17 rows took 0.43 ms from the disk and 0.0045 ms from memory
-([appendix 02](appendix/02-word-rows.md)). The crate has no function that reads the table ahead, because a caller that
-computes the digest of the file has just read all of it. The crate maps no memory, so a file that gets shorter gives an
-error and does not end the process.
+On a Linux system on arm64, 17 rows of the published file, which are twice as long, took 0.43 ms from the disk and
+0.0045 ms from memory ([appendix 02](appendix/02-word-rows.md)). The crate has no function that reads the table ahead,
+because a caller that computes the digest of the file has just read all of it. The crate maps no memory, so a file that
+gets shorter gives an error and does not end the process.
 
 Violated when: the memory of an open encoder grows with the number of its word rows.
 
@@ -123,17 +131,22 @@ Violated when: a call starts a thread or prints, or a thread that shares an enco
 
 The model has 512 positions, and the marks at the start and at the end take two of them. A text of more than 510 pieces,
 its prefix among them, keeps the first 510 and the mark at the end, as in the existing encoder. The call does not say
-that it cut. A caller that needs the whole text divides it first. The whole text is normalized before the cut, so the
-memory of a call grows with the length of its text, and an application that takes texts from outside limits them itself.
+that it cut. `pieces` gives the number of pieces of a text with its role before the cut, without running the model, and
+`MAX_PIECES` is the 510. A caller that needs the whole text compares the two and divides the text.
 
-Violated when: the pieces of a long text differ from those of the existing encoder.
+The whole text is normalized before the cut, so the memory of a call grows with the length of its text, and an
+application that takes texts from outside limits them itself.
+
+Violated when: the pieces of a long text differ from those of the existing encoder, or `pieces` gives another number
+than the whole text has.
 
 ### D9: A text has a role, and a vector has a space
 
-This model expects `query: ` before a question and `passage: ` before a text to be found. The caller names the role, and
-the crate adds the prefix from the file. `space()` gives one string that names the model, its revision, the pooling, the
-size and the number format. An application stores it beside its vectors and compares only vectors with equal names. A
-call returns a vector of length 1 or an error, so a file whose weights give no such vector puts nothing into an index.
+This model expects `query:` before a question and `passage:` before a text to be found, each followed by one space. The
+caller names the role, and the crate adds the prefix from the file. `space()` gives one string that names the model, its
+revision, the pooling, the size and the number format. An application stores it beside its vectors and compares only
+vectors with equal names. A call returns a vector of length 1 or an error, so a file whose weights give no such vector
+puts nothing into an index.
 
 Violated when: a text can be encoded without a role, or a call returns a vector of another length.
 
@@ -180,16 +193,23 @@ Violated when: another file of the crate allows unsafe code.
 - D4 planned two conversions of the published model with equal bytes
 - D4 appendix 01
 - D5 test `crates/encoder/src/tests.rs::a_damaged_file_is_refused_before_its_sizes_are_used`
+- D5 test `crates/encoder/src/tests.rs::a_damaged_table_is_refused`
+- D5 test `crates/encoder/src/tests.rs::the_writer_refuses_a_table_that_the_reader_would_refuse`
 - D6 appendix 02
 - D7 test `crates/encoder/src/tests.rs::threads_that_share_one_encoder_get_the_bits_of_one_thread`
 - D8 test `crates/encoder/src/tests.rs::a_long_text_is_cut_after_510_pieces`
+- D8 test `crates/encoder/src/tests.rs::the_number_of_pieces_is_that_of_the_whole_text`
 - D9 test `crates/encoder/src/tests.rs::a_vector_of_another_length_is_an_error`
-- D10 check `crates/encoder/src/lib.rs`
+- D10 test `crates/encoder/src/tests.rs::only_the_lanes_allow_the_unsafe_lint`
 
 ## Open
 
-- D2: the tool that reads the published files and calls the writer. `lattice-model-bert`.
+- D1: the published configuration names `gelu`, whose definition uses the error function. This crate and the existing
+  encoder compute the tanh form. The difference to the published implementation is not measured. `lattice-encoder`.
+- D2: the tool that reads the published files and calls the writer, and the comparison with the existing encoder. The
+  crate is not on crates.io before that. `lattice-model-bert`.
 - D3: the time of one text against the existing encoder, on Linux on arm64. `lattice-encoder`.
+- D3: the time of one text on an x86-64 processor without AVX2 and FMA. `lattice-encoder`.
 - D3: a run of the recorded texts on Linux on arm64 itself. `lattice-encoder`.
 - D6: word rows of 768 bytes from a slow disk. `lattice-encoder`.
 

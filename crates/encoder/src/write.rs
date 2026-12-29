@@ -119,8 +119,9 @@ fn halves(out: &mut impl Write, values: &[f32]) -> Result<()> {
 /// Writes one model file. The same parts give the same bytes on every machine.
 ///
 /// # Errors
-/// When the parts do not fit together, half precision cannot hold a value of a matrix, a
-/// normalization or the word table, or `out` fails.
+/// When the parts do not fit together, a table of the tokenizer is not in order, half precision
+/// cannot hold a value of a matrix, a normalization or the word table, or `out` fails. Parts that
+/// are refused leave `out` untouched.
 pub fn write(parts: &Parts<'_>, out: &mut impl Write) -> Result<()> {
     let refused = |what| Error::new(ErrorKind::InvalidInput, what);
     let count = |size| u32::try_from(size).map_err(|_| refused("a table is too long"));
@@ -181,6 +182,10 @@ pub fn write(parts: &Parts<'_>, out: &mut impl Write) -> Result<()> {
         || !ids_fit(&header, &ids, tokenizer.terminal)
     {
         return Err(refused("the parts do not fit together"));
+    }
+    tokenizer.check().map_err(refused)?;
+    for values in [&weights.values, parts.words] {
+        halves(&mut std::io::sink(), values)?;
     }
 
     let mut out = BufWriter::new(out);

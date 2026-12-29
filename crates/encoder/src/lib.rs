@@ -40,6 +40,9 @@ mod tests;
 #[cfg(any(test, feature = "write"))]
 pub use tokenizer::Tokenizer;
 
+/// The most pieces of a text that [`Encoder::encode`] reads, those of its prefix among them.
+pub const MAX_PIECES: usize = file::POSITIONS - 2;
+
 /// What a text is for. The model was trained with a different prefix for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -79,13 +82,13 @@ pub struct Encoder {
 impl Encoder {
     /// The vector of `text`, of length 1.
     ///
-    /// The model takes 512 pieces, the start and end marks among them. What comes after the first
-    /// 510 pieces of a longer text is left out.
+    /// What comes after the first [`MAX_PIECES`] pieces of a longer text is left out, and the call
+    /// does not say so. [`Encoder::pieces`] gives the number before that.
     ///
     /// # Errors
     /// When a word row cannot be read, or the content of the file gives no vector.
     pub fn encode(&self, role: Role, text: &str) -> Result<Vec<f32>, Error> {
-        let hidden = self.embed(&self.tokenize(role, text)?)?;
+        let hidden = self.embed(&self.split(role, text, MAX_PIECES)?)?;
         let vector = lanes::forward(self.shape, &self.weights, hidden);
         // Where the squares are too small or too large for f32, the length comes out wrong.
         let square: f32 = vector.iter().map(|x| x * x).sum();
@@ -96,14 +99,35 @@ impl Encoder {
         }
     }
 
-    /// The pieces that [`Encoder::encode`] reads for `text`.
+    /// The number of pieces of `text` with the prefix of its role, however many there are.
+    ///
+    /// It runs no layer of the model and reads no word row.
+    ///
+    /// # Errors
+    /// When the content of the file gives no pieces.
+    pub fn pieces(&self, role: Role, text: &str) -> Result<usize, Error> {
+        // The marks at the start and at the end are not counted.
+        Ok(self.split(role, text, usize::MAX)?.len() - 2)
+    }
+
+    /// The pieces that [`Encoder::encode`] reads for `text`, with the marks around them.
     #[doc(hidden)]
     pub fn tokenize(&self, role: Role, text: &str) -> Result<Vec<u32>, Error> {
+        self.split(role, text, MAX_PIECES)
+    }
+
+    fn split(&self, role: Role, text: &str, most: usize) -> Result<Vec<u32>, Error> {
         let prefix = match role {
             Role::Query => &self.query_prefix,
             Role::Passage => &self.passage_prefix,
         };
-        let tokenizer = tokenizer::Tokenizer {
+        self.tokenizer()
+            .tokenize(&[prefix, text].concat(), most)
+            .map_err(Error::File)
+    }
+
+    fn tokenizer(&self) -> tokenizer::Tokenizer<'_> {
+        tokenizer::Tokenizer {
             units: &self.units,
             pool: &self.pool,
             classes: &self.classes,
@@ -117,10 +141,7 @@ impl Encoder {
             bos: self.bos,
             eos: self.eos,
             unk: self.unk,
-        };
-        tokenizer
-            .tokenize(&[prefix, text].concat())
-            .map_err(Error::File)
+        }
     }
 
     /// The name of the vector space. Vectors can be compared when their names are equal.

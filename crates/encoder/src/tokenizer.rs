@@ -1,6 +1,7 @@
 //! SentencePiece for multilingual-e5-small.
 
-use crate::file::POSITIONS as MAX_LEN;
+/// The most bytes that the normalization puts in for one part of a text.
+const MOST_PUT_IN: usize = 1024;
 
 const META: char = '\u{2581}';
 
@@ -91,6 +92,51 @@ impl Cluster {
 }
 
 impl Tokenizer<'_> {
+    /// Refuses tables that could make a text grow without a limit or a walk run without an end.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        if self.pool.split('\0').any(|text| text.len() > MOST_PUT_IN) {
+            return Err("a replacement is too long");
+        }
+        let mut next = 0;
+        for &[first, last, class] in self.classes {
+            let known = last <= u32::from(char::MAX) && class <= u32::from(LF);
+            if first < next || last < first || !known {
+                return Err("the character ranges are not in order");
+            }
+            next = last + 1;
+        }
+        if !self.trie_is_in_order() {
+            return Err("the piece trie is not in order or deeper than 255 bytes");
+        }
+        Ok(())
+    }
+
+    /// Whether the edges of each node are in the order of their bytes and lead to later nodes, and
+    /// no node is more than 255 edges away from the first.
+    fn trie_is_in_order(&self) -> bool {
+        let starts = self.child_start;
+        let end = starts.last().map(|&end| end as usize);
+        if !starts.is_sorted() || starts.first() != Some(&0) || end != Some(self.edge_child.len()) {
+            return false;
+        }
+        let mut depths = vec![0_u8; self.terminal.len()];
+        starts.windows(2).enumerate().all(|(node, ends)| {
+            let edges = ends[0] as usize..ends[1] as usize;
+            let below = depths[node].checked_add(1);
+            self.edge_byte[edges.clone()].is_sorted_by(|a, b| a < b)
+                && self.edge_child[edges].iter().all(|&child| {
+                    let child = child as usize;
+                    match (below, depths.get_mut(child)) {
+                        (Some(below), Some(depth)) if child > node => {
+                            *depth = below.max(*depth);
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+        })
+    }
+
     fn class(&self, ch: char) -> u8 {
         match ch {
             '\r' => CR,
@@ -204,6 +250,7 @@ impl Tokenizer<'_> {
     fn encode_segment(
         &self,
         text: &str,
+        most: usize,
         path: &mut Vec<u8>,
         ids: &mut Vec<u32>,
     ) -> Result<(), &'static str> {
@@ -240,7 +287,8 @@ impl Tokenizer<'_> {
             }
         }
 
-        // Flip the winning links in place. Only the first 510 pieces need ids.
+        // Flip the winning links in place. Only the first `most` pieces need ids, and `ids` starts
+        // with a mark.
         let mut end = bytes.len();
         while end > 0 {
             let n = path[end - 1];
@@ -252,32 +300,32 @@ impl Tokenizer<'_> {
         }
         let mut start = 0;
         let mut last_known = 0;
-        while start < bytes.len() && ids.len() < MAX_LEN - 1 {
+        while start < bytes.len() && ids.len() <= most {
             let end = start + usize::from(path[start]);
             let id = self.piece(&bytes[start..end]);
             if id != self.unk {
                 if last_known != start {
                     ids.push(self.piece(&bytes[last_known..start]));
                 }
-                if ids.len() < MAX_LEN - 1 {
+                if ids.len() <= most {
                     ids.push(id);
                 }
                 last_known = end;
             }
             start = end;
         }
-        if last_known < start && ids.len() < MAX_LEN - 1 {
+        if last_known < start && ids.len() <= most {
             ids.push(self.piece(&bytes[last_known..start]));
         }
         Ok(())
     }
 
-    pub(crate) fn tokenize(&self, mut text: &str) -> Result<Vec<u32>, &'static str> {
-        let mut ids = Vec::with_capacity(MAX_LEN);
-        ids.push(self.bos);
+    /// The first `most` pieces of `text` between the marks for its start and its end.
+    pub(crate) fn tokenize(&self, mut text: &str, most: usize) -> Result<Vec<u32>, &'static str> {
+        let mut ids = vec![self.bos];
         let mut normalized = String::new();
         let mut path = Vec::new();
-        while !text.is_empty() && ids.len() < MAX_LEN - 1 {
+        while !text.is_empty() && ids.len() <= most {
             let hit = text.char_indices().find_map(|(i, _)| {
                 self.added
                     .iter()
@@ -288,12 +336,12 @@ impl Tokenizer<'_> {
             let len = hit.map_or(text.len(), |(i, _, _)| i);
             if len != 0 {
                 self.normalize(&text[..len], &mut normalized);
-                self.encode_segment(&normalized, &mut path, &mut ids)?;
+                self.encode_segment(&normalized, most, &mut path, &mut ids)?;
             }
             let Some((i, n, id)) = hit else {
                 break;
             };
-            if ids.len() < MAX_LEN - 1 {
+            if ids.len() <= most {
                 ids.push(id);
             }
             text = &text[i + n..];

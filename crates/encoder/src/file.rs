@@ -224,10 +224,11 @@ impl Encoder {
             unk,
             file,
         };
-        match texts.next() {
-            None => Ok(encoder),
-            Some(_) => Err(Error::File("it has a text too many")),
+        if texts.next().is_some() {
+            return Err(Error::File("it has a text too many"));
         }
+        encoder.tokenizer().check().map_err(Error::File)?;
+        Ok(encoder)
     }
 
     /// The sum of the word row and the position row for each piece.

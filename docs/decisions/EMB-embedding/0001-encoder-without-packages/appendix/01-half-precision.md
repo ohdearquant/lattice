@@ -27,15 +27,15 @@ that way and counts those that do not fit. The table of position numbers holds i
 
 Before each file the program tests seven known values:
 
-| value                                          | fits |
-| ---------------------------------------------- | ---- |
-| 1                                              | yes  |
-| 5.96e-8, the smallest number of half precision | yes  |
-| 1/3                                            | no   |
-| 2.98e-8, half of the smallest number           | no   |
-| 6.1e-5, the smallest one with a full fraction  | yes  |
-| 65,504, the largest number                     | yes  |
-| 65,536                                         | no   |
+| value                                        | fits |
+| -------------------------------------------- | ---- |
+| 1                                            | yes  |
+| 2^-24, the smallest number of half precision | yes  |
+| 1/3                                          | no   |
+| 2^-25, half of the smallest number           | no   |
+| 2^-14, the smallest one with a full fraction | yes  |
+| 65,504, the largest number                   | yes  |
+| 65,536                                       | no   |
 
 The files are `model.safetensors` of multilingual-e5-small, revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`, SHA-256
 `1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477`, and that of bge-small-en-v1.5.

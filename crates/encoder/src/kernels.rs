@@ -134,6 +134,7 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
     let [a, b, c, d] = lanes.map(L::splat);
     let max = a.max(b).max(c.max(d));
     let scale = L::splat(scale);
+    // No score is above `max`, which is a NaN if one of them is. So `exp` gets no number above 0.
     let weight = |x: &[f32; 4]| exp(L::load(x).sub(max).mul(scale));
 
     let mut sum = L::splat(0.0);

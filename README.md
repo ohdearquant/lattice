@@ -160,7 +160,7 @@ provenance comments). Reproduce: `./scripts/bench_quality.sh`
 | [`lattice-inference-core`](crates/inference-core/) | Shared base types: `InferenceError`, re-exported by `lattice-inference`                                                                                               | [![](https://img.shields.io/crates/v/lattice-inference-core.svg)](https://crates.io/crates/lattice-inference-core) |
 | [`lattice-metal-runtime`](crates/metal-runtime/)   | Shared Metal buffers, command encoding and pipeline construction; macOS with the optional `metal-gpu` feature                                                         | [![](https://img.shields.io/crates/v/lattice-metal-runtime.svg)](https://crates.io/crates/lattice-metal-runtime)   |
 | [`lattice-serve`](crates/serve/)                   | HTTP server and the `lattice` CLI: OpenAI-compatible routes, model workers, LoRA serving; installed with `cargo install lattice-serve`                                | [![](https://img.shields.io/crates/v/lattice-serve.svg)](https://crates.io/crates/lattice-serve)                   |
-| [`lattice-encoder`](crates/encoder/)               | multilingual-e5-small sentence encoder on the CPU with no outside packages: one converted model file, one vector for each text                                        | [![](https://img.shields.io/crates/v/lattice-encoder.svg)](https://crates.io/crates/lattice-encoder)               |
+| [`lattice-encoder`](crates/encoder/)               | multilingual-e5-small sentence encoder on the CPU with no outside packages: one converted model file, one vector for each text                                        | not published yet                                                                                                  |
 | [`lattice-transport`](crates/transport/)           | Optimal transport: Sinkhorn-Knopp (balanced + unbalanced), Wasserstein barycenters, embedding drift detection                                                         | [![](https://img.shields.io/crates/v/lattice-transport.svg)](https://crates.io/crates/lattice-transport)           |
 
 The leaf crates `encoder`, `inference-core`, `lora`, `simd` and `transport` have
@@ -729,7 +729,7 @@ variable when the same requirement should apply to `make ci` or Git hooks.
 [`scripts/publish.sh`](scripts/publish.sh) publishes dependencies before
 dependents:
 
-1. `lora`, `transport`, `simd`, `encoder` and `inference-core` (leaves).
+1. `lora`, `transport`, `simd` and `inference-core` (leaves).
 2. `fann`, `tokenizer`, `grammar`, `weights`, `metal-runtime`, and `model-io`.
 3. `arch`.
 4. `quant` and `compute`.
