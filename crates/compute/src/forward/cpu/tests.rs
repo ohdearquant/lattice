@@ -754,6 +754,68 @@ fn make_deterministic_vec_range(len: usize, seed: u32, lo: f32, hi: f32) -> Vec<
     out
 }
 
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[test]
+fn test_matmul_bt_tiled_neon_keeps_full_and_edge_reductions() {
+    if !simd_config().neon_enabled {
+        return;
+    }
+    fn dot(a: &[f32], b: &[f32], full: bool) -> f32 {
+        let mut sum = 0.0;
+        for (a, b) in a.chunks(128).zip(b.chunks(128)) {
+            let whole = a.len() / 4 * 4;
+            let mut lane = [0.0f32; 4];
+            for (p, (&x, &y)) in a.iter().zip(b).take(whole).enumerate() {
+                lane[p % 4] = x.mul_add(y, lane[p % 4]);
+            }
+            let mut panel = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+            // Only full tiles add the vector part to C before the scalar tail.
+            if full && a.len() >= 8 {
+                sum += panel;
+                if whole == a.len() {
+                    continue;
+                }
+                panel = 0.0;
+            }
+            for (&x, &y) in a[whole..].iter().zip(&b[whole..]) {
+                panel += x * y;
+            }
+            sum += panel;
+        }
+        sum
+    }
+    for (m, k, n) in [
+        (4, 8, 8),
+        (4, 9, 8),
+        (4, 12, 8),
+        (4, 15, 8),
+        (7, 127, 13),
+        (8, 128, 16),
+        (9, 131, 17),
+        (5, 137, 12),
+        (8, 142, 16),
+        (7, 384, 24),
+        (4, 1536, 8),
+        (254, 128, 9),
+    ] {
+        let a = make_deterministic_vec(m * k, 0x51ED);
+        let b = make_deterministic_vec(n * k, 0xC0DE);
+        let mut c = vec![f32::NAN; m * n];
+        tiled::matmul_bt_tiled(&a, &b, &mut c, m, k, n);
+        for (i, x) in a.chunks_exact(k).enumerate() {
+            for (j, y) in b.chunks_exact(k).enumerate() {
+                let full = i < m - m % 4 && j < n - n % 8;
+                let want = dot(x, y, full);
+                assert_eq!(
+                    c[i * n + j].to_bits(),
+                    want.to_bits(),
+                    "{m}x{k}x{n} ({i},{j})"
+                );
+            }
+        }
+    }
+}
+
 /// The exact operation sequence the AVX2 tiled kernel performs for one output element:
 /// per K-tile, a full 4×8 tile with at least 16 K values sums 8 FMA lanes and reduces them
 /// as `hsum_m256` does, then adds any K remainder as a plain scalar sum; every other tile
