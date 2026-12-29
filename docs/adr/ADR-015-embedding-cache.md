@@ -21,8 +21,17 @@ Under 8+ concurrent async tasks, this single lock serializes all cache reads.
 
 ## Decision
 
-The cache is implemented as 16 independent LRU shards behind a `parking_lot::RwLock`,
+The cache is implemented as 16 independent LRU shards behind a `std::sync::RwLock`,
 with cryptographic-key-based shard routing and per-shard `AtomicU64` hit/miss counters.
+
+The lock was `parking_lot::RwLock` until 0.23, which moved it to the standard library to drop a
+dependency. Measured 2026-12-29 on an Apple silicon mini (medians in ns per call, 10 processes per
+build in alternating order, load average 5 to 6), `parking_lot` then `std`: hit on one thread 13.4
+and 13.6; hit on four threads 115 and 117; hit on eight threads 294 and 310; insert with eviction
+101 and 101. Four threads on one shard is the case that moved: 151 to 231 in one series and 137 to
+174 in a second, noisier one. A `std::sync::Mutex` in the same place was slower in every case (15.7,
+216, 667, 112 and 338 ns). The single-shard cost, about 40 to 80 ns per call when several threads
+hit the same shard, is accepted: it is small against the model call a hit replaces.
 
 ### Current key amendment (documented 2026-08-17)
 

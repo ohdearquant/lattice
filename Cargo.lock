@@ -1681,7 +1681,6 @@ name = "lattice-embed"
 version = "0.22.0"
 dependencies = [
  "async-trait",
- "chrono",
  "console_error_panic_hook",
  "criterion",
  "image",
@@ -1700,7 +1699,6 @@ dependencies = [
  "lattice-transport",
  "lattice-weights",
  "lru",
- "parking_lot",
  "proptest",
  "serde",
  "serde_json",

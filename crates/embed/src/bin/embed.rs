@@ -12,8 +12,8 @@
 //! For text, `--json --token-counts` reports input and embedded lengths in row order.
 //! `--vectors <PATH>` writes every embedding to a JSON Lines file, one row per input.
 //!
-//! This is a native terminal tool built on a multi-threaded async runtime
-//! (`#[tokio::main]`), which is categorically unsupported on
+//! This is a native terminal tool built on an async runtime that loads models on
+//! a blocking thread pool, which is categorically unsupported on
 //! `wasm32-unknown-unknown` (no OS threads). It has no browser equivalent, so
 //! the whole CLI is gated to native targets; wasm32 gets a no-op `main` below
 //! so the crate's bin target still links (`required-features` can't exclude
@@ -143,10 +143,15 @@ common options:
         ExitCode::FAILURE
     }
 
-    #[tokio::main]
-    pub(crate) async fn main() -> ExitCode {
-        run()
-            .await
+    #[expect(
+        clippy::expect_used,
+        reason = "without a runtime the process cannot do any work"
+    )]
+    pub(crate) fn main() -> ExitCode {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("Failed building the Runtime")
+            .block_on(run())
             .unwrap_or_else(|message| failure(format_args!("{message}\n\n{}", usage())))
     }
 

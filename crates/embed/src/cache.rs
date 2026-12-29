@@ -10,11 +10,10 @@
 use crate::model::ModelConfig;
 use crate::service::{BatchIdentity, EmbeddingRole};
 use lru::LruCache;
-use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::debug;
 
 /// **Unstable**: internal implementation detail; type alias may change with cache redesign.
@@ -39,10 +38,11 @@ const _: () = assert!(
 );
 
 type CacheEntry = (Arc<[f32]>, BatchIdentity);
+type ShardLru = LruCache<CacheKey, CacheEntry>;
 
 /// A single cache shard with its own LRU cache and hit/miss counters.
 struct CacheShard {
-    lru: RwLock<LruCache<CacheKey, CacheEntry>>,
+    lru: RwLock<ShardLru>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -56,9 +56,22 @@ impl CacheShard {
         }
     }
 
+    // A poisoned lock is entered as if it were healthy. Critical sections run only `LruCache`
+    // operations on plain keys and entries, never caller code, so a panic in another thread
+    // does not leave the map half updated and the shard keeps its entries.
+    #[inline]
+    fn read_lru(&self) -> RwLockReadGuard<'_, ShardLru> {
+        self.lru.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn write_lru(&self) -> RwLockWriteGuard<'_, ShardLru> {
+        self.lru.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[inline]
     fn get(&self, key: &CacheKey) -> Option<CacheEntry> {
-        let mut lru = self.lru.write();
+        let mut lru = self.write_lru();
         let result = lru.get(key).cloned();
         if result.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -70,16 +83,16 @@ impl CacheShard {
 
     #[inline]
     fn put(&self, key: CacheKey, embedding: CacheEntry) {
-        let mut lru = self.lru.write();
+        let mut lru = self.write_lru();
         lru.put(key, embedding);
     }
 
     fn len(&self) -> usize {
-        self.lru.read().len()
+        self.read_lru().len()
     }
 
     fn clear(&self) {
-        self.lru.write().clear();
+        self.write_lru().clear();
     }
 
     fn hits(&self) -> u64 {
