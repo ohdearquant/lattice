@@ -252,6 +252,7 @@ fn gemm_q8_tensorops_model_free_probe() {
 fn q8_projection_staging_precision() {
     use super::super::{build_pipelines, f16_to_f32, f32_to_f16, make_buffer_q8_0};
     use lattice_arch::qwen35_config::Qwen35Config;
+    use lattice_compute::forward::cpu::weight_matrix::WeightView;
     use lattice_metal_runtime::scalar;
 
     enum Kernel {
@@ -298,7 +299,7 @@ fn q8_projection_staging_precision() {
                 *w *= scale;
             }
         }
-        let qw = make_buffer_q8_0(&device, &weights, "q8 projection").unwrap();
+        let qw = make_buffer_q8_0(&device, &[WeightView::F32(&weights)], "q8 projection").unwrap();
         for exact_x in [false, true] {
             let value = |x, round| if round { half(x) } else { x };
             let row: Vec<_> = x.iter().map(|&x| value(x, exact_x)).collect();

@@ -779,7 +779,9 @@ fn write_mtp_weights_quarot(
         // Byte accounting uses the pure formula: same result as write_f16_file
         // would return, derived from shape and numel without any I/O.
         *total_bytes_out += f16_file_byte_count(data.len(), shape.len());
-        if !dry_run {
+        if dry_run {
+            encode_f16(source, name, &data, &shape, |_| {})?;
+        } else {
             let out_path = output_dir.join(&file_name);
             write_f16_file(&out_path, source, name, &data, &shape)?;
         }
@@ -960,18 +962,13 @@ fn convert_after_layout_check(
                 cfg.hidden_size
             )));
         }
-        let mut validator = DecodedTensorValidator::decoded_input(
+        encode_f16(
             &input_source,
             ORIGINAL_FINAL_NORM_SOURCE,
+            &data,
             &shape,
-            "F16",
-            data.len(),
+            |_| {},
         )?;
-        for &value in &data {
-            q4_f32_to_finite_f16(value as f32).map_err(|bits| validator.reject_f16_bits(bits))?;
-            validator.observe_finite();
-        }
-        validator.finish()?;
         Some(data)
     } else {
         None
@@ -1073,7 +1070,9 @@ fn convert_after_layout_check(
         } else {
             // f16 file footprint computed from shape and numel without writing.
             total_bytes_out += f16_file_byte_count(entry.data.len(), entry.shape.len());
-            if !opts.dry_run {
+            if opts.dry_run {
+                encode_f16(&input_source, name, &entry.data, &entry.shape, |_| {})?;
+            } else {
                 let file_name = format!("{stem}.f16");
                 let out_path = output_dir.join(&file_name);
                 write_f16_file(&out_path, &input_source, name, &entry.data, &entry.shape)?;
@@ -1267,6 +1266,24 @@ fn validate_output_dir_layout(input_dir: &Path, output_dir: &Path) -> Result<(),
     Ok(())
 }
 
+fn encode_f16(
+    source: &str,
+    tensor_name: &str,
+    data: &[f64],
+    shape: &[usize],
+    mut emit: impl FnMut(u16),
+) -> Result<(), InferenceError> {
+    let mut validator =
+        DecodedTensorValidator::decoded_input(source, tensor_name, shape, "F16", data.len())?;
+    for &value in data {
+        let bits =
+            q4_f32_to_finite_f16(value as f32).map_err(|bits| validator.reject_f16_bits(bits))?;
+        validator.observe_finite();
+        emit(bits);
+    }
+    validator.finish()
+}
+
 /// Write a `KHF1`-headed `.f16` file matching the convention used by
 /// `bin/quantize_q4` for non-quantized weights.
 ///
@@ -1292,16 +1309,10 @@ fn write_f16_file(
 ) -> Result<usize, InferenceError> {
     // Delay file creation until narrowing is proven finite so a rejected
     // tensor cannot look like a completed KHF1 artifact.
-    let mut validator =
-        DecodedTensorValidator::decoded_input(source, tensor_name, shape, "F16", data.len())?;
     let mut payload = Vec::with_capacity(data.len() * 2);
-    for &value in data {
-        let bits =
-            q4_f32_to_finite_f16(value as f32).map_err(|bits| validator.reject_f16_bits(bits))?;
-        validator.observe_finite();
+    encode_f16(source, tensor_name, data, shape, |bits| {
         payload.extend_from_slice(&bits.to_le_bytes());
-    }
-    validator.finish()?;
+    })?;
 
     let mut file = fs::File::create_new(path).map_err(|e| {
         InferenceError::Inference(format!(

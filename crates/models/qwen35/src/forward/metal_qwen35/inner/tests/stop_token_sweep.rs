@@ -2611,7 +2611,7 @@ fn self_spec_slot0_holds_pre_draft_state_after_round() {
     let observed_drift = {
         let probe_token = 1u32;
         let probe_pos = state.session.kv_cache.seq_len;
-        let _ = state.forward_step_gdn_only(probe_token, probe_pos);
+        let _ = state.forward_step_gdn_only(probe_token, probe_pos).unwrap();
         let post = state.snapshot_gdn_states();
         let mut max_abs = 0.0f32;
         for (li, layer) in post.iter().enumerate() {

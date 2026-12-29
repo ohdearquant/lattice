@@ -1,5 +1,6 @@
 use super::{
-    MetalMtpForwardOutput, MetalQwen35State, MtpHiddenTap, div_ceil, read_buffer, write_buffer,
+    CommandResult, MetalMtpForwardOutput, MetalQwen35State, MtpHiddenTap, div_ceil, read_buffer,
+    write_buffer,
 };
 use metal::{Buffer, MTLSize};
 
@@ -11,8 +12,8 @@ impl MetalQwen35State {
         &mut self,
         pending_token: u32,
         position: usize,
-    ) -> MetalMtpForwardOutput {
-        objc::rc::autoreleasepool(|| self.mtp_forward_one_dispatch(pending_token, position))
+    ) -> CommandResult<MetalMtpForwardOutput> {
+        self.checked_commands(|state| state.mtp_forward_one_dispatch(pending_token, position))
     }
 
     /// RMSNorm for the MTP head's two CPU-computed pre-fc norms
@@ -91,7 +92,7 @@ impl MetalQwen35State {
         &mut self,
         pending_token: u32,
         position: usize,
-    ) -> MetalMtpForwardOutput {
+    ) -> CommandResult<MetalMtpForwardOutput> {
         let cfg = self.engine.config.clone();
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
@@ -483,8 +484,7 @@ impl MetalQwen35State {
         }
 
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.session.commands.submit(cmd, "mtp.body")?;
 
         if let Some(ref rot) = self.engine.quarot_rotation {
             // SAFETY: `buf_hidden` is the MTP `hidden` activation buffer, allocated
@@ -517,8 +517,7 @@ impl MetalQwen35State {
             );
         }
         enc2.end_encoding();
-        cmd2.commit();
-        cmd2.wait_until_completed();
+        self.session.commands.submit(cmd2, "mtp.logits")?;
 
         // ---- Phase 3: CPU ----
         // PR #787: this was the one surviving
@@ -537,10 +536,10 @@ impl MetalQwen35State {
             mtp.cache.seq_len += 1;
         }
 
-        MetalMtpForwardOutput {
+        Ok(MetalMtpForwardOutput {
             token_id: draft_token,
             logits,
-        }
+        })
     }
 
     /// Rebuilds the MTP draft head's KV cache from the prompt just processed by
@@ -575,28 +574,34 @@ impl MetalQwen35State {
     /// via `forward_step` and does not feed the accumulator) — captured length
     /// is asserted against `prompt_ids.len() * hidden_size` and anything else
     /// is treated as "nothing to prefill" rather than misinterpreted.
-    pub(super) fn mtp_prefill(&mut self, prompt_ids: &[u32]) {
+    pub(super) fn mtp_prefill(&mut self, prompt_ids: &[u32]) -> CommandResult<()> {
         let captured = std::mem::take(&mut self.session.mtp_prefill_hidden);
         if self.session.mtp.is_none() {
-            return;
+            return Ok(());
         }
         let hidden = self.engine.config.hidden_size;
         let n = prompt_ids.len();
         if n < 2 || captured.len() != n * hidden {
-            return;
+            return Ok(());
         }
         for p in 1..n {
             let hidden_in = &captured[(p - 1) * hidden..p * hidden];
-            self.mtp_prefill_append(prompt_ids[p], hidden_in, p);
+            self.mtp_prefill_append(prompt_ids[p], hidden_in, p)?;
         }
+        Ok(())
     }
 
     // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
     // dispatch creates command buffers on the same long-lived worker thread.
     // Unmeasured individually; fixed on the structural argument, not on numbers.
-    pub(super) fn mtp_prefill_append(&mut self, token_id: u32, hidden_in: &[f32], position: usize) {
-        objc::rc::autoreleasepool(|| {
-            self.mtp_prefill_append_dispatch(token_id, hidden_in, position)
+    pub(super) fn mtp_prefill_append(
+        &mut self,
+        token_id: u32,
+        hidden_in: &[f32],
+        position: usize,
+    ) -> CommandResult<()> {
+        self.checked_commands(|state| {
+            state.mtp_prefill_append_dispatch(token_id, hidden_in, position)
         })
     }
 
@@ -611,7 +616,12 @@ impl MetalQwen35State {
     /// everything after that point (attention, gating, MLP, logits) only matters
     /// for a position acting as a *query*, and a prefilled position is only ever
     /// a future *key*.
-    fn mtp_prefill_append_dispatch(&mut self, token_id: u32, hidden_in: &[f32], position: usize) {
+    fn mtp_prefill_append_dispatch(
+        &mut self,
+        token_id: u32,
+        hidden_in: &[f32],
+        position: usize,
+    ) -> CommandResult<()> {
         let cfg = self.engine.config.clone();
         let hidden = cfg.hidden_size;
         let kv_dim = cfg.full_kv_dim();
@@ -764,11 +774,11 @@ impl MetalQwen35State {
             self.dispatch_copy_offset(enc, &*buf_v, &*buf_v_cache, kv_dim as u32, kv_cache_off);
         }
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.session.commands.submit(cmd, "mtp.append")?;
 
         if let Some(ref mut mtp) = self.session.mtp {
             mtp.cache.seq_len += 1;
         }
+        Ok(())
     }
 }

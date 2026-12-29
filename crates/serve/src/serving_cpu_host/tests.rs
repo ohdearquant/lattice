@@ -459,6 +459,55 @@ async fn cpu_scoring_stops_between_rows_once_the_caller_hangs_up() {
     );
 }
 
+/// Counts the holders of the source when the reply is sent: the sender wakes
+/// the receiver on its own thread, before the scoring task ends.
+struct HoldersAtReply {
+    source: std::sync::Weak<HangupSource>,
+    holders: std::sync::mpsc::Sender<usize>,
+}
+
+impl std::task::Wake for HoldersAtReply {
+    fn wake(self: Arc<Self>) {
+        let _ = self.holders.send(self.source.strong_count());
+    }
+}
+
+#[tokio::test]
+async fn cpu_scoring_gives_up_the_source_before_the_reply() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (holders_tx, holders_rx) = std::sync::mpsc::channel();
+    let source = Arc::new(HangupSource {
+        scored: Arc::default(),
+        started: Mutex::new(started_tx),
+        release: Mutex::new(release_rx),
+    });
+    let waker = std::task::Waker::from(Arc::new(HoldersAtReply {
+        source: Arc::downgrade(&source),
+        holders: holders_tx,
+    }));
+    let host = SharedCpuHandle::new(source as Arc<dyn CpuRuntimeSource>, preparation());
+    let admission = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = admission.try_acquire_owned().expect("a free permit");
+    let mut receiver = host.spawn_score(score_rows(), None, permit);
+    started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first row started");
+    let mut context = std::task::Context::from_waker(&waker);
+    assert!(
+        std::pin::Pin::new(&mut receiver)
+            .poll(&mut context)
+            .is_pending()
+    );
+    release_tx.send(()).expect("release");
+    assert_eq!(
+        holders_rx.recv_timeout(Duration::from_secs(30)),
+        Ok(1),
+        "only the handle holds the source"
+    );
+    receiver.await.expect("replied").expect("scored");
+}
+
 fn preparation() -> PreparationHandle {
     let tokenizer = BpeTokenizer::from_vocab_and_merges(
         std::collections::HashMap::from([("a".to_owned(), 0)]),

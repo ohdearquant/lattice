@@ -144,14 +144,14 @@ mod gpu {
         enc.dispatch_threads(grid, tg);
         enc.end_encoding();
 
-        cmd.commit();
-        cmd.wait_until_completed();
-        true
+        crate::forward::metal_command::Commands::default()
+            .submit(cmd, "gemm")
+            .is_ok()
     }
 
     /// **Unstable**: Metal matmul B^T; Metal pipeline and dispatch threshold may change.
     ///
-    /// GPU-accelerated C = A @ B^T. Returns true if GPU was used.
+    /// GPU-accelerated C = A @ B^T. Returns true only after GPU completion. On false, discard the output.
     pub fn metal_matmul_bt(
         a: &[f32],
         b: &[f32],
@@ -191,7 +191,7 @@ mod gpu {
 
     /// **Unstable**: Metal matmul; Metal pipeline and dispatch threshold may change.
     ///
-    /// GPU-accelerated C = A @ B. Returns true if GPU was used.
+    /// GPU-accelerated C = A @ B. Returns true only after GPU completion. On false, discard the output.
     pub fn metal_matmul(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) -> bool {
         // Release-active, overflow-first, oversized-scratch-allowed contract (ADR-080 C4,
         // held finding — see `metal_matmul_bt`).

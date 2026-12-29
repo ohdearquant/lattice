@@ -1,29 +1,5 @@
-//! Qwen3.5 byte-decoder construction, token-byte appending, token decoding, incremental detokenization, and byte-to-Unicode mapping.
+//! Byte-level BPE decoding and incremental UTF-8 output.
 use crate::bpe::BpeTokenizer;
-use std::collections::HashMap;
-
-/// Build the GPT-2 byte-level reverse map (unicode placeholder char → original byte).
-pub(crate) fn build_byte_decoder() -> HashMap<char, u8> {
-    let byte_encoder = bytes_to_unicode();
-    let mut byte_decoder: HashMap<char, u8> = HashMap::new();
-    for (byte_val, &ch) in byte_encoder.iter().enumerate() {
-        byte_decoder.insert(ch, byte_val as u8);
-    }
-    byte_decoder
-}
-
-/// Append the raw decoded bytes for a single token id onto `out`.
-///
-/// Byte-level BPE decoding is context-free per token, so concatenating the
-/// per-token byte strings equals decoding the whole id sequence at once.
-fn append_token_bytes(
-    tokenizer: &BpeTokenizer,
-    id: u32,
-    byte_decoder: &HashMap<char, u8>,
-    out: &mut Vec<u8>,
-) {
-    tokenizer.append_token_bytes(id, byte_decoder, out);
-}
 
 /// Decode token IDs back to text using the BPE tokenizer's reverse lookup.
 ///
@@ -39,12 +15,11 @@ fn append_token_bytes(
 /// models well-formed UTF-8 explicitly, so no substitution can occur. The full statement
 /// of the seam is in the `grammar::pda` module documentation.
 pub(crate) fn decode_tokens(tokenizer: &BpeTokenizer, ids: &[u32]) -> String {
-    let byte_decoder = build_byte_decoder();
     let mut bytes = Vec::new();
     for &id in ids {
-        append_token_bytes(tokenizer, id, &byte_decoder, &mut bytes);
+        tokenizer.append_token_bytes(id, &mut bytes);
     }
-    String::from_utf8_lossy(&bytes).to_string()
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Upper bound on the raw bytes an [`IncrementalDetokenizer`] retains between
@@ -68,7 +43,6 @@ const DETOK_RETAINED_BYTE_CAPACITY: usize = 8;
 /// `push`/`finish` deltas themselves. The concatenation of every `push` delta
 /// plus the final `finish` equals `decode_tokens` over the same ids.
 pub struct IncrementalDetokenizer {
-    byte_decoder: HashMap<char, u8>,
     /// Bytes appended since the last `push`, not yet proven to be either a
     /// complete UTF-8 prefix (already emitted) or an unrepairable invalid
     /// sequence (already replaced). Only an in-progress incomplete codepoint
@@ -79,7 +53,6 @@ pub struct IncrementalDetokenizer {
 impl IncrementalDetokenizer {
     pub(crate) fn new() -> Self {
         Self {
-            byte_decoder: build_byte_decoder(),
             pending: Vec::with_capacity(DETOK_RETAINED_BYTE_CAPACITY),
         }
     }
@@ -89,7 +62,7 @@ impl IncrementalDetokenizer {
     /// still being assembled).
     #[inline]
     pub(crate) fn push(&mut self, tokenizer: &BpeTokenizer, id: u32) -> String {
-        append_token_bytes(tokenizer, id, &self.byte_decoder, &mut self.pending);
+        tokenizer.append_token_bytes(id, &mut self.pending);
         let mut out = String::new();
         self.flush_complete_into(&mut out);
         out
@@ -98,7 +71,7 @@ impl IncrementalDetokenizer {
     /// Append a token's complete UTF-8 prefix to a caller-owned delta buffer.
     #[inline]
     pub(crate) fn push_into(&mut self, tokenizer: &BpeTokenizer, id: u32, out: &mut String) {
-        append_token_bytes(tokenizer, id, &self.byte_decoder, &mut self.pending);
+        tokenizer.append_token_bytes(id, &mut self.pending);
         self.flush_complete_into(out);
     }
 
@@ -196,33 +169,9 @@ impl IncrementalDetokenizer {
     }
 }
 
-/// GPT-2 byte-to-unicode mapping (same as in bpe.rs).
-#[expect(
-    clippy::expect_used,
-    reason = "the byte-to-unicode table is built from a fixed list of valid scalar values"
-)]
+/// GPT-2 byte-to-Unicode mapping in byte order.
 pub fn bytes_to_unicode() -> Vec<char> {
-    let mut bs = Vec::new();
-    bs.extend(33u16..=126);
-    bs.extend(161u16..=172);
-    bs.extend(174u16..=255);
-
-    let mut cs = bs.clone();
-    let mut n = 0u16;
-    for b in 0u16..=255u16 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-
-    let mut table = vec!['\0'; 256];
-    for (b, c) in bs.into_iter().zip(cs) {
-        table[b as usize] =
-            char::from_u32(c as u32).expect("invariant: byte-to-unicode codepoint is valid");
-    }
-    table
+    crate::bpe::bytes_to_unicode()
 }
 
 #[cfg(test)]
