@@ -1715,8 +1715,10 @@ jobs:
       # turn no CI command red. This test needs no live Metal device (it
       # only exercises `sample_from_candidates`'s CPU-side candidate math),
       # so unlike the Q4/grammar/f16-KV steps it does not set
-      # LATTICE_METAL_TEST_ENFORCE. The exact "1 passed" grep guards against
-      # a silently zero-matching filter the same way those steps do.
+      # LATTICE_METAL_TEST_ENFORCE. The module's other test,
+      # `compact_top_one_preserves_rng`, matches the filter too. The exact
+      # "2 passed" grep guards against a silently zero-matching filter the
+      # same way those steps do.
       - name: inference — compact Metal min-p forwarding gate (macOS only)
         run: |
           set -euo pipefail
@@ -1726,7 +1728,7 @@ jobs:
             exit 1
           fi
           cat "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       # #1186 / PR #1219: this exact live-GPU regression dirties only GDN
       # recurrent state while the KV cursor remains zero, then proves the
       # hidden-returning prefill refuses to dispatch. The environment variable
