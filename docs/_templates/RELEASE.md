@@ -40,10 +40,10 @@ make publish-dry
 ```
 
 `make publish-dry` validates only the leaf crates (`lattice-lora`,
-`lattice-transport`, `lattice-inference-core`). The dependent crates, including
+`lattice-transport`, `lattice-simd`, `lattice-encoder`, `lattice-inference-core`). The dependent crates, including
 `lattice-fann`, `lattice-tokenizer`, `lattice-grammar`, `lattice-weights`, `lattice-metal-runtime`, `lattice-compute`, `lattice-model-io`, `lattice-quant` and `lattice-arch`, need their dependencies
 published first.
-Run `scripts/package-size-check.sh` for all fifteen crates before publishing.
+Run `scripts/package-size-check.sh` for every published crate before publishing.
 
 ## Publish
 
@@ -80,7 +80,7 @@ the Rollback below, with a new version.
 
 - [ ] Verify on GitHub: the `release-binaries` run for v{VERSION} succeeded, and the published
       release carries the `lattice` CLI archives for every target and the macOS app
-- [ ] Verify on crates.io: all fifteen crates show v{VERSION}
+- [ ] Verify on crates.io: every published crate shows v{VERSION}
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project
 - [ ] Update getting-started.md if API changed
 - [ ] Close relevant milestone/issues
@@ -99,7 +99,7 @@ gh release create v{NEW_VERSION} --draft --title "v{NEW_VERSION}" --notes-file d
 gh workflow run release-binaries.yml --repo ohdearquant/lattice --ref main -f tag=v{NEW_VERSION}
 
 # Only after the replacement is live and the asset workflow succeeds:
-for c in lattice-lora lattice-fann lattice-transport lattice-inference-core lattice-tokenizer lattice-grammar lattice-weights lattice-metal-runtime lattice-quant lattice-arch lattice-compute lattice-model-io lattice-inference lattice-embed lattice-tune lattice-serve; do
+for c in lattice-lora lattice-fann lattice-transport lattice-simd lattice-encoder lattice-inference-core lattice-tokenizer lattice-grammar lattice-weights lattice-metal-runtime lattice-quant lattice-arch lattice-compute lattice-model-io lattice-inference lattice-embed lattice-tune lattice-serve; do
   cargo yank --version {VERSION} "$c"
 done
 ```

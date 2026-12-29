@@ -1,0 +1,258 @@
+//! The arithmetic of the encoder.
+
+use crate::lanes::Lanes;
+
+/// Output columns that one pass over a matrix computes together.
+pub(crate) const PANEL: usize = 16;
+
+type Block = [[f32; 4]; 4];
+
+fn blocks(values: &[f32]) -> &[Block] {
+    values.as_chunks::<4>().0.as_chunks::<4>().0
+}
+
+fn blocks_mut(values: &mut [f32]) -> &mut [Block] {
+    values.as_chunks_mut::<4>().0.as_chunks_mut::<4>().0
+}
+
+#[inline(always)]
+fn total<L: Lanes>([a, b, c, d]: [L; 4]) -> f32 {
+    a.add(b).add(c.add(d)).sum()
+}
+
+/// Rows that start `stride` values apart.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows<'a> {
+    pub(crate) data: &'a [f32],
+    pub(crate) stride: usize,
+}
+
+/// `out = start + a · b` for as many rows of `a` as `out` has, which start `out_stride` values apart.
+///
+/// `b` holds its columns in panels of [`PANEL`], `[columns / PANEL][inner][PANEL]`. `start` is one
+/// row that is added to every row of the product.
+#[inline(always)]
+pub(crate) fn product<L: Lanes>(
+    a: Rows<'_>,
+    b: &[f32],
+    inner: usize,
+    start: Option<&[f32]>,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    let count = out.len().div_ceil(out_stride);
+    for (p, panel) in b.chunks_exact(inner * PANEL).enumerate() {
+        let start = start.map_or([[0.0; 4]; 4], |row| blocks(row)[p]);
+        let panel = blocks(panel);
+        let mut row = 0;
+        while row < count {
+            // One or two rows left over would wait for each addition, so they join a group of four.
+            let rows = match count - row {
+                7 | 8 => 4,
+                left => left.min(6),
+            };
+            let from = Rows {
+                data: &a.data[row * a.stride..],
+                stride: a.stride,
+            };
+            let to = &mut out[row * out_stride + p * PANEL..];
+            match rows {
+                1 => tile::<L, 1>(from, panel, &start, to, out_stride),
+                2 => tile::<L, 2>(from, panel, &start, to, out_stride),
+                3 => tile::<L, 3>(from, panel, &start, to, out_stride),
+                4 => tile::<L, 4>(from, panel, &start, to, out_stride),
+                5 => tile::<L, 5>(from, panel, &start, to, out_stride),
+                _ => tile::<L, 6>(from, panel, &start, to, out_stride),
+            }
+            row += rows;
+        }
+    }
+}
+
+/// `R` rows of one panel. Six rows keep 24 sums, four panel values and one input in registers.
+#[inline(always)]
+fn tile<L: Lanes, const R: usize>(
+    a: Rows<'_>,
+    panel: &[Block],
+    start: &Block,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    let rows: [&[f32]; R] = std::array::from_fn(|r| &a.data[r * a.stride..][..panel.len()]);
+    let mut sums = [start.each_ref().map(L::load); R];
+    for (k, b) in panel.iter().enumerate() {
+        let b = b.each_ref().map(L::load);
+        for r in 0..R {
+            let x = L::splat(rows[r][k]);
+            for c in 0..4 {
+                sums[r][c] = sums[r][c].plus_product(b[c], x);
+            }
+        }
+    }
+    for (r, sums) in sums.iter().enumerate() {
+        let out = &mut blocks_mut(&mut out[r * out_stride..][..PANEL])[0];
+        for c in 0..4 {
+            sums[c].store(&mut out[c]);
+        }
+    }
+}
+
+/// `e^x` for `x` from minus infinity to 0, never below `e^-87.33`.
+#[inline(always)]
+fn exp<L: Lanes>(x: L) -> L {
+    // Adding 1.5 * 2^23 leaves no bits for a fraction, so the sum is rounded to a whole number.
+    let whole = L::splat(12_582_912.0);
+    let x = x.max(L::splat(-87.33));
+    let n = x
+        .mul(L::splat(std::f32::consts::LOG2_E))
+        .add(whole)
+        .sub(whole);
+    let r = x
+        .plus_product(n, L::splat(-0.693_145_75))
+        .plus_product(n, L::splat(-1.428_606_8e-6));
+    // The polynomial of degree 4 with the smallest relative error for |r| <= ln(2) / 2.
+    [0.167_909_07, 0.500_043_6, 0.999_963_4, 0.999_999_3]
+        .into_iter()
+        .fold(L::splat(0.041_458_607), |p, c| {
+            L::splat(c).plus_product(p, r)
+        })
+        .mul(n.power_of_two())
+}
+
+/// Replaces each score `x` of a row by `e^((x - max) * scale)` and returns their sum.
+#[inline(always)]
+pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
+    let (blocks, rest) = row.as_chunks_mut::<4>();
+    let mut last = [f32::NEG_INFINITY; 4];
+    last[..rest.len()].copy_from_slice(rest);
+
+    let max = blocks
+        .iter()
+        .fold(L::load(&last), |max, x| max.max(L::load(x)));
+    let mut lanes = [0.0; 4];
+    max.store(&mut lanes);
+    let [a, b, c, d] = lanes.map(L::splat);
+    let max = a.max(b).max(c.max(d));
+    let scale = L::splat(scale);
+    let weight = |x: &[f32; 4]| exp(L::load(x).sub(max).mul(scale));
+
+    let mut sum = L::splat(0.0);
+    for x in blocks {
+        let e = weight(x);
+        e.store(x);
+        sum = sum.add(e);
+    }
+    let mut sum = sum.sum();
+    let e = weight(&last);
+    e.store(&mut last);
+    for (x, e) in rest.iter_mut().zip(last) {
+        *x = e;
+        sum += e;
+    }
+    sum
+}
+
+/// The GELU activation with the tanh form.
+#[inline(always)]
+pub(crate) fn gelu<L: Lanes>(values: &mut [f32]) {
+    let (one, half) = (L::splat(1.0), L::splat(0.5));
+    let nine = L::splat(9.0);
+    for x in values.as_chunks_mut::<4>().0 {
+        let v = L::load(x);
+        let t = v
+            .plus_product(L::splat(0.044_715), v.mul(v).mul(v))
+            .mul(L::splat(0.797_884_6));
+        // tanh as a quotient of two polynomials, within 1e-6 of the exact value everywhere.
+        let t = t.max(L::splat(-9.0)).min(nine);
+        let t2 = t.mul(t);
+        let above = [
+            2.000188e-13,
+            -8.604672e-11,
+            5.1222973e-08,
+            1.48572235e-05,
+            6.3726195e-04,
+            4.8935246e-03,
+        ]
+        .into_iter()
+        .fold(L::splat(-2.7607684e-16), |p, c| {
+            L::splat(c).plus_product(p, t2)
+        })
+        .mul(t);
+        let below = [1.1853471e-04, 2.2684347e-03, 4.893525e-03]
+            .into_iter()
+            .fold(L::splat(1.1982584e-06), |q, c| {
+                L::splat(c).plus_product(q, t2)
+            });
+        let tanh = above.div(below).max(L::splat(-1.0)).min(one);
+        half.mul(v).mul(one.add(tanh)).store(x);
+    }
+}
+
+/// Adds `change` to `rows` and normalizes each row: `(x - mean) / deviation * scale + shift`.
+#[inline(always)]
+pub(crate) fn add_and_normalize<L: Lanes>(
+    rows: &mut [f32],
+    change: &[f32],
+    scale: &[f32],
+    shift: &[f32],
+    eps: f32,
+) {
+    let width = scale.len();
+    let zero = [L::splat(0.0); 4];
+    for (row, change) in rows.chunks_exact_mut(width).zip(change.chunks_exact(width)) {
+        let row = blocks_mut(row);
+        let mut sums = zero;
+        for (x, change) in row.iter_mut().zip(blocks(change)) {
+            for c in 0..4 {
+                let sum = L::load(&x[c]).add(L::load(&change[c]));
+                sum.store(&mut x[c]);
+                sums[c] = sums[c].add(sum);
+            }
+        }
+        // The rounded mean leaves a rest. The second pass measures it, and the third removes it.
+        let mean = L::splat(total(sums) / width as f32);
+        let (mut rests, mut squares) = (zero, zero);
+        for x in row.iter() {
+            for c in 0..4 {
+                let d = L::load(&x[c]).sub(mean);
+                rests[c] = rests[c].add(d);
+                squares[c] = squares[c].plus_product(d, d);
+            }
+        }
+        let rest = total(rests) / width as f32;
+        let variance = (total(squares) / width as f32 - rest * rest).max(0.0);
+        let (rest, inverse) = (L::splat(rest), L::splat(1.0 / (variance + eps).sqrt()));
+        for ((x, scale), shift) in row.iter_mut().zip(blocks(scale)).zip(blocks(shift)) {
+            for c in 0..4 {
+                let x_c = L::load(&x[c]).sub(mean).sub(rest).mul(inverse);
+                L::load(&shift[c])
+                    .plus_product(x_c, L::load(&scale[c]))
+                    .store(&mut x[c]);
+            }
+        }
+    }
+}
+
+/// The mean of the rows, scaled to length 1.
+#[inline(always)]
+pub(crate) fn pool<L: Lanes>(rows: &[f32], width: usize) -> Vec<f32> {
+    // The number of rows cancels against the length, so the sum stands for the mean.
+    let mut sum = vec![0.0; width];
+    for row in rows.chunks_exact(width) {
+        for (sum, x) in sum.iter_mut().zip(row) {
+            *sum += x;
+        }
+    }
+    let mut squares = [L::splat(0.0); 4];
+    for x in blocks(&sum) {
+        for c in 0..4 {
+            let x = L::load(&x[c]);
+            squares[c] = squares[c].plus_product(x, x);
+        }
+    }
+    let length = total(squares).sqrt();
+    for x in &mut sum {
+        *x /= length;
+    }
+    sum
+}

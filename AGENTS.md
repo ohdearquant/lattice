@@ -102,7 +102,7 @@ fn similarity(query: &[f32], docs: &[Vec<f32>]) -> Vec<f32> {
 ## Crate Structure
 
 ```
-lora   transport (5.4K)   inference-core   ← leaf, zero internal deps
+lora   transport (5.4K)   simd   encoder   inference-core   ← leaf, zero internal deps
   |
 fann (7.7K)                                      ← depends on lora (LoRA descriptor re-exported at lattice_fann::lora)
                                        |
@@ -364,6 +364,20 @@ No internal dependencies. AVX-512, AVX2+FMA, NEON and WASM SIMD128 kernels with 
 | `binary.rs`      | Binary vectors, Hamming distance     | `BinaryVector`                                              |
 | `tier.rs`        | Tiered storage and prepared queries  | `QuantizationTier`, `QuantizedData`, `PreparedQuery`        |
 
+### lattice-encoder — Sentence encoder without outside packages
+
+No dependencies at all, internal or external. Runs multilingual-e5-small on the CPU from one converted model file. What it promises is in `docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md`.
+
+| Module         | Purpose                                    | Key Exports                |
+| -------------- | ------------------------------------------ | -------------------------- |
+| `lib.rs`       | Public interface                           | `Encoder`, `Role`, `Error` |
+| `file.rs`      | Reading the model file and its word rows   | `Encoder::open`            |
+| `tokenizer.rs` | Unigram word pieces from the file's tables | internal                   |
+| `forward.rs`   | The layers, for one text                   | internal                   |
+| `kernels.rs`   | Matrix product, softmax, GELU, norm, pool  | internal                   |
+| `lanes.rs`     | Four `f32` lanes, all unsafe code          | internal                   |
+| `write.rs`     | Writing a model file (the feature `write`) | `write::write`, `Parts`    |
+
 ### lattice-transport — Optimal transport
 
 | Module            | Purpose                  | Key Exports                                           |
@@ -386,7 +400,8 @@ No internal dependencies. AVX-512, AVX2+FMA, NEON and WASM SIMD128 kernels with 
   (`OnceLock<SimdConfig>`), branch on capability flags. Always provide scalar
   fallback.
 - **Safetensors as the weight format**: Memory-mapped loading via `memmap2`. No
-  custom binary formats.
+  custom binary formats, except the converted model file of `lattice-encoder`,
+  which has no JSON parser.
 - **Traits for extension points**: `EmbeddingService`, `LoraHook`, `Tokenizer`
   are trait objects. Implementations are concrete types behind the trait.
 

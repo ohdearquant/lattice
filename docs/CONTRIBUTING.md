@@ -181,6 +181,8 @@ lattice/
         train/            — TrainingLoop, Optimizer, JIT
         registry/         — ModelRegistry, RollbackController
         lora/             — LoraAdapter, LoraLayer
+    encoder/              — sentence encoder without outside packages
+      src/                — model file, tokenizer, layers and kernels for multilingual-e5-small
     transport/            — optimal transport math
       src/
         sinkhorn.rs       — balanced Sinkhorn
