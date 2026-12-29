@@ -71,6 +71,15 @@ fn parse_flag(args: &[String], flag: &str) -> bool {
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn write_ready(mut out: impl std::io::Write, max_context: usize) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "@@lattice {{\"ev\":\"ready\",\"max_context\":{max_context}}}"
+    )?;
+    out.flush()
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 fn parse_max_context(args: &[String]) -> Result<Option<usize>, &'static str> {
     const INVALID: &str = "--max-context requires a positive integer";
     let mut words = args.iter().map(String::as_str);
@@ -607,16 +616,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reasoning_budget,
             };
 
-            // The model is fully loaded by this point (built above, before the serve loop).
-            // Emit a `ready` event so the app can spawn this process from a "Load model" button
-            // and show an honest LOADED state once the weights are resident — without having to
-            // send a generation request first.
-            {
-                use std::io::Write;
-                let mut out = std::io::stdout();
-                let _ = writeln!(out, "@@lattice {{\"ev\":\"ready\"}}");
-                let _ = out.flush();
-            }
+            // The engine may cap the requested window at the model limit.
+            write_ready(std::io::stdout().lock(), metal.max_context())?;
 
             loop {
                 let line = match lines.next() {
@@ -803,6 +804,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_names_the_window_the_model_actually_loaded() {
+        let mut line = Vec::new();
+        write_ready(&mut line, 10_752).unwrap();
+        assert_eq!(
+            line.as_slice(),
+            b"@@lattice {\"ev\":\"ready\",\"max_context\":10752}\n",
+            "CHAT_READY_CONTEXT"
+        );
+        assert!(
+            write_ready(&mut [0u8; 8][..], 4096).is_err(),
+            "CHAT_READY_WRITE"
+        );
+    }
 
     #[test]
     fn max_context_accepts_one_positive_limit_and_ignores_prompt_text() {

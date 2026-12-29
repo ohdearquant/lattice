@@ -214,6 +214,20 @@ struct ChatScreen: View {
                                      title: { store.title(of: $0) })
                     }
 
+                    if store.chatUseGPU {
+                        let long = 16_384
+                        ParamRowMenu(label: "Context", options: ["Default", "\(long.formatted()) tokens"], selection: Binding(
+                            get: { store.chatWindow.map { "\($0.formatted()) tokens" } ?? "Default" },
+                            set: { store.chatWindow = $0 == "Default" ? nil : long }
+                        ))
+                        .disabled(store.jobsRunning > 0 || store.isChatModelLoading || store.isClosingChat)
+                        Text("The conversation, reasoning and the reply share this window. A longer one uses more memory. A change applies at the next load or message.")
+                            .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
+                    }
+
                     // The header says whether this model is loaded. A row appears here only for what the
                     // header leaves out: a missing folder, a closing session, another model in memory.
                     if let model = selectedModel {
@@ -243,7 +257,9 @@ struct ChatScreen: View {
                                         Text("IN MEMORY")
                                             .font(Theme.Fonts.cell)
                                             .foregroundStyle(Theme.Palette.inkDim)
-                                        Text(store.title(of: other) + " · " + store.residentWeights).lineLimit(1)
+                                        Text([store.title(of: other), store.residentWeights,
+                                              store.activeChatWindow.map { "\($0.formatted()) tokens" }]
+                                            .compactMap { $0 }.joined(separator: " · ")).lineLimit(2)
                                             .font(Theme.Fonts.readout)
                                             .foregroundStyle(Theme.Palette.ink)
                                         Spacer()
@@ -970,7 +986,7 @@ struct ChatScreen: View {
                 .frame(maxHeight: .infinity)
                 .background(
                     RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                        .fill(selected ? Theme.Palette.surfaceHover : .clear)
+                        .fill(selected ? Theme.Palette.segment : .clear)
                 )
                 .contentShape(Rectangle())
         }

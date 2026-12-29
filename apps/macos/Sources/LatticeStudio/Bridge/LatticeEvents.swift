@@ -22,7 +22,8 @@ enum LatticeEvent: Equatable {
     case quantDone(QuantDone)
     case genToken(GenToken)
     case requestError(message: String, raw: String)
-    case ready                        // chat_metal --serve: model fully loaded, serve loop ready
+    case ready
+    case chatReady(Int)
     case httpRequest(HttpRequest)     // lattice_serve: one event per HTTP request, after response
     case perplexity(Perplexity)   // eval_perplexity --json: one row per measurement label
     case embedDone(EmbedDone)         // embed --json: cosine matrix + optional preview vectors
@@ -178,6 +179,10 @@ enum LatticeEvent: Equatable {
 /// Tagged envelope used to peek the `ev` discriminator before decoding the full payload.
 private struct EventTag: Codable { var ev: String }
 private struct RequestError: Decodable { let msg: String }
+private struct ChatReady: Decodable {
+    let max_context: Int
+    let port: Int?
+}
 
 enum LatticeEventParser {
     /// Parse a single raw stdout/stderr line into an event.
@@ -223,7 +228,11 @@ enum LatticeEventParser {
         case "error":
             guard let error = try? decoder.decode(RequestError.self, from: data) else { return .unknown(jsonText) }
             return .requestError(message: error.msg, raw: jsonText)
-        case "ready":        return .ready
+        case "ready":
+            if let chat = try? decoder.decode(ChatReady.self, from: data), chat.port == nil, chat.max_context > 0 {
+                return .chatReady(chat.max_context)
+            }
+            return .ready
         case "http_request": return (try? decoder.decode(LatticeEvent.HttpRequest.self, from: data)).map(LatticeEvent.httpRequest) ?? .unknown(jsonText)
         case "perplexity":   return (try? decoder.decode(LatticeEvent.Perplexity.self, from: data)).map(LatticeEvent.perplexity) ?? .unknown(jsonText)
         case "embed_done":     return (try? decoder.decode(LatticeEvent.EmbedDone.self, from: data)).map(LatticeEvent.embedDone) ?? .unknown(jsonText)

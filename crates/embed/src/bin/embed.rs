@@ -94,7 +94,7 @@ common options:
   --vectors <PATH> Write every embedding to PATH as JSON Lines: line n is the array
                    of floats for input n. The pairwise similarity table is then
                    not printed. Not valid with --download-only.
-  -h, --help       Print this help and exit.
+  -h, --help       Print this help and exit. Use embed --help --json for capabilities.
 "
         )
     }
@@ -694,6 +694,19 @@ common options:
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
+    // Answer before starting the runtime. Neither models nor standard input are needed.
+    let flags = std::env::args_os().skip(1);
+    if flags.len() == 2 && flags.eq(["--help", "--json"].map(std::ffi::OsString::from)) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": "lattice.embed/1",
+                "version": env!("CARGO_PKG_VERSION"),
+                "features": ["input-json", "token-counts", "identity", "embeddinggemma-2-images"]
+            })
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
     cli::main()
 }
 

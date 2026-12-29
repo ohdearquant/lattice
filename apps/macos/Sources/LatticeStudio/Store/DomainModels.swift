@@ -74,7 +74,7 @@ struct ModelInfo: Identifiable, Equatable {
     var path: URL
     var format: ModelFormat
     var params: String?         // e.g. "0.8B" parsed from name/config
-    var dtype: String           // BF16 / Q4_0 / mixed
+    var dtype: String?          // BF16 / F16 / F32 as config.json declares it; nil when it names none of them
     var sizeBytes: Int64
     var fileCount: Int
     var hasTokenizer: Bool
@@ -208,7 +208,7 @@ struct ModelInfo: Identifiable, Equatable {
     /// saves beside one, the folder's own name for anything else.
     var title: String {
         if let entry = catalogEntry { return entry.title }
-        let folder = name.lowercased(), suffix = format == .quarot ? "-q4-quarot" : "-q4"
+        let folder = name.lowercased(), suffix = (format == .quarot ? QuantMethod.quarot : .q4).folderSuffix
         guard format.isQuantized, folder.hasSuffix(suffix),
               let entry = curatedByID[String(folder.dropLast(suffix.count))],
               entry.libraryTask == libraryTask else { return name }

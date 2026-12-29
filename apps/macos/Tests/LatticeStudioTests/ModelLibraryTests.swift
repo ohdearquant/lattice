@@ -355,6 +355,10 @@ final class ModelLibraryTests: XCTestCase {
         }
         XCTAssertEqual(saved("Qwen3.5-0.8B-q4", .q4).title, "Qwen3.5 · 0.8B · 4-bit")
         XCTAssertEqual(saved("qwen3.5-2b-q4-quarot", .quarot).title, "Qwen3.5 · 2B · 4-bit rotated")
+        for (method, format) in [(QuantMethod.q4, ModelFormat.q4), (.quarot, .quarot)] {
+            let copy = QuantConfig(modelDir: URL(fileURLWithPath: "/models/qwen3.5-2b"), method: method).outputDir.lastPathComponent
+            XCTAssertEqual(saved(copy, format).title, "Qwen3.5 · 2B · \(format.label)")
+        }
         for (name, format) in [("qwen3.5-0.8b-q4-copy", ModelFormat.q4), ("qwen3.5-0.8b-q4", .quarot), ("qwen3.5-0.8b-q4", .bf16),
                                ("my-model-q4", .q4), ("multilingual-e5-small-q4", .q4)] {
             XCTAssertEqual(saved(name, format).title, name, "\(format)")
@@ -851,15 +855,15 @@ final class ModelLibraryTests: XCTestCase {
         }
         let file = dir.appendingPathComponent("config.json")
         for (json, expected) in [
-            ("{}", "Unknown"),
-            (#"{"dtype":"invalid"}"#, "Unknown"),
+            ("{}", nil),
+            (#"{"dtype":"invalid"}"#, nil),
             (#"{"torch_dtype":"float16","dtype":"fp16"}"#, "F16"),
-            (#"{"dtype":"bf16","torch_dtype":"float32"}"#, "Unknown"),
-            (#"{"dtype":null,"torch_dtype":"float32"}"#, "Unknown"),
-            (#"{"dtype":"fp32","text_config":{"dtype":false}}"#, "Unknown"),
+            (#"{"dtype":"bf16","torch_dtype":"float32"}"#, nil),
+            (#"{"dtype":null,"torch_dtype":"float32"}"#, nil),
+            (#"{"dtype":"fp32","text_config":{"dtype":false}}"#, nil),
             (#"{"dtype":"f32","text_config":{}}"#, "F32"),
             (#"{"dtype":"f32","text_config":{"dtype":"torch.bfloat16"}}"#, "BF16"),
-        ] {
+        ] as [(String, String?)] {
             try Data(json.utf8).write(to: file)
             let model = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
             XCTAssertEqual(model.dtype, expected, json)

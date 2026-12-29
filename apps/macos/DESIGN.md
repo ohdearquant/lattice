@@ -138,12 +138,20 @@ launch. Keep the selected name visible on failure and let the user explicitly
 choose the base again. Show the weights on each turn and retry the saved request
 with that same choice. Pass `--lora FILE` to `generate_lora` or to the persistent
 `chat_metal --serve` process. Changing weights reloads the model. Reuse only a
-session with matching model, tokenizer and adapter. Ignore retired processes.
+session with matching model, tokenizer, adapter and requested window. Ignore
+retired processes.
 For existing adapters, check the target of a link at discovery and again before
 launch. Keep the selected path for the engine.
 
 Explain that Chat sends the conversation, that a warm Metal session can reuse
 the matching start of a prompt and that the input count covers the entire prompt.
+
+Offer Default and 16,384 tokens in the Metal Chat inspector. Default leaves the
+engine option unset. A new selection takes effect on Load or Send after the old
+process exits. Retry keeps the original setting. Once the model is loaded, the
+header shows the window the engine reports. An explicit request waits for this
+exact window before sending text. Explain how to recover if the engine reports
+another window, omits the field or exits early.
 
 ### Understanding a model
 
@@ -151,9 +159,9 @@ In Inspect, show what the selected model can do in this Studio build and why.
 Link to the appropriate available tools and explain unknowns.
 
 Keep storage format separate from the numeric type declared in the configuration.
-Show the declared type for text weights when present and mark missing or
-contradictory fields as unknown. A configuration cannot verify the stored
-tensor types.
+Show the declared type for text weights when present. Leave it out when the
+configuration names none, contradicts itself or uses a name Studio does not
+know. A configuration cannot verify the stored tensor types.
 
 For Q4, read the selected folder’s `quantize_index.json` off the UI thread.
 Let the user reload that record. Distinguish plain Q4, an unmeasured QuaRot
@@ -181,10 +189,12 @@ Open Embed with ⌘6 or from the command bar. Compare up to eight texts or PNG
 and JPEG images per run. Keep inputs when switching tools. Offer one optional
 prompt for all images. For Qwen3.5, show size alignment and offer mean visual
 or last token pooling. Keep EmbeddingGemma 2 text available. Show its image
-option only for a local vision checkpoint when the bundled `embed --help`
-advertises both the EmbeddingGemma 2 image command and `--identity`. Check
-once per executable revision. This check controls visibility only. Explain
-the 64 MiB limit per image and automatic resizing for EmbeddingGemma 2.
+option only for a local vision checkpoint when `embed --help --json` lists
+both `embeddinggemma-2-images` and `identity`. The reply is one JSON line with
+schema `lattice.embed/1`, the tool version and a list of features. Check once
+per executable revision. Older tools return help text. If the tool rejects
+the second flag, retry with `--help` alone. This controls visibility only.
+Explain the 64 MiB limit per image and automatic resizing for EmbeddingGemma 2.
 The CPU engine handles preprocessing, inference and similarity. A score
 describes a pair in that batch. It gives no probability of a match.
 

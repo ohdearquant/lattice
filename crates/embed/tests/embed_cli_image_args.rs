@@ -401,6 +401,31 @@ fn image_with_unreadable_file_fails_closed() {
 }
 
 #[test]
+fn capabilities_are_one_offline_document_without_model_access() {
+    let output = embed_cmd()
+        .env("LATTICE_OFFLINE", "1")
+        .args(["--help", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(doc["schema"], "lattice.embed/1");
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+    let features = doc["features"].as_array().unwrap();
+    for name in [
+        "input-json",
+        "token-counts",
+        "identity",
+        "embeddinggemma-2-images",
+    ] {
+        assert!(features.iter().any(|feature| feature == name), "{name}");
+    }
+}
+
+#[test]
 fn help_still_works_with_no_arguments_related_to_image_mode() {
     let output = embed_cmd()
         .args(["--help"])

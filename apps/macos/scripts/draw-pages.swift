@@ -106,6 +106,10 @@ struct DrawPages {
         let models = [chat, encoder, loop]
         var pages = Screen.allCases.map { shell($0.rawValue, store($0, models)) }
         pages.append(shell("first-start", store(.chat, [])))
+        pages.append(shell("chat-window", store(.chat, [small]) {
+            $0.chatUseGPU = true
+            $0.chatWindow = 16_384
+        }))
         pages.append(shell("chat-answer", store(.chat, models) { store in
             var answer = ChatTurn(prompt: "Name three uses for a paper clip.", modelName: chat.name)
             answer.responseText = "Three uses:\n\n1. **Bookmark** for a page you want to find again.\n2. **Zipper pull** when the tab has broken off.\n3. **Reset tool** for the small button on a router."

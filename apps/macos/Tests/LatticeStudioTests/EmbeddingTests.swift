@@ -200,6 +200,11 @@ final class EmbeddingTests: XCTestCase {
         #!/bin/sh
         [ "$LATTICE_OFFLINE" = 1 ] || exit 2
         if [ "$1" = --help ]; then
+            if [ "$#" = 2 ] && [ "$2" = --json ] && [ -f capabilities ]; then
+                echo probe >> probes
+                /bin/cat capabilities
+                exit \(exit)
+            fi
             [ "$#" = 1 ] || exit 3
             echo probe >> probes
             echo '  \(flags.joined(separator: "   option\n  "))   option' >&2
@@ -232,6 +237,55 @@ final class EmbeddingTests: XCTestCase {
     private func probes(_ base: LaunchSpec) throws -> Int {
         let file = try XCTUnwrap(base.cwd).appendingPathComponent("probes")
         return try String(contentsOf: file, encoding: .utf8).split(separator: "\n").count
+    }
+
+    @MainActor
+    private func checkEmbeddingCapabilities(_ engine: LaunchSpec, structured: Bool = true) async throws {
+        let prepared = try await batch.prepare(engine)
+        XCTAssertEqual(prepared.arguments, ["--model", batch.model, "--input-json", "--json", "--token-counts"])
+        let input = try XCTUnwrap(prepared.input)
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: input), batch.texts)
+        let help = await EmbedHelp.read(engine)
+        XCTAssertEqual(help.version != nil, structured)
+        XCTAssertTrue(help.gemmaImages)
+    }
+
+    @MainActor
+    func testCapabilitiesTakePrecedenceOverHelpAndFollowBinaryUpdates() async throws {
+        let full = #"{"schema":"lattice.embed/1","version":"0.21","features":["future","identity","token-counts","embeddinggemma-2-images","input-json"]}"#
+        let base = try tool([])
+        let output = try XCTUnwrap(base.cwd).appendingPathComponent("capabilities")
+        try Data(full.utf8).write(to: output)
+        try await checkEmbeddingCapabilities(base)
+        XCTAssertEqual(try probes(base), 1)
+
+        let old = "--input-json\n--token-counts\n--identity\nembed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>"
+        let missing = full.replacingOccurrences(of: #""identity""#, with: #""other""#)
+        for reply in [missing, full.replacingOccurrences(of: "embeddinggemma-2-images", with: "other")] {
+            _ = try tool([], replacing: base)
+            try Data("\(old)\n\(reply)\n\(old)".utf8).write(to: output)
+            let partial = await EmbedHelp.read(base)
+            XCTAssertTrue(partial.inputJSON && partial.tokenCounts)
+            XCTAssertFalse(partial.gemmaImages)
+        }
+        for reply in ["{", full + "\n" + full, full.replacingOccurrences(of: "embed/1", with: "embed/2")] {
+            _ = try tool([], replacing: base)
+            try Data("\(old)\n\(reply)".utf8).write(to: output)
+            let invalid = await EmbedHelp.read(base)
+            XCTAssertFalse(invalid.inputJSON || invalid.tokenCounts || invalid.gemmaImages)
+        }
+        _ = try tool([], replacing: base)
+        try Data(old.utf8).write(to: output)
+        try await checkEmbeddingCapabilities(base, structured: false)
+        XCTAssertEqual(try probes(base), 7)
+    }
+
+    @MainActor
+    func testBuiltEmbedReportsCapabilitiesToStudio() async throws {
+        guard let path = ProcessInfo.processInfo.environment["LATTICE_TEST_EMBED_BIN"] else {
+            throw XCTSkip("Set LATTICE_TEST_EMBED_BIN to the built embed executable.")
+        }
+        try await checkEmbeddingCapabilities(LaunchSpec(executable: URL(fileURLWithPath: path), arguments: []))
     }
 
     @MainActor

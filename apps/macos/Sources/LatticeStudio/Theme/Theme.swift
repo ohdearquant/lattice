@@ -72,6 +72,9 @@ enum Theme {
         /// Charts, logs, code and recessed readouts (spec: surfaceInset). Replaces old `wellSink`.
         static let wellSink        = Color.adaptive(light: 0xE8EDF2, dark: 0x0C0D11)
 
+        /// The chosen segment of a control whose track is `wellSink`.
+        static let segment         = Color.adaptive(light: 0xFFFFFF, dark: 0x2B2F38)
+
         /// Alias kept for code that imports surfaceInset directly.
         static var surfaceInset: Color { wellSink }
 

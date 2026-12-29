@@ -453,7 +453,7 @@ enum LatticeBridge {
         var intermediateSize: Int? = nil
         var canTrain = false
         var imageEncoder: ImageEncoder?
-        var dtype = "Unknown"
+        var dtype: String?
         if let rawCfg, let cfg {
             let type = (cfg["model_type"] ?? rawCfg["model_type"]) as? String
             // train_grad_full stops at layer 23, even for a deeper model.
@@ -515,12 +515,12 @@ enum LatticeBridge {
             }
             // (If neither field is present, layerSummary stays nil and renders "—".)
             let source = cfg["dtype"] == nil && cfg["torch_dtype"] == nil ? rawCfg : cfg
-            let declared = ["dtype", "torch_dtype"].compactMap { source[$0] }.map { value -> String in
+            let declared = ["dtype", "torch_dtype"].compactMap { source[$0] }.map { value -> String? in
                 switch (value as? String)?.lowercased() {
                 case "bfloat16", "bf16", "torch.bfloat16": "BF16"
                 case "float16", "fp16", "f16", "torch.float16": "F16"
                 case "float32", "fp32", "f32", "torch.float32": "F32"
-                default: "Unknown"
+                default: nil
                 }
             }
             if let first = declared.first, declared.allSatisfy({ $0 == first }) { dtype = first }
@@ -918,6 +918,7 @@ struct EmbedHelp {
     var inputJSON = false
     private var identity = false
     private var imageCommand = false
+    private(set) var version: String?
     var gemmaImages: Bool { imageCommand && identity }
 
     // An update can replace the binary at the same path, even with a preserved modification date.
@@ -947,14 +948,37 @@ struct EmbedHelp {
         return await read.value
     }
 
-    private static func probe(_ base: LaunchSpec) async -> EmbedHelp? {
+    private struct Capabilities: Decodable {
+        let schema: String
+        let version: String
+        let features: [String]
+    }
+
+    private static func probe(_ base: LaunchSpec, legacy: Bool = false) async -> EmbedHelp? {
         var help = base
-        help.arguments = ["--help"]
-        return await withCheckedContinuation { reply in
+        // Older tools stop at --help. They report their flags in the same invocation.
+        help.arguments = legacy ? ["--help"] : ["--help", "--json"]
+        help.input = nil
+        let (code, answer): (Int32, EmbedHelp?) = await withCheckedContinuation { reply in
             let probe = RunHandle()
             var advertised = EmbedHelp()
+            var structured: EmbedHelp?
+            var sawDocument = false
             probe.onEvent = { event in
                 guard case .status(let line) = event else { return }
+                if line.hasPrefix("{") {
+                    guard !sawDocument else { structured = nil; return }
+                    sawDocument = true
+                    guard let info = try? JSONDecoder().decode(Capabilities.self, from: Data(line.utf8)),
+                          info.schema == "lattice.embed/1", !info.version.isEmpty else { return }
+                    let flags = info.features
+                    structured = EmbedHelp(tokenCounts: flags.contains("token-counts"),
+                                           inputJSON: flags.contains("input-json"),
+                                           identity: flags.contains("identity"),
+                                           imageCommand: flags.contains("embeddinggemma-2-images"),
+                                           version: info.version)
+                    return
+                }
                 let words = line.split(whereSeparator: \.isWhitespace)
                 if words.first == "--token-counts" { advertised.tokenCounts = true }
                 if words.first == "--input-json" { advertised.inputJSON = true }
@@ -965,7 +989,7 @@ struct EmbedHelp {
             }
             probe.onExit = { [weak probe] code in
                 probe?.onExit = nil
-                reply.resume(returning: code == 0 ? advertised : nil)
+                reply.resume(returning: (code, sawDocument ? structured : advertised))
             }
             do {
                 try probe.start(help, env: ["LATTICE_OFFLINE": "1"])
@@ -976,6 +1000,9 @@ struct EmbedHelp {
                 }
             } catch { probe.onExit?(-1) }
         }
+        if code == 0 { return answer }
+        guard !legacy, code > 0 else { return nil }
+        return await probe(base, legacy: true)
     }
 }
 
@@ -1000,7 +1027,7 @@ final class RunHandle {
     /// The OS-assigned process identifier. Valid after `start(_:)` returns without throwing.
     var pid: Int32 { process.processIdentifier }
 
-    func start(_ spec: LaunchSpec, env: [String: String]? = nil, recordLaunch: Bool = false) throws {
+    func start(_ spec: LaunchSpec, env: [String: String]? = nil, recordLaunch: Bool = false, interactive: Bool = false) throws {
         process.executableURL = spec.executable
         process.arguments = spec.arguments
         if let cwd = spec.cwd { process.currentDirectoryURL = cwd }
@@ -1015,7 +1042,7 @@ final class RunHandle {
 
         let writer = inPipe.fileHandleForWriting
         // The child can reject its flags before reading. Limit SIGPIPE handling to this pipe.
-        if spec.input != nil, fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
+        if spec.input != nil || interactive, fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         try process.run()
