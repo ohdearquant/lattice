@@ -589,19 +589,20 @@ import XCTest
     }
 
     func testChatWindowBelongsToTheMetalLaunchAndRetry() throws {
-        let (store, model, adapter, file) = try fixture()
+        let (store, model, adapter, _) = try fixture()
         let flags = ["--model-dir", model.path.path]
+        let weights = try XCTUnwrap(adapter.weightFile).path
         store.chatUseGPU = true
         XCTAssertEqual(store.chatConfig(for: model, environment: [:]).modelArgs, flags)
         store.chatWindow = 16_384
         store.chatAdapter = adapter
         let long = store.chatConfig(for: model, environment: [:])
-        XCTAssertEqual(long.modelArgs, flags + ["--max-context", "16384", "--lora", file.path])
+        XCTAssertEqual(long.modelArgs, flags + ["--max-context", "16384", "--lora", weights])
         let turn = model.chatTurn(prompt: "Hello", config: long, thinking: false)
         store.chatUseGPU = false
         let cpu = store.chatConfig(for: model, environment: [:])
         XCTAssertNil(cpu.maxContext)
-        XCTAssertEqual(cpu.modelArgs, flags + ["--lora", file.path])
+        XCTAssertEqual(cpu.modelArgs, flags + ["--lora", weights])
         var copy = long
         copy.useGPU = false
         XCTAssertFalse(copy.args.contains("--max-context"))
