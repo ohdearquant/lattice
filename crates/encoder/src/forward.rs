@@ -39,7 +39,8 @@ pub(crate) fn layers<L: Lanes>(
     weights: &[f32],
     mut hidden: Vec<f32>,
     output: Output,
-) -> Vec<f32> {
+    stop: &mut dyn FnMut() -> bool,
+) -> Option<Vec<f32>> {
     let Shape { width, eps, .. } = shape;
     let count = hidden.len() / width;
     let head = width / shape.heads;
@@ -61,7 +62,10 @@ pub(crate) fn layers<L: Lanes>(
         add_and_normalize::<L>(hidden, change, scale, shift, eps);
     };
     normalize(&mut hidden, &change, &mut weights);
-    for _ in 0..shape.layers {
+    for layer in 0..shape.layers {
+        if layer != 0 && stop() {
+            return None;
+        }
         // Each row of `mixed` holds the queries of all heads, then the keys, then the values.
         let (matrix, bias) = (weights.take(3 * width * width), weights.take(3 * width));
         let from = Rows {
@@ -151,5 +155,5 @@ pub(crate) fn layers<L: Lanes>(
         );
         normalize(&mut hidden, &change, &mut weights);
     }
-    pool::<L>(&hidden, width, output)
+    Some(pool::<L>(&hidden, width, output))
 }

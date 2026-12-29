@@ -745,8 +745,11 @@ fn both_kinds_of_lanes_give_the_same_bits() {
         let weights = noise.values(SHAPE.weights());
         for output in [Output::Unit, Output::Sum] {
             assert_eq!(
-                bits(&forward(SHAPE, &weights, hidden.clone(), output)),
-                bits(&layers::<Plain>(SHAPE, &weights, hidden.clone(), output)),
+                bits(&forward(SHAPE, &weights, hidden.clone(), output, &mut || false).unwrap()),
+                bits(
+                    &layers::<Plain>(SHAPE, &weights, hidden.clone(), output, &mut || false)
+                        .unwrap()
+                ),
                 "{count} pieces"
             );
         }
@@ -871,7 +874,14 @@ mod strict {
         );
         let old_vector = old.encode(role, text).unwrap();
         assert_eq!(digest(bits(&old_vector)), 0xf8e9_f858_1020_6bc1);
-        let sum = layers::<Plain>(SHAPE, &old.weights, old.embed(&ids).unwrap(), Output::Sum);
+        let sum = layers::<Plain>(
+            SHAPE,
+            &old.weights,
+            old.embed(&ids).unwrap(),
+            Output::Sum,
+            &mut || false,
+        )
+        .unwrap();
         assert_eq!(
             bits(&crate::kernels::pool::<Plain>(
                 &sum,
@@ -1005,16 +1015,41 @@ mod strict {
     }
 
     #[test]
+    fn stop_does_not_read_the_next_layer() {
+        let one = Shape { layers: 1, ..SHAPE };
+        let weights = vec![0.0; one.weights()];
+        // The second layer is deliberately absent. Even its first read would panic.
+        let hidden = vec![0.0; SHAPE.width];
+        assert!(forward(one, &weights, hidden.clone(), Output::Sum, &mut || true).is_some());
+        assert!(forward(SHAPE, &weights, hidden, Output::Sum, &mut || true).is_none());
+    }
+
+    #[test]
     fn stop_discards_even_a_fully_computed_batch() {
         let model = open(&artifact());
-        for at in 1..=5 {
+        let texts = ["a", "b"];
+        let total = texts.len() * (1 + SHAPE.layers) + 1;
+        for at in 1..=total {
             let mut n = 0;
-            let request = model.embed(Role::Query, &["a", "b"], || {
+            let request = model.embed(Role::Query, &texts, || {
                 n += 1;
                 n == at
             });
             assert!(matches!(request, Err(RequestError::Stopped)));
             assert_eq!(n, at);
+        }
+        let mut polls = 0;
+        let result = model
+            .embed(Role::Query, &texts, || {
+                polls += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(polls, total);
+        assert_eq!(result.rows.len(), texts.len());
+        for (&text, row) in texts.iter().zip(&result.rows) {
+            let solo = model.embed(Role::Query, &[text], || false).unwrap();
+            assert_eq!(bits(&row.vector), bits(&solo.rows[0].vector));
         }
     }
 }
