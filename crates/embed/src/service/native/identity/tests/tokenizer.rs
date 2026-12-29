@@ -220,6 +220,37 @@ fn bpe_version_and_ignore_merges_change_embedding_identity() {
     assert_ne!(actual_id(&current), actual_id(&disabled));
 }
 
+#[test]
+fn hash_led_merges_change_the_identity_and_other_merges_files_keep_theirs() {
+    // Digests recorded while `merges.txt` pairs starting with `#` were still skipped as comments.
+    for (merges, before, changed) in [
+        (
+            "#version: 0.2\n! !\n",
+            "731c433380aabec980af9fe40056a66c6f0881525f451494ea7b3b1d74953185",
+            false,
+        ),
+        (
+            "#version: 0.2\n# #\n! !\n",
+            "c327a63e49d369e42a3bedff063f816a9dab972ae9456a7c34860e975fb23436",
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        Inputs::new(false, 0).write(dir.path());
+        std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
+        std::fs::write(
+            dir.path().join("vocab.json"),
+            r###"{"[PAD]":0,"[UNK]":1,"#":2,"##":3,"!":4,"!!":5}"###,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("merges.txt"), merges).unwrap();
+        let model = BertModel::from_directory_with_report(dir.path()).unwrap();
+        let id = actual_id(&descriptor(&model, IdentityMode::Full).unwrap());
+        let before = format!("lattice-embedding-space:v1:full:sha256:{before}");
+        assert_eq!(id != before, changed, "{merges:?}: {id}");
+    }
+}
+
 #[tokio::test]
 async fn nonempty_tokenizer_maps_bind_each_indexed_effective_setting() {
     let cases = [

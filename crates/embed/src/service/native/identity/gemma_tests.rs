@@ -27,6 +27,32 @@ async fn embed(service: &NativeEmbeddingService, role: EmbeddingRole) -> Identif
 }
 
 #[tokio::test]
+async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    fixture::write_checkpoint(dir.path());
+    let fresh = || service(dir.path(), Some(32), IdentityMode::Full);
+    let ordinary = embed(&fresh(), EmbeddingRole::Generic).await;
+    let ordered = fresh().load_with_ordered_l2().await.unwrap();
+    let changed = embed(&ordered, EmbeddingRole::Generic).await;
+    assert!(matches!(
+        ordinary.identity,
+        EmbeddingSpaceIdentity::Known(_)
+    ));
+    assert!(matches!(changed.identity, EmbeddingSpaceIdentity::Known(_)));
+    assert!(!ordinary.identity.known_match(&changed.identity));
+    assert_eq!(changed.embeddings[0].len(), 32);
+    let LoadedModel::EmbeddingGemma2 { model, .. } = ordered.ensure_model().await.unwrap() else {
+        panic!("Gemma load arm required")
+    };
+    assert_eq!(
+        model.normalization().policy_name(true),
+        "l2-ordered-f64-v1-after-prefix-dimension"
+    );
+}
+
+#[tokio::test]
 async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path());

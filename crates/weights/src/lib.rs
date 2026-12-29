@@ -14,6 +14,9 @@ pub mod aligned_f32;
 pub mod bounded_config;
 pub mod bounded_read;
 pub mod consumed;
+/// **Unstable**: conversion of a checkpoint into one file per tensor, shared by the model crates.
+#[doc(hidden)]
+pub mod converted;
 pub mod f16_encode;
 pub mod f16_weights;
 pub mod f32_weights;
@@ -41,6 +44,9 @@ pub mod q3_weights;
 pub mod q4_weights;
 pub mod q8_weights;
 pub mod safetensors_layout;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod snapshot;
+pub mod u8_blocks;
 
 // Re-export from f32_weights (the primary/base weight types)
 pub use self::f32_weights::*;
@@ -88,6 +94,32 @@ pub mod __internal {
         name: &str,
     ) -> Result<&'a [u8], InferenceError> {
         file.bf16_payload(name)
+    }
+
+    pub use crate::f32_weights::mapped_bf16::MappedBf16;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub use crate::snapshot::{Pin, Snapshot, SnapshotRoot};
+
+    /// Parse the pinned file `name` from a mapping of its private copy.
+    ///
+    /// The copy stays until the parsed file and every matrix held in its mapping are dropped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn safetensors_from_snapshot(
+        snapshot: Snapshot,
+        name: &str,
+    ) -> Result<SafetensorsFile, InferenceError> {
+        SafetensorsFile::from_snapshot(snapshot, name)
+    }
+
+    /// Hold a BF16 matrix in the file's mapping, without widening or copying it.
+    ///
+    /// Only a file parsed from a private copy (`safetensors_from_snapshot`) is accepted.
+    pub fn safetensors_mapped_bf16(
+        file: &SafetensorsFile,
+        name: &str,
+        shape: [usize; 2],
+    ) -> Result<MappedBf16, InferenceError> {
+        file.mapped_bf16(name, shape)
     }
 
     /// Count tensors currently holding a cached f32 conversion.

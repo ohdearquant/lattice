@@ -1,10 +1,13 @@
 pub(super) use crate::reference_scoring_fixture::{option_scoring_fixture, tiny_hybrid_fixture};
 mod checkpoint_refusals;
 mod chunked_prefill;
+mod command_failures;
 mod cross_turn_kv_cache;
 mod decode_attention;
 mod dispatch;
+mod embedding_upload;
 mod first_model_shape;
+mod gdn_chunk_kernels;
 mod gdn_chunked_scan;
 mod grammar;
 mod layers;
@@ -17,13 +20,17 @@ mod mtp_hidden_tap;
 mod mtp_verify;
 mod mtp_weight_load;
 mod multimodal_vision;
+mod owned_upload;
 mod path_proof_bytes;
 mod perplexity;
 mod pooled_embeddings;
+mod prefill_attention;
 mod prefix_cache_disposition;
 mod prefix_cache_route;
 mod prefix_cache_slots;
+mod prompt_checkpoints;
 mod q3;
+mod q4_short_tiles;
 mod q4_signed_scale;
 mod q8_nan_guard;
 mod q8_tensorops;
@@ -797,6 +804,20 @@ fn assert_forward_rows_close(label: &str, left: &[f32], right: &[f32]) {
     assert!(max_abs_diff < 1e-4, "{label}: max_abs_diff={max_abs_diff}");
 }
 
+fn snapshot_initialized_bytes(buf: &Buffer, len: usize) -> Vec<u8> {
+    assert!(len as u64 <= buf.length());
+    // SAFETY: Tests pass initialized shared buffers before submission or after
+    // wait_until_completed, with no CPU or GPU writes during the copy.
+    unsafe {
+        let ptr = buf.contents() as *const u8;
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    }
+}
+
+fn snapshot_shared_bytes(buf: &Buffer) -> Vec<u8> {
+    snapshot_initialized_bytes(buf, buf.length() as usize)
+}
+
 /// Byte-for-byte snapshot of every KV buffer (K and V, every layer),
 /// including unwritten rows beyond `seq_len`. Used to prove a rejected
 /// call performed no GPU write anywhere in the cache, not just that
@@ -808,15 +829,7 @@ fn snapshot_kv_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
         .k_bufs
         .iter()
         .chain(state.session.kv_cache.v_bufs.iter())
-        .map(|buf| {
-            // SAFETY: StorageModeShared, no command buffer in flight
-            // between test calls (each forward_*_with_hidden call
-            // `wait_until_completed`s before returning).
-            unsafe {
-                let ptr = buf.contents() as *const u8;
-                std::slice::from_raw_parts(ptr, buf.length() as usize).to_vec()
-            }
-        })
+        .map(snapshot_shared_bytes)
         .collect()
 }
 
@@ -968,7 +981,7 @@ fn f32_bits(values: &[f32]) -> Vec<u32> {
 }
 
 /// Single full-attention MoE layer — batched prefill does not support MoE
-/// (`assert_batched_prefill_dense_only`), so this is the minimal fixture for
+/// (`assert_dense_prefill_chunk`), so this is the minimal fixture for
 /// exercising the up-front rejection path before any state mutation.
 fn tiny_moe_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::model::qwen35::{MoeLayerWeights, MoeRouter, RoutedExperts, SharedExpert};
@@ -1073,7 +1086,6 @@ fn tiny_moe_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     (cfg, weights)
 }
 
-#[cfg(feature = "bench-internals")]
 fn tiny_chunked_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::attention::gdn::GatedDeltaNetWeights;
 
@@ -1543,5 +1555,45 @@ fn single_char_grammar_cfg(gbnf: &str, max_new_tokens: usize) -> crate::generati
         config.reasoning_budget = None;
         config.logprobs = None;
         config
+    }
+}
+
+#[test]
+fn attention_scratch_reuses_the_two_mlp_buffers() {
+    let Some(device) = Device::system_default() else {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    };
+    let _gpu = gpu_test_lock();
+    let small = Qwen35Config::qwen35_0_8b();
+    let wide = Qwen35Config::qwen35_2b();
+    // Widths are in floats per allocation, including the second decode row at bp=1.
+    for (cfg, bp, floats, borrowed) in [
+        (&small, 1, [7168u64, 3584, 2048], [0usize, 1]),
+        (&small, 2, [12288, 7168, 7168], [1, 2]),
+        (&wide, 2, [12288, 12288, 4096], [0, 1]),
+    ] {
+        let a = MetalQwen35Activations::new(&device, cfg, bp, bp);
+        let views = [&a.q, &a.gate_z, &a.q_separated];
+        assert_eq!(views.map(|b| b.length() / 4), floats);
+        let ids = views.map(|b| b.contents());
+        assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
+        assert_eq!(a.gdn_qkv.contents(), ids[0]);
+        assert_eq!(a.attn_out.contents(), ids[0]);
+        assert_eq!(a.gdn_z.contents(), ids[1]);
+        assert_eq!(
+            [a.gate.contents(), a.up.contents()],
+            borrowed.map(|i| ids[i])
+        );
+    }
+    for inter in [64, 1023, 1024, 1025, 3584, 6144] {
+        let mut cfg = small.clone();
+        cfg.intermediate_size = inter;
+        let a = MetalQwen35Activations::new(&device, &cfg, 1, 1);
+        assert_eq!(a.up.length(), (4 * inter) as u64);
+        assert_eq!(a.ffn_out.contents() == a.up.contents(), inter >= 1024);
+        assert!(a.ffn_out.length() >= 4096);
+        assert_ne!(a.attn_out.contents(), a.ffn_out.contents());
+        assert_ne!(a.gate.contents(), a.ffn_out.contents());
     }
 }

@@ -14,13 +14,13 @@ use std::path::Path;
 
 const ALPHA_TOLERANCE: f32 = 1e-4;
 
+/// A file and its declared scale must agree within the absolute alpha tolerance.
+pub(crate) fn alpha_matches(actual: f32, expected: f32) -> bool {
+    actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= ALPHA_TOLERANCE
+}
+
 fn validate_manifest_alpha(adapter_alpha: f32, entry: &ManifestEntry) -> Result<()> {
-    let difference = (adapter_alpha - entry.alpha).abs();
-    if !adapter_alpha.is_finite()
-        || !entry.alpha.is_finite()
-        || !difference.is_finite()
-        || difference > ALPHA_TOLERANCE
-    {
+    if !alpha_matches(adapter_alpha, entry.alpha) {
         return Err(TuneError::Validation(format!(
             "alpha mismatch for '{}': manifest says {}, file has {}",
             entry.id, entry.alpha, adapter_alpha

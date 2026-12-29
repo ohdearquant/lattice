@@ -68,23 +68,34 @@ fn plan_memory_capped_by_max_position_embeddings() {
 // ---- effective_max_position_embeddings (Medium-2 fix) -----------
 
 #[test]
-fn effective_max_position_embeddings_caps_metal_placement_at_runtime_limit() {
+fn effective_max_position_embeddings_plans_the_window_metal_would_allocate() {
     // Qwen3.6-27B's real max_position_embeddings (131072) far
-    // exceeds MetalChatBackend's actual 4096-token runtime cap --
+    // exceeds the 4096-token window Metal allocates by default --
     // doctor must not report a feasible context the binary would
     // refuse to serve.
-    assert_eq!(
-        effective_max_position_embeddings(Placement::Metal, 131_072),
-        METAL_RUNTIME_MAX_CACHE_LEN
-    );
+    for (requested, model, expected) in [
+        (None, 131_072, METAL_DEFAULT_CONTEXT),
+        (Some(1), 131_072, 1),
+        (Some(1024), 131_072, 1024),
+        (Some(1024), 2048, 1024),
+        (Some(4097), 131_072, 4097),
+        (Some(16_384), 131_072, 16_384),
+        (Some(16_384), 8192, 8192),
+    ] {
+        assert_eq!(
+            effective_max_position_embeddings(Placement::Metal, model, requested),
+            expected,
+            "{requested:?} of {model}"
+        );
+    }
 }
 
 #[test]
 fn effective_max_position_embeddings_leaves_smaller_model_ceiling_untouched() {
-    // A model whose own ceiling is already below the runtime cap
+    // A model whose own ceiling is already below the default window
     // must not be inflated up to it.
     assert_eq!(
-        effective_max_position_embeddings(Placement::Metal, 2048),
+        effective_max_position_embeddings(Placement::Metal, 2048, None),
         2048
     );
 }
@@ -93,7 +104,7 @@ fn effective_max_position_embeddings_leaves_smaller_model_ceiling_untouched() {
 fn effective_max_position_embeddings_does_not_cap_cpu_placement() {
     // The CPU/safetensors path has no equivalent runtime cache cap.
     assert_eq!(
-        effective_max_position_embeddings(Placement::Cpu, 131_072),
+        effective_max_position_embeddings(Placement::Cpu, 131_072, Some(1024)),
         131_072
     );
 }
@@ -111,12 +122,20 @@ fn plan_memory_weight_bytes_exceeding_available_yields_zero_context() {
 fn plan_memory_kv_bytes_per_token_matches_qwen35_0_8b_doc_identity() {
     // Cross-check against `Qwen35Config::kv_bytes_per_token`'s own
     // doc-comment worked example: 6 full-attention layers * 2 (K+V)
-    // * 512 full_kv_dim * 2 bytes (f16) = 12_288 bytes/token.
+    // * 512 full_kv_dim * 2 bytes (f16) = 12_288 bytes/token. Only Metal
+    // with `LATTICE_KV_F16` stores f16; every other case is f32, 24_576.
     let cfg = Qwen35Config::qwen35_0_8b();
     assert_eq!(cfg.num_full_attention_layers(), 6);
     assert_eq!(cfg.full_kv_dim(), 512);
-    assert_eq!(cfg.kv_bytes_per_token(2), 12_288);
-    assert_eq!(cfg.kv_bytes_per_token(4), 24_576);
+    let bytes = |backend, flag| cfg.kv_bytes_per_token(kv_cache_dtype_bytes(backend, flag));
+    for flag in [None, Some("0"), Some("false"), Some("TRUE"), Some("")] {
+        assert_eq!(bytes(Placement::Metal, flag), 24_576);
+        assert_eq!(bytes(Placement::Cpu, flag), 24_576);
+    }
+    for flag in [Some("1"), Some("true")] {
+        assert_eq!(bytes(Placement::Metal, flag), 12_288);
+        assert_eq!(bytes(Placement::Cpu, flag), 24_576);
+    }
 }
 
 // ---- safetensors header parsing ---------------------------------
@@ -1892,6 +1911,7 @@ fn build_report_happy_path_is_ready() {
     write_complete_safetensors_fixture(&dir, &cfg);
 
     let report = build_report(&dir, None, Some(4096), Some(1u64 << 40)).unwrap();
+    assert!(build_report(&dir, None, Some(0), Some(1u64 << 40)).is_ok());
     assert!(
         report.is_ready(),
         "blocking reasons: {:?}",
@@ -1974,13 +1994,9 @@ fn build_report_zero_feasible_context_fails_without_explicit_context() {
     let cfg = Qwen35Config::qwen35_0_8b();
     write_complete_safetensors_fixture(&dir, &cfg);
     let weight_bytes = required_tensor_fixture(&cfg).len() as u64 * 64;
-    let kv_bytes_per_token = cfg.kv_bytes_per_token(kv_cache_dtype_bytes()) as u64;
-    assert!(
-        kv_bytes_per_token > 1,
-        "fixture assumption: at least 2 bytes/token of KV cache"
-    );
-
-    let report = build_report(&dir, None, None, Some(weight_bytes + 1)).unwrap();
+    // One byte short of a CPU token, even when Metal would fit one.
+    let report = build_report(&dir, None, None, Some(weight_bytes + 24_575)).unwrap();
+    assert_eq!(report.kv_bytes_per_token, 24_576);
     assert_eq!(report.max_context_len, Some(0));
     assert!(!report.is_ready());
     assert_eq!(report.requested_context, None);
@@ -1992,6 +2008,9 @@ fn build_report_zero_feasible_context_fails_without_explicit_context() {
         "blocking reasons: {:?}",
         report.blocking_reasons
     );
+    let exact = build_report(&dir, None, Some(1), Some(weight_bytes + 24_576)).unwrap();
+    assert_eq!(exact.max_context_len, Some(1));
+    assert_eq!(exact.requested_fits, Some(true));
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -2200,6 +2219,40 @@ fn build_report_q4_missing_config_json_is_hard_error() {
     fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn build_report_q4_plans_a_requested_window_above_the_default() {
+    let dir = tempdir("report-q4-window");
+    let cfg = Qwen35Config::qwen35_0_8b();
+    write_expanded_q4_fixture(&dir, &cfg);
+    assert_eq!(
+        build_report(&dir, None, Some(0), Some(1u64 << 40)).unwrap_err(),
+        "--context must be positive for Q4 on Metal"
+    );
+    let limit = cfg.max_position_embeddings;
+    assert!(limit > 16_384);
+    for (requested, context, fits) in [
+        (None, METAL_DEFAULT_CONTEXT, None),
+        (Some(1024), 1024, Some(true)),
+        (Some(4096), METAL_DEFAULT_CONTEXT, Some(true)),
+        (Some(16_384), 16_384, Some(true)),
+        (Some(limit + 1), limit, Some(false)),
+    ] {
+        let report = build_report(&dir, None, requested, Some(1u64 << 40)).unwrap();
+        assert_eq!(report.placement, Placement::Metal);
+        assert_eq!(report.metal_context, Some(context), "{requested:?}");
+        assert_eq!(report.max_context_len, Some(context), "{requested:?}");
+        assert_eq!(report.requested_fits, fits, "{requested:?}");
+        let text = report.to_string();
+        assert!(text.contains(&format!(": {context} tokens, allocated at load")));
+        let size = human_bytes(report.kv_bytes_per_token * context as u64);
+        assert!(text.contains(&format!("at {context} tokens ~= {size}")));
+    }
+    // 1 GiB does not hold the KV of the whole model window.
+    let report = build_report(&dir, None, Some(limit), Some(1 << 30)).unwrap();
+    assert_eq!(report.requested_fits, Some(false));
+    fs::remove_dir_all(&dir).ok();
+}
+
 // ---- DoctorReport Display: MTP disclosure --------------------------
 
 fn minimal_doctor_report(has_mtp_tensors: bool) -> DoctorReport {
@@ -2217,7 +2270,7 @@ fn minimal_doctor_report(has_mtp_tensors: bool) -> DoctorReport {
         weight_bytes: 100,
         kv_bytes_per_token: 100,
         max_position_embeddings: 4096,
-        metal_runtime_cache_cap: Some(METAL_RUNTIME_MAX_CACHE_LEN),
+        metal_context: Some(METAL_DEFAULT_CONTEXT),
         available_memory_bytes: Some(1u64 << 40),
         max_context_len: Some(4096),
         requested_context: None,

@@ -6,6 +6,11 @@
 //!   cargo build --release --locked -p lattice-inference --example load_rss
 //!   /usr/bin/time -l target/release/examples/load_rss <model-dir> [f32|bf16] [rounds] [dump-file]
 //!
+//! For CPU retention, use `load_rss --model-dir PATH --tokens 1024` or replace 1024 with 2048.
+//! This runs an uncached f32 encode at that length, then at 16 tokens. Each row
+//! reports encode time after token-count validation, live RSS and the SHA-256
+//! of the little-endian f32 values.
+//!
 //! `/usr/bin/time -l` adds the process peaks (maximum resident set size, peak memory
 //! footprint) to the samples this example prints. The second argument picks the CPU weight
 //! store, `f32` by default. With `rounds` above zero, each round encodes every text in `TEXTS`
@@ -17,7 +22,8 @@
 //! needs `LATTICE_NO_GPU=1` for it.
 
 use lattice_inference::QwenModel;
-use lattice_model_qwen3_embedding::CpuWeightStore;
+use lattice_model_qwen3_embedding::{CpuWeightStore, QwenEmbeddingBackend};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
@@ -49,11 +55,68 @@ fn rss_bytes() -> u64 {
     kib * 1024
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let dir = args
+fn retention(model: &QwenModel, long: usize, loaded: u64) {
+    assert!(!model.has_gpu(), "retention requires a CPU model");
+    let results = [long, 16].map(|n| {
+        // Each " a" is one token for Qwen3. Reserve one position for EOS.
+        let text = " a".repeat(n - 1);
+        let counts = model.embedding_token_counts(&text);
+        assert_eq!((counts.before_truncation, counts.embedded), (n, n));
+
+        let start = Instant::now();
+        let (row, backend) = model
+            .encode_identified_uncached(&text)
+            .expect("encode failed");
+        let ns = start.elapsed().as_nanos();
+        let rss = rss_bytes();
+        assert_eq!(backend, QwenEmbeddingBackend::Cpu);
+        assert_eq!(row.len(), model.dimensions());
+        assert!(!row.is_empty() && row.iter().all(|x| x.is_finite()));
+        (n, ns, rss, row)
+    });
+
+    // Formatting and hashing must not affect either RSS sample.
+    for (tokens, ns, rss, row) in results {
+        let mut hash = Sha256::new();
+        for value in &row {
+            hash.update(value.to_le_bytes());
+        }
+        println!(
+            "RETENTION tokens={tokens} ns={ns} after_load_bytes={loaded} after_encode_bytes={rss} \
+             dims={} sha256={:x}",
+            row.len(),
+            hash.finalize()
+        );
+    }
+}
+
+fn input(args: &mut impl Iterator<Item = String>) -> (String, Option<usize>) {
+    let first = args
         .next()
         .expect("usage: load_rss <model-dir> [f32|bf16] [rounds] [dump-file]");
+    if !matches!(first.as_str(), "--tokens" | "--model-dir") {
+        return (first, None);
+    }
+    const USAGE: &str = "usage: load_rss --model-dir PATH --tokens 1024|2048";
+    let [first_value, flag, second_value]: [_; 3] =
+        std::array::from_fn(|_| args.next().expect(USAGE));
+    let (dir, count) = match (first.as_str(), flag.as_str()) {
+        ("--model-dir", "--tokens") => (first_value, second_value),
+        ("--tokens", "--model-dir") => (second_value, first_value),
+        _ => panic!("{USAGE}"),
+    };
+    assert!(!dir.is_empty() && args.next().is_none(), "{USAGE}");
+    let tokens = match count.as_str() {
+        "1024" => 1024,
+        "2048" => 2048,
+        _ => panic!("{USAGE}"),
+    };
+    (dir, Some(tokens))
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let (dir, tokens) = input(&mut args);
     let store = match args.next().as_deref() {
         None | Some("f32") => CpuWeightStore::F32,
         Some("bf16") => CpuWeightStore::Bf16,
@@ -74,6 +137,10 @@ fn main() {
         .expect("load failed");
     let load_ms = t0.elapsed().as_millis();
     let loaded = rss_bytes();
+    if let Some(long) = tokens {
+        retention(&model, long, loaded);
+        return;
+    }
     let embedding = model
         .encode("The quick brown fox jumps over the lazy dog.")
         .expect("encode failed");
@@ -122,4 +189,21 @@ fn main() {
         file.flush().expect("flush dump file");
         println!("DUMP store={store} texts={} path={path}", TEXTS.len());
     }
+}
+
+#[test]
+fn named_input_accepts_both_orders_and_leaves_positional_options_alone() {
+    for (flags, tokens) in [
+        (["--tokens", "1024", "--model-dir", "model path"], 1024),
+        (["--model-dir", "model path", "--tokens", "2048"], 2048),
+    ] {
+        let mut args = flags.into_iter().map(str::to_owned);
+        assert_eq!(input(&mut args), ("model path".to_owned(), Some(tokens)));
+        assert!(args.next().is_none());
+    }
+    let mut args = ["model path", "bf16", "3", "dump"]
+        .into_iter()
+        .map(str::to_owned);
+    assert_eq!(input(&mut args), ("model path".to_owned(), None));
+    assert!(args.eq(["bf16", "3", "dump"]));
 }

@@ -26,6 +26,7 @@ fn from_codec(e: LoraError) -> TuneError {
 /// Parse raw PEFT or MLX safetensors bytes into a complete LoRA adapter.
 /// The caller supplies file-path and integrity context when needed.
 /// See [`docs/lora-io.md`](../../docs/lora-io.md#load_peft_safetensors_bytes) for parsing invariants.
+#[cfg(any(feature = "serde", test))]
 pub(crate) fn load_peft_safetensors_bytes(bytes: &[u8]) -> Result<LoraAdapter, TuneError> {
     let decoded = codec::decode_peft_safetensors(bytes).map_err(from_codec)?;
     adapter_from_decoded(decoded)
@@ -49,6 +50,7 @@ fn adapter_from_decoded(decoded: codec::DecodedAdapter) -> Result<LoraAdapter, T
 /// Returns `None` if the bytes cannot be parsed, the header has no metadata,
 /// or the `adapter_id` key is absent. Used by the manifest loader to enforce
 /// the id consistency check (loader check 10).
+#[cfg(feature = "serde")]
 pub(crate) fn read_peft_header_adapter_id(data: &[u8]) -> Option<String> {
     codec::read_header_metadata_value(data, "adapter_id")
 }

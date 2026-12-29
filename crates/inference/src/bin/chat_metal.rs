@@ -11,8 +11,11 @@
 //! # Usage — JSON serve mode (used by Lattice Studio; one process per model, keeps model warm)
 //!
 //! ```
-//! chat_metal --model ~/.lattice/models/qwen3.5-0.8b --json --serve
+//! chat_metal --model ~/.lattice/models/qwen3.5-0.8b --json --serve --max-context 16384
 //! ```
+//!
+//! `--max-context N` sets the window for prompt and generation together in all modes.
+//! The default is 4096. The model's position limit caps both values.
 //!
 //! Reads newline-delimited JSON request objects from stdin:
 //! `{"prompt":"<chatml>","max_tokens":64,"temperature":0.7,"top_k":50,"top_p":0.9,"repetition_penalty":1.1,"seed":42}`
@@ -65,6 +68,37 @@ fn parse_arg(args: &[String], flag: &str) -> Option<String> {
 
 fn parse_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn parse_max_context(args: &[String]) -> Result<Option<usize>, &'static str> {
+    const INVALID: &str = "--max-context requires a positive integer";
+    let mut words = args.iter().map(String::as_str);
+    let mut limit = None;
+    while let Some(arg) = words.next() {
+        let raw = match arg {
+            // A literal prompt or file name can itself look like an option.
+            "--prompt" | "--model" | "--model-dir" | "--lora" | "--tokenizer"
+            | "--tokenizer-dir" => {
+                words.next();
+                continue;
+            }
+            "--max-context" => words.next().ok_or(INVALID)?,
+            _ => match arg.strip_prefix("--max-context=") {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        if limit.is_some() {
+            return Err("--max-context may only be given once");
+        }
+        limit = Some(
+            raw.parse::<std::num::NonZeroUsize>()
+                .map_err(|_| INVALID)?
+                .get(),
+        );
+    }
+    Ok(limit)
 }
 
 /// Escape a string as a JSON string literal (surrounding double quotes included).
@@ -358,6 +392,7 @@ fn parse_serve_request_line(
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use lattice_arch::qwen35_config::METAL_DEFAULT_CONTEXT as DEFAULT_WINDOW;
     use lattice_inference::GenerateConfig;
     use lattice_inference::forward::metal_qwen35::{ChatMessage, MetalQwen35State};
     use lattice_inference::kv_cache::CrossTurnSlotId;
@@ -367,10 +402,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_inference::tokenizer::bpe::BpeTokenizer;
     use std::io::Write;
 
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
 
     // ── Arg parsing ──────────────────────────────────────────────────────────
 
+    let max_context = parse_max_context(&args)?;
     let emit_json = parse_flag(&args, "--json");
     let serve_mode = parse_flag(&args, "--serve");
 
@@ -438,7 +474,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // ── Detect model format ──────────────────────────────────────────────────
 
     let dir = model_dir.as_path();
-
     let format = model_format::detect_format(dir);
 
     // Tokenizer lives alongside the model; for Q4 models --tokenizer-dir or env var override.
@@ -448,13 +483,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| dir.to_string_lossy().into());
     let tokenizer_dir = std::path::Path::new(&tokenizer_dir_str);
 
-    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_dir.join("tokenizer.json"))
-        .map_err(|e| {
-            format!(
-                "failed to load tokenizer from {}: {e}",
-                tokenizer_dir.display()
-            )
-        })?;
+    let tokenizer_path = tokenizer_dir.join("tokenizer.json");
+    let base_tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path).map_err(|e| {
+        format!(
+            "failed to load tokenizer from {}: {e}",
+            tokenizer_dir.display()
+        )
+    })?;
+    let for_config = |cfg: &Qwen35Config| {
+        base_tokenizer.into_context_window(cfg.max_position_embeddings, max_context, DEFAULT_WINDOW)
+    };
+    let tokenizer;
 
     // ── Load model ───────────────────────────────────────────────────────────
 
@@ -467,17 +506,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "[chat_metal] Detected Q4 model directory: {}",
                 dir.display()
             );
-            let cfg = Qwen35Config::from_model_dir(dir)
+            let mut cfg = Qwen35Config::from_model_dir(dir)
                 .map_err(|e| format!("failed to load config.json: {e}"))?;
+            // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+            if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+                cfg.mtp_num_hidden_layers = 0;
+            }
+            tokenizer = for_config(&cfg);
             eprintln!("[chat_metal] Loading Q4 model...");
             let t0 = std::time::Instant::now();
-            metal = MetalQwen35State::from_q4_dir(
-                dir,
-                &tokenizer_dir.join("tokenizer.json"),
-                &cfg,
-                4096,
-            )
-            .map_err(|e| format!("failed to initialize Metal from Q4 dir: {e}"))?;
+            metal =
+                MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, tokenizer.max_seq_len())
+                    .map_err(|e| format!("failed to initialize Metal from Q4 dir: {e}"))?;
             eprintln!(
                 "[chat_metal] Q4 model loaded in {:.1}s",
                 t0.elapsed().as_secs_f64()
@@ -487,20 +527,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ModelFormat::Safetensors => {
             eprintln!("[chat_metal] Loading bf16 model from {}...", dir.display());
             let t0 = std::time::Instant::now();
-            let model = Qwen35Model::from_safetensors(dir)
+            let mut checkpoint = Qwen35Model::stage_for_metal(dir, None)
                 .map_err(|e| format!("failed to load model: {e}"))?;
-            let cfg = model.config().clone();
-            eprintln!(
-                "[chat_metal] Model loaded in {:.1}s",
-                t0.elapsed().as_secs_f64()
-            );
-            eprintln!("[chat_metal] Initializing Metal GPU...");
-            let t1 = std::time::Instant::now();
-            metal = MetalQwen35State::new(model.weights(), &cfg, 4096)
+            tokenizer = for_config(checkpoint.config());
+            metal = MetalQwen35State::from_staged_model(&mut checkpoint, tokenizer.max_seq_len())
                 .map_err(|e| format!("failed to init Metal: {e}"))?;
             eprintln!(
-                "[chat_metal] Metal ready in {:.1}s",
-                t1.elapsed().as_secs_f64()
+                "[chat_metal] bf16 model loaded in {:.1}s",
+                t0.elapsed().as_secs_f64()
             );
             model_format_label = "bf16";
         }
@@ -514,6 +548,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(model_format::unloadable_format_message(dir).into());
         }
     }
+    eprintln!("[chat_metal] context={}", metal.max_context());
 
     // ── Load LoRA adapter (if requested) ────────────────────────────────────
 
@@ -768,6 +803,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_context_accepts_one_positive_limit_and_ignores_prompt_text() {
+        let parse = |words: &[&str]| {
+            parse_max_context(&words.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&["--json", "--serve"]), Ok(None));
+        assert_eq!(parse(&["--prompt", "--max-context=2"]), Ok(None));
+        assert_eq!(
+            parse(&["--prompt", "--max-context", "--max-context", "16384"]),
+            Ok(Some(16_384))
+        );
+        assert_eq!(parse(&["--max-context=32", "--json"]), Ok(Some(32)));
+        for args in [
+            &["--max-context"][..],
+            &["--max-context="],
+            &["--max-context", "0"],
+            &["--max-context", "-1"],
+            &["--max-context", "--json"],
+            &["--max-context", "18446744073709551616"],
+            &["--max-context=4", "--max-context", "8"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
 
     fn write_lora_safetensors(path: &std::path::Path, tensors: &[(&str, Vec<usize>)]) {
         let mut header = serde_json::Map::new();

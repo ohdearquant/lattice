@@ -303,16 +303,11 @@ impl GuardPopulation {
                 body,
                 found: Vec::new(),
                 error: None,
-                shadows: BTreeSet::new(),
+                shadows: function.parameter_names.clone(),
                 local_aliases: BTreeMap::new(),
                 local_globs: Vec::new(),
                 global_census: only_caller.is_none(),
             };
-            for input in &function.inputs {
-                if let syn::FnArg::Typed(argument) = input {
-                    collect_patterns(&argument.pat, &mut collector.shadows);
-                }
-            }
             collector.visit_block(&block);
             if let Some(error) = collector.error {
                 return Err(format!("callee {callee_id}: {error}"));

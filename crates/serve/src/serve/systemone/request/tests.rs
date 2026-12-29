@@ -55,6 +55,29 @@ fn renders_a_dict_score_legend_sorted_by_float() {
 }
 
 #[test]
+fn score_legend_keys_allow_only_outer_numeric_whitespace() {
+    let render = |kind: &str, key: &str| {
+        let key = serde_json::to_string(key).expect("string key");
+        render_question(&spec(&format!(
+            r#"{{"type":"{kind}","instructions":"Rate.","criteria":{{"10":"ten",{key}:"first","2":"second"}}}}"#
+        )))
+    };
+    let spaces = " \u{85}\u{a0}\u{1680}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}".chars();
+    for ch in spaces.chain('\t'..='\r').chain('\u{2000}'..='\u{200a}') {
+        let question = render("score", &format!("{ch}2{ch}")).expect("valid score key");
+        assert_eq!(question.options, ["0: first", "1: second", "2: ten"]);
+    }
+    for ch in ('\u{1c}'..='\u{1f}').chain(['\u{200b}']) {
+        assert!(render("score", &format!("{ch}2{ch}")).is_err(), "{ch:?}");
+    }
+    assert_eq!(
+        render("score", " 2 0 ").unwrap_err().to_string(),
+        "could not convert string to float: ' 2 0 '"
+    );
+    assert_eq!(render("choice", " 2 ").unwrap().names, ["10", " 2 ", "2"]);
+}
+
+#[test]
 fn renders_a_noul_with_descriptions() {
     let question = render_question(&spec(
             r#"{"type": "noul", "instructions": "Is it?", "criteria": {"true": "it is", "false": {"why": "not"}}}"#,

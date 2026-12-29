@@ -745,80 +745,67 @@ fn expected_lora_shape_preserves_metal_in_proj_capability_filter_without_device(
 #[test]
 fn lora_prefill_matches_sequential_with_adapter() {
     let _gpu_guard = gpu_test_lock();
-    let Some(_) = metal::Device::system_default() else {
+    if !lora_batched_test_device("lora_prefill_matches_sequential_with_adapter") {
         return;
-    };
-    let (cfg, weights) = tiny_metal_qwen35_fixture();
+    }
+    let (mut cfg, weights) = tiny_metal_qwen35_fixture();
+    cfg.max_position_embeddings = 513;
     let hidden = cfg.hidden_size;
     let inter = cfg.intermediate_size;
     let rank = 4usize;
-    // Use gate+up+down together so the delta survives through silu_mul and
-    // produces observable logit change (single-module LoRA is absorbed by
-    // zero downstream weights in this fixture). Larger values (0.1, scale=10)
-    // ensure the cascaded delta is above measurement noise after 3 matmuls.
+    // The dense weights are zero, so the adapter must span all three projections.
     let make_layers = || {
-        vec![
-            LoraLayerData {
-                layer_idx: 0,
-                module: "gate_proj".into(),
-                a: vec![0.1; rank * hidden],
-                b: vec![0.1; inter * rank],
-                rank,
-                d_in: hidden,
-                d_out: inter,
-            },
-            LoraLayerData {
-                layer_idx: 0,
-                module: "up_proj".into(),
-                a: vec![0.1; rank * hidden],
-                b: vec![0.1; inter * rank],
-                rank,
-                d_in: hidden,
-                d_out: inter,
-            },
-            LoraLayerData {
-                layer_idx: 0,
-                module: "down_proj".into(),
-                a: vec![0.1; rank * inter],
-                b: vec![0.1; hidden * rank],
-                rank,
-                d_in: inter,
-                d_out: hidden,
-            },
+        [
+            ("gate_proj", hidden, inter),
+            ("up_proj", hidden, inter),
+            ("down_proj", inter, hidden),
         ]
+        .into_iter()
+        .map(|(module, d_in, d_out)| LoraLayerData {
+            layer_idx: 0,
+            module: module.into(),
+            a: vec![0.1; rank * d_in],
+            b: vec![0.1; d_out * rank],
+            rank,
+            d_in,
+            d_out,
+        })
+        .collect()
     };
+    let mut state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
+    state.load_lora_adapter(make_layers(), 10.0, None).unwrap();
+    let first = state.forward_step(42, 0);
+    let second = state.forward_step(7, 1);
+    assert_ne!(first, second, "the two tail tokens must be distinguishable");
 
-    // Sequential path with adapter
-    let mut state_seq = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
-    state_seq
-        .load_lora_adapter(make_layers(), 10.0, None)
-        .unwrap();
-    let _ = state_seq.forward_step(42, 0);
-    let logits_seq = state_seq.forward_step(7, 1);
-
-    // Batched prefill path with adapter
-    let mut state_pre = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
-    state_pre
-        .load_lora_adapter(make_layers(), 10.0, None)
-        .unwrap();
-    let logits_pre = state_pre.forward_prefill(&[42, 7]);
-
-    // 1. Batched prefill+adapter must match sequential+adapter
-    assert_eq!(logits_seq.len(), logits_pre.len());
-    let max_diff: f32 = logits_seq
-        .iter()
-        .zip(logits_pre.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_diff < 1e-5,
-        "prefill with adapter must match sequential: max_diff={max_diff}"
-    );
-
-    // Observability (adapter changes logits) is proven separately by the
-    // load_adapter_and_dispatch_lora_if_active test which verifies GPU LoRA
-    // GEMV on individual buffers. Full-forward observability requires a
-    // non-zero-weight fixture (deferred to step 5 e2e PPL validation).
+    // Zero attention makes the last token independent of position. A distinct
+    // tail exposes stale rows if the final one-token chunk is skipped.
+    let mut tail = [7; 513];
+    tail[512] = 42;
+    let row_bytes = (inter * std::mem::size_of::<f32>()) as u64;
+    for (window, gate_rows, up_rows, tokens, expected) in [
+        (1, 2, 1, &[42][..], &first),
+        (2, 2, 2, &[7, 42], &first),
+        (4, 4, 4, &[42, 7], &second),
+        (512, 512, 512, &[42; 512], &first),
+        (513, 512, 512, &tail, &first),
+    ] {
+        state.unload_lora_adapter();
+        state.session = state.engine.new_session(window).unwrap();
+        let act = &state.session.activations;
+        assert_eq!(act.gate.length(), gate_rows * row_bytes);
+        assert_eq!(act.up.length(), up_rows * row_bytes);
+        state.load_lora_adapter(make_layers(), 10.0, None).unwrap();
+        let logits = state.forward_prefill(tokens);
+        assert_eq!(logits.len(), expected.len());
+        assert!(
+            logits
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5),
+            "adapter prefill disagrees with decode at window={window}"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------

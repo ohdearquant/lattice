@@ -3,10 +3,13 @@
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use self::vision::VisionRuntime;
 use crate::serve::route::{RouteRefusal, ServedRoute, select_route, select_standalone_route};
+use crate::serve::systemone::{DeciderConfig, SystemOneError, http::DeciderServing};
 use crate::serving_embeddings::PooledEmbeddingHandle;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
 use crate::serving_host::ServingHandle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::serving_provider::MAPPED_WEIGHTS_UNSUPPORTED;
 use crate::serving_provider::{
     CheckpointEvidence, ImplicitPooledEmbeddingPlan, LatticeOpenOptions, LatticeRoutePlan,
     PooledEmbeddingLoadPlan, PooledEmbeddingProvider, RegisteredProvider, ServingEntry,
@@ -22,6 +25,8 @@ use lattice_inference::model::qwen35::Qwen35Model;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::model_format::{ModelFamily, ModelFormat};
+use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +39,8 @@ pub(crate) mod embedding;
 pub(crate) mod framed;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) mod lattice_worker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mapped;
 mod preparation;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) mod vision;
@@ -49,9 +56,70 @@ pub(in crate::serving_provider) struct QwenProvider;
 
 struct QwenLatticeRoutePlan {
     evidence: CheckpointEvidence,
+    weights: PlannedWeights,
+}
+
+/// Where `open` takes safetensors weights from.
+enum PlannedWeights {
+    /// `open` reads the checkpoint itself.
+    Checkpoint,
+    /// Preparing the decider already opened the checkpoint.
+    Prepared(cpu::PreparedLoad),
+    /// The private copy `--mapped-weights` made.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    Mapped {
+        load: cpu::PreparedLoad,
+        /// The copy's decider configuration and tokenizer, until they are served.
+        decider: Option<(DeciderConfig, BpeTokenizer)>,
+    },
 }
 
 impl LatticeRoutePlan for QwenLatticeRoutePlan {
+    fn prepare_decider(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Option<DeciderServing>, SystemOneError> {
+        if self.evidence.format != ModelFormat::Safetensors {
+            return DeciderServing::load(directory);
+        }
+        match &mut self.weights {
+            PlannedWeights::Checkpoint => {}
+            PlannedWeights::Prepared(_) => {
+                return Err(SystemOneError::Refused("decider already prepared".into()));
+            }
+            PlannedWeights::Mapped { decider, .. } => {
+                return decider
+                    .take()
+                    .map(|(config, tokenizer)| DeciderServing::with_tokenizer(config, tokenizer))
+                    .transpose();
+            }
+        }
+        DeciderServing::load_with(&self.evidence.directory, |_| {
+            let (load, tokenizer) =
+                Qwen35Model::prepare_cpu_service(self.evidence.directory.clone())?;
+            self.weights = PlannedWeights::Prepared(Box::new(load));
+            Ok(tokenizer)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn map_weights(
+        &mut self,
+        listing: &Path,
+        cache_root: &Path,
+        requested: Option<CpuWeightStore>,
+    ) -> Result<(), String> {
+        if self.evidence.format != ModelFormat::Safetensors {
+            return Err(MAPPED_WEIGHTS_UNSUPPORTED.to_owned());
+        }
+        let mapped = mapped::prepare(&self.evidence.directory, listing, cache_root, requested)?;
+        self.weights = PlannedWeights::Mapped {
+            load: mapped.load,
+            decider: mapped.decider,
+        };
+        Ok(())
+    }
+
     fn supports_reasoning_budget(&self) -> bool {
         true
     }
@@ -70,7 +138,16 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
         format!("[route] selected family=qwen35 backend={backend} format={format}")
     }
 
-    fn implicit_embeddings(&self, _model: &str) -> ImplicitPooledEmbeddingPlan {
+    fn implicit_embeddings(&self, model: &str) -> ImplicitPooledEmbeddingPlan {
+        if matches!(self.weights, PlannedWeights::Mapped { .. }) {
+            // The embedder would load the checkpoint a second time, into memory.
+            return ImplicitPooledEmbeddingPlan {
+                directory_to_try: None,
+                disabled_line: Some(format!(
+                    "Embeddings disabled ({model}): --mapped-weights maps the serving model only; name a directory with --embedding-model."
+                )),
+            };
+        }
         ImplicitPooledEmbeddingPlan {
             directory_to_try: Some(self.evidence.directory.clone()),
             disabled_line: None,
@@ -84,10 +161,25 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
     ) -> Result<ServingHandle, String> {
         match self.evidence.format {
             ModelFormat::Safetensors => {
+                let (prepared, mapped) = match self.weights {
+                    PlannedWeights::Checkpoint => (None, false),
+                    PlannedWeights::Prepared(load) => (Some(load), false),
+                    PlannedWeights::Mapped { load, .. } => (Some(load), true),
+                };
+                let selection = if mapped {
+                    (CpuWeightStore::Bf16, "from --mapped-weights")
+                } else {
+                    cpu::resolve_cpu_weight_store(
+                        &self.evidence.directory,
+                        options.cpu_weight_store,
+                        None,
+                    )?
+                };
                 let cpu = cpu::load_with_max_context(
                     &self.evidence,
                     options.max_context,
-                    options.cpu_weight_store,
+                    selection,
+                    prepared,
                 )?;
                 Ok(ServingHandle::shared_cpu(cpu, cpu_admission))
             }
@@ -135,6 +227,7 @@ impl ServingProvider for QwenProvider {
         match evidence.format {
             ModelFormat::Safetensors | ModelFormat::Q4 => Ok(Box::new(QwenLatticeRoutePlan {
                 evidence: evidence.clone(),
+                weights: PlannedWeights::Checkpoint,
             })),
             _ => Err(RouteRefusal::UnrecognizedFormat),
         }
@@ -166,17 +259,6 @@ impl ServingProvider for QwenProvider {
             directory_to_try: Some(evidence.directory.clone()),
             disabled_line: None,
         }
-    }
-
-    fn load_lattice_cpu(
-        &self,
-        evidence: &CheckpointEvidence,
-    ) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        cpu::load_with_max_context(
-            evidence,
-            None,
-            lattice_model_qwen35::model::qwen35::CpuWeightStore::F32,
-        )
     }
 
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]

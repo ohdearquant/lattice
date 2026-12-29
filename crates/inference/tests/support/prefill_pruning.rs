@@ -4,6 +4,7 @@ use syn::{Expr, Pat};
 pub(crate) struct StatePolicy {
     pruning: bool,
     pub(crate) prefill: usize,
+    pub(crate) group_probes: usize,
     pub(crate) reset: usize,
     pub(crate) step: usize,
     pub(crate) drops: usize,
@@ -23,6 +24,7 @@ impl StatePolicy {
         Self {
             pruning,
             prefill: 0,
+            group_probes: 0,
             reset: 0,
             step: 0,
             drops: 0,
@@ -66,6 +68,7 @@ fn sensitive(tokens: proc_macro2::TokenStream, pruning: bool) -> bool {
             "_gpu_lock",
             "gpu_test_lock",
             "forward_prefill",
+            "bench_prefill_groups",
             "reset_state",
         ]
     };
@@ -100,7 +103,13 @@ impl WorkPolicy for StatePolicy {
 
     fn expr_path(&mut self, path: &syn::ExprPath) {
         self.receiver_paths += usize::from(path.path.is_ident("state"));
-        self.bad |= path.path.is_ident("_gpu_lock");
+        self.bad |= path.path.is_ident("_gpu_lock")
+            || (!self.pruning
+                && path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "bench_prefill_groups"));
     }
 
     fn expr_call(&mut self, call: &syn::ExprCall) {
@@ -126,6 +135,11 @@ impl WorkPolicy for StatePolicy {
     }
 
     fn expr_method_call(&mut self, call: &syn::ExprMethodCall) {
+        if !self.pruning && call.method == "bench_prefill_groups" {
+            self.group_probes += 1;
+            self.bad |=
+                self.deferred > 0 || !call.attrs.is_empty() || !path_is(&call.receiver, &["state"]);
+        }
         if call.method == "forward_prefill"
             || call.method == "reset_state"
             || (self.pruning && call.method == "forward_step")

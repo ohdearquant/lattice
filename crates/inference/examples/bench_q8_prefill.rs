@@ -1,6 +1,11 @@
-/// Benchmark: Qwen3.5-0.8B Q8 forward_prefill latency (512-token prompt).
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+mod prefill;
+
+/// Benchmark: Qwen3.5-0.8B Q8 forward_prefill latency (512 tokens by default).
 /// Measures the gemm_q8_tiled simdgroup-matrix batch GEMM path on Q8_0 models.
 ///
+/// Set BENCH_SEQ_LEN (fallback LATTICE_SEQ_LEN) to measure different context lengths.
+/// If both are set, they must specify the same length.
 /// Usage:
 ///   LATTICE_MODEL_DIR=~/.lattice/models/qwen3.5-0.8b \
 ///   cargo run --release --example bench_q8_prefill -p lattice-inference --features "f16,metal-gpu"
@@ -37,6 +42,7 @@ fn run() {
         std::process::exit(1);
     }
 
+    let (_, prompt_ids, cache_len) = prefill::setup(dir);
     eprintln!("[bench] Loading Q8 model from {} ...", dir.display());
     let t0 = Instant::now();
     let model = Qwen35Model::from_safetensors(dir).expect("from_safetensors failed");
@@ -46,7 +52,7 @@ fn run() {
     );
 
     let t1 = Instant::now();
-    let mut state = MetalQwen35State::new(model.weights(), model.config(), 4096)
+    let mut state = MetalQwen35State::new(model.weights(), model.config(), cache_len)
         .expect("MetalQwen35State::new failed — MSL compile or weight upload error");
     eprintln!(
         "[bench] GPU state initialized in {:.1}s",
@@ -55,15 +61,8 @@ fn run() {
 
     eprintln!("[bench] gemm_q8_tiled: active on Apple7+ (M1 and up)");
 
-    // Synthetic token IDs cycling through mid-vocabulary (stable, repeatable).
-    let seq_len: usize = std::env::var("LATTICE_SEQ_LEN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(512);
-    let prompt_ids: Vec<u32> = (0u32..seq_len as u32).map(|i| 100 + (i % 1000)).collect();
-
+    let seq_len = prompt_ids.len();
     let n_warmup = 1usize;
-    let n_measure = 3usize;
 
     eprintln!("[bench] Warmup ({n_warmup} run)...");
     for _ in 0..n_warmup {
@@ -71,43 +70,18 @@ fn run() {
         let _ = state.forward_prefill(&prompt_ids);
     }
 
+    let mut samples = [0.0; 3];
+    let n_measure = samples.len();
     eprintln!("[bench] Measuring ({n_measure} runs, seq_len={seq_len})...");
-    let mut latencies_ms: Vec<f64> = Vec::with_capacity(n_measure);
-    for run in 0..n_measure {
+    for (run, sample) in samples.iter_mut().enumerate() {
         state.reset_state();
         let t = Instant::now();
         let _ = state.forward_prefill(&prompt_ids);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
-        latencies_ms.push(ms);
-        eprintln!(
-            "  run {}: {:.1} ms  ({:.1} tok/s)",
-            run + 1,
-            ms,
-            seq_len as f64 / (ms / 1000.0)
-        );
+        *sample = ms;
+        let rate = seq_len as f64 / (ms / 1000.0);
+        eprintln!("  run {}: {ms:.1} ms  ({rate:.1} tok/s)", run + 1);
     }
 
-    let mean = latencies_ms.iter().sum::<f64>() / n_measure as f64;
-    let min = latencies_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = latencies_ms
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let variance = latencies_ms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n_measure as f64;
-    let std_dev = variance.sqrt();
-
-    eprintln!("\n[bench] Results (seq_len={seq_len})");
-    eprintln!(
-        "  mean:    {mean:.1} ms  ({:.1} tok/s)",
-        seq_len as f64 / (mean / 1000.0)
-    );
-    eprintln!("  min:     {min:.1} ms");
-    eprintln!("  max:     {max:.1} ms");
-    eprintln!("  std_dev: {std_dev:.1} ms");
-
-    println!(
-        "BENCH_RESULT seq_len={seq_len} mean_ms={mean:.1} min_ms={min:.1} \
-         max_ms={max:.1} std_dev_ms={std_dev:.1} mean_toks_per_sec={:.1}",
-        seq_len as f64 / (mean / 1000.0)
-    );
+    prefill::report(seq_len, &samples);
 }

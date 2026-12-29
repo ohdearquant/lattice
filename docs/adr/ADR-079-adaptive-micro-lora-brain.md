@@ -118,11 +118,11 @@ synthesizing record; it references the seven above rather than re-opening any of
   described (GDN layers frozen, dx-only pass-through) was real on 2026-07-09 and was closed the next
   day by PR #792 `fac5fa677f`, a port of #202 through `train_core`; PR #1322 `b76c4278c0` wired it
   into `train_micro_lora` on 2026-08-06 with `crates/tune/tests/gdn_lora_wiring.rs`. No re-entry is
-  needed and the trigger below is retired. **What this means for anyone sizing an adapter:** the
-  trainer materialises GDN LoRA slots alongside GQA ones, so an adapter over a layer range is NOT
-  q_proj/v_proj-only and its size is not the GQA-only figure. Read the trainer's own startup line,
-  which names the GQA and GDN slot layers it actually materialised, rather than assuming from the
-  range.
+  needed and the trigger below is retired. **Size adapters from the emitted layer and module keys.**
+  `train_micro_lora` trains only GQA `q_proj` and `v_proj`. On eligible GDN layers,
+  `train_micro_lora_with_gdn(.., true)` trains `in_proj_qkv`, `in_proj_z` and `out_proj` (`Served`).
+  `train_micro_lora_with_gdn_modules(.., GdnModuleSelection::All)` also trains `in_proj_b` and
+  `in_proj_a`. The wiring tests in #2781 leave held-out NLL parity with MLX-LM (#884) open.
 
 - **G2 — In-process route→refit→route loop-closure. CLOSED 2026-09-12 (`7c48c8968f`).**
   `update_router` returns a fresh gate blob, and `AdapterRouter::reload` now installs one into a

@@ -224,9 +224,15 @@ UTF-8 spelling order.
 | `k.present`                           | 0   | Token ID present                                             |
 | `k.value`                             | 1   | ID only when present                                         |
 | `normalizer`                          | 3   | `nfc` only when enabled                                      |
+| `hash_merges`                         | 0   | `true` only when `merges.txt` lists a pair starting with `#` |
 | `g.count`                             | 1   | Group size                                                   |
 | `g.i.text`                            | 3   | Token spelling                                               |
 | `g.i.id`                              | 1   | Corresponding token ID                                       |
+
+`hash_merges` separates tokenizers whose `merges.txt` pairs starting with `#` were once
+skipped as comments. `program` stays `bpe-single-v3`: a new version would change the ID of
+every BPE model, while only the models with such a pair produce different token IDs.
+This loader reads `tokenizer.json`, never `merges.txt`, so the key is always absent here.
 
 For images only, prefix each suffix below with `vision.`.
 
@@ -422,12 +428,17 @@ loaded tokenizer's `embedding_settings()`, refreshed after a cap change.
 | `continuing_subword_prefix`                                                    | 3       | WordPiece continuation prefix when different from `##`                                                                                                               |
 | `add_bos`, `add_eos`                                                           | 0       | BPE or Unigram insertion flags                                                                                                                                       |
 | `ignore_merges`                                                                | 0       | BPE merge switch                                                                                                                                                     |
+| `hash_merges`                                                                  | 0       | `true` only when a BPE `merges.txt` lists a pair starting with `#`                                                                                                   |
 | `pretokenizer`, `normalizer`                                                   | 3       | BPE split program (`gpt4-regex` or `regex:` and the pattern), plus `nfc` only when active                                                                            |
 | `min_score`                                                                    | 5       | Unigram minimum score                                                                                                                                                |
 | `dummy_prefix`, `remove_extra_whitespaces`, `escape_whitespaces`               | 0       | Unigram preprocessing flags                                                                                                                                          |
 | `byte_fallback.count`, `byte_fallback.i.byte`, `byte_fallback.i.id`            | 1       | Unigram byte fallback count and populated byte-to-ID pairs in byte order                                                                                             |
 | `normalizer.kind`, `normalizer.i.kind`                                         | 3       | When a Unigram normalizer exists, `precompiled-sequence-v1` and each ordered step's `precompiled`, `replace-string` or `replace-regex`                               |
 | `normalizer.i.charsmap_sha256`, `normalizer.i.pattern`, `normalizer.i.content` | 3       | Unigram precompiled map digest or the replacement step's pattern and replacement text                                                                                |
+
+`hash_merges` separates tokenizers whose `merges.txt` pairs starting with `#` were once
+skipped as comments. `program` stays `bpe-single-v3`: a new version would change the ID of
+every BPE model, while only the models with such a pair produce different token IDs.
 
 ### E8 directory BERT text embeddings
 
@@ -587,17 +598,26 @@ pairs during rollback. Unsupported schemas and modes remain unsupported.
     133,466,304-byte `model.safetensors` per load adds about 46 ms (median 126 ms to 172 ms for
     a load plus one short embed through the `embed` CLI, 10 processes per arm in ABBA order,
     quiet host).
-  - Qwen3-Embedding-0.6B on an Apple M4 macOS host, single 1,191,586,416-byte
-    `model.safetensors`: a Full load takes a median 2,395 ms against 384 ms for explicit Header
-    (the `identity_load_time` example timing the load alone, six alternating pairs of fresh
-    processes, idle 93.0% before and 92.2% after). Five Full loads fall between 2,382 ms and
-    2,406 ms; the sixth, 3,815 ms, is the first read of the file after the build. Header loads
-    fall between 382 ms and 388 ms. Header loads this family through the plain loader, so the
-    difference covers the weight digest together with the rest of the Full load report.
-  - On aarch64 the `sha2` 0.10 crate uses its portable implementation unless its `asm` feature
-    is enabled, and this workspace does not enable it; on x86 and x86-64 it selects the SHA
-    extensions at run time when the processor has them. The Apple silicon figure therefore
-    reflects the portable implementation.
+  - The historical [M4 measurement in #3474](https://github.com/ohdearquant/lattice/pull/3474)
+    used Qwen3-Embedding-0.6B on macOS with a single 1,191,586,416-byte `model.safetensors`.
+    The `identity_load_time` example timed only the load in six alternating pairs of fresh
+    processes (idle 93.0% before and 92.2% after). Full had a median of 2,395 ms with the
+    portable `sha2` 0.10 implementation. Five loads took 2,382–2,406 ms and the first read
+    after the build took 3,815 ms. Explicit Header had a median of 384 ms (382–388 ms).
+  - [#3476](https://github.com/ohdearquant/lattice/pull/3476) switched the full-content digest
+    to `sha2` 0.11 with runtime ARMv8 SHA-2 detection. A separate M4 run on the same model
+    and file used the same example under `scripts/bench-command.sh --durable` (idle
+    98.6% before and 98.5% after). After one discarded warm-up per arm, each of six rounds
+    used four fresh processes. Odd rounds ran A Full, B Full, B Header, A Header. Even rounds
+    swapped A and B. Times below are medians in ms with the observed range in parentheses.
+
+    | Mode   |               A, `sha2` 0.10 |         B, `sha2` 0.11 |
+    | ------ | ---------------------------: | ---------------------: |
+    | Full   | 2,345.66 (2,340.12–2,354.42) | 792.84 (790.08–796.31) |
+    | Header |       383.01 (379.97–388.69) | 384.09 (381.91–387.16) |
+
+    Header uses the plain loader for this family. The difference between modes includes the
+    rest of the Full load report as well as the weight digest.
   - Not yet measured: a larger or sharded checkpoint, explicit Header for BGE-small, and other
     model families. No negligible-overhead claim is made.
 

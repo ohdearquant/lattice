@@ -4,13 +4,18 @@ use super::model::Qwen35Model;
 use super::moe::moe_ffn_step;
 use super::norm::qwen35_rms_norm;
 use super::weights::{
-    AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
+    AttentionView, AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
     FullAttentionLayerWeights,
 };
 use crate::attention::gdn::GatedDeltaNetState;
-use crate::attention::gdn_fused::gated_delta_net_step_fused;
+use crate::attention::gdn_fused::gated_delta_net_step_fused_view;
 use lattice_compute::attention::gated::apply_sigmoid_gate;
 use lattice_compute::forward::cpu::{elementwise_mul, silu_inplace};
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FORWARD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl Qwen35Model {
     /// Single-token forward pass. Writes logits into scratch.logits.
@@ -28,6 +33,8 @@ impl Qwen35Model {
         kv_cache: &mut KvCache,
         scratch: &mut ForwardScratch,
     ) {
+        #[cfg(test)]
+        FORWARD_STEPS.set(FORWARD_STEPS.get() + 1);
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
 
@@ -217,12 +224,12 @@ impl Qwen35Model {
         scratch: &mut ForwardScratch,
         hidden: usize,
     ) {
-        match attn_weights {
-            AttentionWeights::Linear(gdn_w) => {
-                gated_delta_net_step_fused(
+        match attn_weights.view() {
+            AttentionView::Linear(gdn_w) => {
+                gated_delta_net_step_fused_view(
                     &scratch.hidden[..hidden],
                     &mut gdn_states[*linear_idx],
-                    gdn_w,
+                    &gdn_w,
                     &self.config,
                     &mut scratch.gdn_scratch,
                     &mut scratch.attn_out[..hidden],
@@ -238,7 +245,7 @@ impl Qwen35Model {
                 );
                 *linear_idx += 1;
             }
-            AttentionWeights::Full(full_w) => {
+            AttentionView::Full(full_w) => {
                 scratch.attn_out[..hidden].copy_from_slice(&scratch.hidden[..hidden]);
                 self.full_attention_step_from_attn_out(
                     full_w, *full_idx, layer_i, position, kv_cache, scratch, hidden,

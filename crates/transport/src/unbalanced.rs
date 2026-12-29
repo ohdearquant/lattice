@@ -13,7 +13,7 @@ use core::mem;
 use rayon::prelude::*;
 
 use super::cost::{CostMatrix, DenseCostMatrix};
-use super::logsumexp::{OnlineLogSumExp, safe_exp, safe_ln};
+use super::logsumexp::{LOG_ZERO, OnlineLogSumExp, safe_exp, safe_ln};
 use super::math::abs;
 use super::sinkhorn::{
     ProgressObserver, ProgressState, SinkhornError, SinkhornWorkspace, compute_primal_statistics,
@@ -34,6 +34,25 @@ fn use_parallel_sinkhorn(rows: usize, cols: usize) -> bool {
         && rows.saturating_mul(cols) >= 250_000
 }
 
+#[inline]
+fn update_dual(
+    weight: f32,
+    scale: f32,
+    floor: f32,
+    normalizer: OnlineLogSumExp,
+    old: f32,
+    next: &mut f32,
+) -> f32 {
+    // KL forbids mass outside the reference support. A fixed zero has no
+    // update, and subtracting two log zeros would produce NaN.
+    if weight == 0.0 {
+        *next = LOG_ZERO;
+        return 0.0;
+    }
+    *next = scale * (safe_ln(weight, floor) - normalizer.finish());
+    abs(*next - old)
+}
+
 /// Configuration for KL-relaxed Sinkhorn.
 ///
 /// **Unstable**: unbalanced OT API is secondary to the balanced solver; tau parameters may be restructured.
@@ -52,7 +71,7 @@ pub struct UnbalancedConfig {
     pub convergence_threshold: f32,
     /// Frequency of convergence checks.
     pub check_convergence_every: usize,
-    /// Floor for log-marginal computation.
+    /// Logarithm floor for positive weights. Exact zeros keep zero mass.
     pub min_marginal: f32,
 }
 
@@ -71,6 +90,9 @@ impl Default for UnbalancedConfig {
 }
 
 /// Result of an unbalanced Sinkhorn solve.
+///
+/// Zero weights give negative-infinite log duals. Round trips through
+/// formats that cannot represent infinities, such as JSON, can lose them.
 ///
 /// **Unstable**: field set mirrors `SinkhornResult` but adds KL penalty fields; may be unified in a future refactor.
 #[derive(Debug, Clone)]
@@ -100,9 +122,9 @@ pub struct UnbalancedResult {
     pub row_kl: f32,
     /// KL divergence of column marginals from target.
     pub col_kl: f32,
-    /// Log-domain source dual variable.
+    /// Log-domain source dual variable, negative infinity at zero weight.
     pub log_u: Vec<f32>,
-    /// Log-domain target dual variable.
+    /// Log-domain target dual variable, negative infinity at zero weight.
     pub log_v: Vec<f32>,
 }
 
@@ -137,331 +159,7 @@ impl UnbalancedSinkhornSolver {
         workspace: &mut SinkhornWorkspace,
         progress: Option<&mut dyn ProgressObserver>,
     ) -> Result<UnbalancedResult, SinkhornError> {
-        self.solve_internal_par(cost, source, target, workspace, progress)
-    }
-
-    fn solve_internal_par<C>(
-        &self,
-        cost: &C,
-        source: &[f32],
-        target: &[f32],
-        workspace: &mut SinkhornWorkspace,
-        mut progress: Option<&mut dyn ProgressObserver>,
-    ) -> Result<UnbalancedResult, SinkhornError>
-    where
-        C: CostMatrix + Sync + ?Sized,
-    {
-        if self.config.epsilon <= 0.0 || !self.config.epsilon.is_finite() {
-            return Err(SinkhornError::NonPositiveEpsilon(self.config.epsilon));
-        }
-        if self.config.tau_source <= 0.0
-            || self.config.tau_target <= 0.0
-            || !self.config.tau_source.is_finite()
-            || !self.config.tau_target.is_finite()
-        {
-            return Err(SinkhornError::NonPositiveEpsilon(
-                self.config.tau_source.min(self.config.tau_target),
-            ));
-        }
-        if cost.rows() == 0 || cost.cols() == 0 {
-            return Err(SinkhornError::EmptyProblem);
-        }
-        if source.len() != cost.rows() || target.len() != cost.cols() {
-            return Err(SinkhornError::DimensionMismatch {
-                expected_rows: cost.rows(),
-                got_rows: source.len(),
-                expected_cols: cost.cols(),
-                got_cols: target.len(),
-            });
-        }
-        let mut source_sum = 0.0f32;
-        for (index, &value) in source.iter().enumerate() {
-            if !value.is_finite() || value < 0.0 {
-                return Err(SinkhornError::InvalidMarginal {
-                    axis: "source",
-                    index,
-                    value,
-                });
-            }
-            source_sum += value;
-        }
-        if source_sum <= 0.0 || !source_sum.is_finite() {
-            return Err(SinkhornError::InvalidMarginal {
-                axis: "source",
-                index: 0,
-                value: source_sum,
-            });
-        }
-        let mut target_sum = 0.0f32;
-        for (index, &value) in target.iter().enumerate() {
-            if !value.is_finite() || value < 0.0 {
-                return Err(SinkhornError::InvalidMarginal {
-                    axis: "target",
-                    index,
-                    value,
-                });
-            }
-            target_sum += value;
-        }
-        if target_sum <= 0.0 || !target_sum.is_finite() {
-            return Err(SinkhornError::InvalidMarginal {
-                axis: "target",
-                index: 0,
-                value: target_sum,
-            });
-        }
-
-        let rows = cost.rows();
-        let cols = cost.cols();
-        workspace.prepare(rows, cols, false);
-
-        let epsilon = self.config.epsilon;
-        let inv_epsilon = 1.0 / epsilon;
-        let min_marginal = self.config.min_marginal;
-        let alpha = self.config.tau_source / (self.config.tau_source + epsilon);
-        let beta = self.config.tau_target / (self.config.tau_target + epsilon);
-        let check_every = self.config.check_convergence_every.max(1);
-        let mut converged = false;
-        let mut last_error = f32::INFINITY;
-        let mut iterations = 0usize;
-        let use_par = use_parallel_sinkhorn(rows, cols);
-
-        for iteration in 0..self.config.max_iterations {
-            // Row update (log_u)
-            let mut max_du = 0.0f32;
-            #[cfg(feature = "parallel")]
-            if use_par {
-                max_du = {
-                    let log_v = workspace.log_v.as_slice();
-                    let old_log_u = workspace.log_u.as_slice();
-                    source
-                        .par_iter()
-                        .zip(workspace.next_log_u.par_iter_mut())
-                        .enumerate()
-                        .with_min_len(PARALLEL_MIN_ITEMS_PER_JOB)
-                        .map(|(row, (&src_w, next_u))| -> Result<f32, SinkhornError> {
-                            let mut acc = OnlineLogSumExp::new();
-                            #[allow(clippy::needless_range_loop)]
-                            for col in 0..cols {
-                                let cv = cost.cost(row, col);
-                                if !cv.is_finite() {
-                                    return Err(SinkhornError::NonFiniteCost {
-                                        row,
-                                        col,
-                                        value: cv,
-                                    });
-                                }
-                                acc.push(log_v[col] - cv * inv_epsilon);
-                            }
-                            let updated = alpha * (safe_ln(src_w, min_marginal) - acc.finish());
-                            let delta = abs(updated - old_log_u[row]);
-                            *next_u = updated;
-                            Ok(delta)
-                        })
-                        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?
-                };
-                #[cfg(test)]
-                parallel_feature_tests::completed_update(0);
-            }
-            if !use_par {
-                max_du = {
-                    let mut max_du = 0.0f32;
-                    for (row, (&src_w, next_u)) in source
-                        .iter()
-                        .zip(workspace.next_log_u.iter_mut())
-                        .enumerate()
-                    {
-                        let mut acc = OnlineLogSumExp::new();
-                        #[allow(clippy::needless_range_loop)]
-                        for col in 0..cols {
-                            let cost_value = cost.cost(row, col);
-                            if !cost_value.is_finite() {
-                                return Err(SinkhornError::NonFiniteCost {
-                                    row,
-                                    col,
-                                    value: cost_value,
-                                });
-                            }
-                            acc.push(workspace.log_v[col] - cost_value * inv_epsilon);
-                        }
-                        let updated = alpha * (safe_ln(src_w, min_marginal) - acc.finish());
-                        let delta = abs(updated - workspace.log_u[row]);
-                        if delta > max_du {
-                            max_du = delta;
-                        }
-                        *next_u = updated;
-                    }
-                    max_du
-                };
-                #[cfg(test)]
-                parallel_feature_tests::completed_update(2);
-            }
-            mem::swap(&mut workspace.log_u, &mut workspace.next_log_u);
-
-            // Column update (log_v)
-            let mut max_dv = 0.0f32;
-            #[cfg(feature = "parallel")]
-            if use_par {
-                max_dv = {
-                    let log_u = workspace.log_u.as_slice();
-                    let old_log_v = workspace.log_v.as_slice();
-                    workspace
-                        .next_log_v
-                        .par_chunks_mut(PARALLEL_COL_BLOCK)
-                        .enumerate()
-                        .with_min_len(PARALLEL_MIN_ITEMS_PER_JOB)
-                        .map(|(block_idx, next_block)| -> Result<f32, SinkhornError> {
-                            let mut block_max = 0.0f32;
-                            let col0 = block_idx * PARALLEL_COL_BLOCK;
-                            for (offset, next_v) in next_block.iter_mut().enumerate() {
-                                let col = col0 + offset;
-                                let mut acc = OnlineLogSumExp::new();
-                                #[allow(clippy::needless_range_loop)]
-                                for row in 0..rows {
-                                    let cv = cost.cost(row, col);
-                                    if !cv.is_finite() {
-                                        return Err(SinkhornError::NonFiniteCost {
-                                            row,
-                                            col,
-                                            value: cv,
-                                        });
-                                    }
-                                    acc.push(log_u[row] - cv * inv_epsilon);
-                                }
-                                let updated =
-                                    beta * (safe_ln(target[col], min_marginal) - acc.finish());
-                                block_max = block_max.max(abs(updated - old_log_v[col]));
-                                *next_v = updated;
-                            }
-                            Ok(block_max)
-                        })
-                        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?
-                };
-                #[cfg(test)]
-                parallel_feature_tests::completed_update(1);
-            }
-            if !use_par {
-                max_dv = {
-                    let mut max_dv = 0.0f32;
-                    for (col, (&tgt_w, next_v)) in target
-                        .iter()
-                        .zip(workspace.next_log_v.iter_mut())
-                        .enumerate()
-                    {
-                        let mut acc = OnlineLogSumExp::new();
-                        #[allow(clippy::needless_range_loop)]
-                        for row in 0..rows {
-                            let cost_value = cost.cost(row, col);
-                            if !cost_value.is_finite() {
-                                return Err(SinkhornError::NonFiniteCost {
-                                    row,
-                                    col,
-                                    value: cost_value,
-                                });
-                            }
-                            acc.push(workspace.log_u[row] - cost_value * inv_epsilon);
-                        }
-                        let updated = beta * (safe_ln(tgt_w, min_marginal) - acc.finish());
-                        let delta = abs(updated - workspace.log_v[col]);
-                        if delta > max_dv {
-                            max_dv = delta;
-                        }
-                        *next_v = updated;
-                    }
-                    max_dv
-                };
-                #[cfg(test)]
-                parallel_feature_tests::completed_update(3);
-            }
-            mem::swap(&mut workspace.log_v, &mut workspace.next_log_v);
-
-            iterations = iteration + 1;
-            if iterations.is_multiple_of(check_every) || iterations == self.config.max_iterations {
-                // WHY THIS DIFFERS FROM THE BALANCED SOLVER, deliberately.
-                // `sinkhorn.rs` converges on marginal L1 residuals and its FP-026 note
-                // records that dual-update magnitude is unsound *there*, because a
-                // balanced plan must match its marginals exactly. Under KL relaxation
-                // the marginals are intentionally not matched: the residual is nonzero
-                // at the optimum, so porting that criterion here would not be stricter,
-                // it would be meaningless. Reading these two files side by side without
-                // this note makes the divergence look like a regression of FP-026.
-                //
-                // This is still a proxy. The principled analogue is the KL-penalized
-                // objective or a primal-dual gap, and `marginal_kl_penalties` is already
-                // imported above, so the stronger criterion is in reach and simply not
-                // wired. Treat that as the open item, not the divergence itself.
-                last_error = max_du.max(max_dv);
-                if let Some(observer) = progress.as_deref_mut() {
-                    let keep_going = observer.on_progress(ProgressState {
-                        batch_index: 0,
-                        batch_len: 1,
-                        iteration: iterations,
-                        last_error,
-                        converged: last_error <= self.config.convergence_threshold,
-                        epsilon,
-                    });
-                    if !keep_going {
-                        return Err(SinkhornError::Cancelled);
-                    }
-                }
-                if last_error <= self.config.convergence_threshold {
-                    converged = true;
-                    break;
-                }
-            }
-        }
-
-        let (transport_cost, entropy, transported_mass) =
-            compute_primal_statistics(cost, epsilon, &workspace.log_u, &workspace.log_v)?;
-
-        let mut row_sums = vec![0.0f32; rows];
-        let mut col_sums = vec![0.0f32; cols];
-        for (row, (log_u_row, row_sum)) in
-            workspace.log_u.iter().zip(row_sums.iter_mut()).enumerate()
-        {
-            for (col, (log_v_col, col_sum)) in
-                workspace.log_v.iter().zip(col_sums.iter_mut()).enumerate()
-            {
-                let cost_value = cost.cost(row, col);
-                if !cost_value.is_finite() {
-                    return Err(SinkhornError::NonFiniteCost {
-                        row,
-                        col,
-                        value: cost_value,
-                    });
-                }
-                let gamma = safe_exp(*log_u_row - cost_value * inv_epsilon + *log_v_col);
-                *row_sum += gamma;
-                *col_sum += gamma;
-            }
-        }
-        let (row_kl, col_kl) = marginal_kl_penalties(
-            &row_sums,
-            &col_sums,
-            source,
-            target,
-            self.config.min_marginal,
-        );
-        let regularized_cost = transport_cost - epsilon * entropy
-            + self.config.tau_source * row_kl
-            + self.config.tau_target * col_kl;
-
-        Ok(UnbalancedResult {
-            epsilon,
-            tau_source: self.config.tau_source,
-            tau_target: self.config.tau_target,
-            iterations,
-            converged,
-            last_error,
-            transport_cost,
-            regularized_cost,
-            entropy,
-            transported_mass,
-            row_kl,
-            col_kl,
-            log_u: workspace.log_u.clone(),
-            log_v: workspace.log_v.clone(),
-        })
+        self.solve_internal(cost, source, target, workspace, progress, Some(cost))
     }
 
     /// Solve an unbalanced OT problem.
@@ -473,7 +171,22 @@ impl UnbalancedSinkhornSolver {
         source: &[f32],
         target: &[f32],
         workspace: &mut SinkhornWorkspace,
+        progress: Option<&mut dyn ProgressObserver>,
+    ) -> Result<UnbalancedResult, SinkhornError>
+    where
+        C: CostMatrix + ?Sized,
+    {
+        self.solve_internal(cost, source, target, workspace, progress, None)
+    }
+
+    fn solve_internal<C>(
+        &self,
+        cost: &C,
+        source: &[f32],
+        target: &[f32],
+        workspace: &mut SinkhornWorkspace,
         mut progress: Option<&mut dyn ProgressObserver>,
+        dense: Option<&DenseCostMatrix>,
     ) -> Result<UnbalancedResult, SinkhornError>
     where
         C: CostMatrix + ?Sized,
@@ -541,6 +254,18 @@ impl UnbalancedSinkhornSolver {
         let rows = cost.rows();
         let cols = cost.cols();
         workspace.prepare(rows, cols, false);
+        // Enforce both supports before the first normalization, even with
+        // an iteration cap of zero.
+        for (weights, duals) in [
+            (source, &mut workspace.log_u),
+            (target, &mut workspace.log_v),
+        ] {
+            for (&weight, dual) in weights.iter().zip(duals) {
+                if weight == 0.0 {
+                    *dual = LOG_ZERO;
+                }
+            }
+        }
 
         let epsilon = self.config.epsilon;
         let inv_epsilon = 1.0 / epsilon;
@@ -551,59 +276,167 @@ impl UnbalancedSinkhornSolver {
         let mut converged = false;
         let mut last_error = f32::INFINITY;
         let mut iterations = 0usize;
+        // Only the dense entry point guarantees a Sync cost matrix.
+        let parallel_cost = dense.filter(|_| use_parallel_sinkhorn(rows, cols));
 
         for iteration in 0..self.config.max_iterations {
+            // Row update (log_u)
             let mut max_du = 0.0f32;
-            for (row, (&src_w, next_u)) in source
-                .iter()
-                .zip(workspace.next_log_u.iter_mut())
-                .enumerate()
-            {
-                let mut acc = OnlineLogSumExp::new();
-                for col in 0..cols {
-                    let cost_value = cost.cost(row, col);
-                    if !cost_value.is_finite() {
-                        return Err(SinkhornError::NonFiniteCost {
-                            row,
-                            col,
-                            value: cost_value,
-                        });
+            #[cfg(feature = "parallel")]
+            if let Some(cost) = parallel_cost {
+                max_du = {
+                    let log_v = workspace.log_v.as_slice();
+                    let old_log_u = workspace.log_u.as_slice();
+                    source
+                        .par_iter()
+                        .zip(workspace.next_log_u.par_iter_mut())
+                        .enumerate()
+                        .with_min_len(PARALLEL_MIN_ITEMS_PER_JOB)
+                        .map(|(row, (&src_w, next_u))| -> Result<f32, SinkhornError> {
+                            let mut acc = OnlineLogSumExp::new();
+                            #[allow(clippy::needless_range_loop)]
+                            for col in 0..cols {
+                                let cv = cost.cost(row, col);
+                                if !cv.is_finite() {
+                                    return Err(SinkhornError::NonFiniteCost {
+                                        row,
+                                        col,
+                                        value: cv,
+                                    });
+                                }
+                                acc.push(log_v[col] - cv * inv_epsilon);
+                            }
+                            Ok(update_dual(
+                                src_w,
+                                alpha,
+                                min_marginal,
+                                acc,
+                                old_log_u[row],
+                                next_u,
+                            ))
+                        })
+                        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?
+                };
+                #[cfg(test)]
+                parallel_feature_tests::completed_update(0);
+            }
+            if parallel_cost.is_none() {
+                max_du = {
+                    let mut max_du = 0.0f32;
+                    for (row, (&src_w, next_u)) in source
+                        .iter()
+                        .zip(workspace.next_log_u.iter_mut())
+                        .enumerate()
+                    {
+                        let mut acc = OnlineLogSumExp::new();
+                        #[allow(clippy::needless_range_loop)]
+                        for col in 0..cols {
+                            let cost_value = cost.cost(row, col);
+                            if !cost_value.is_finite() {
+                                return Err(SinkhornError::NonFiniteCost {
+                                    row,
+                                    col,
+                                    value: cost_value,
+                                });
+                            }
+                            acc.push(workspace.log_v[col] - cost_value * inv_epsilon);
+                        }
+                        max_du = max_du.max(update_dual(
+                            src_w,
+                            alpha,
+                            min_marginal,
+                            acc,
+                            workspace.log_u[row],
+                            next_u,
+                        ));
                     }
-                    acc.push(workspace.log_v[col] - cost_value * inv_epsilon);
-                }
-                let updated = alpha * (safe_ln(src_w, min_marginal) - acc.finish());
-                let delta = abs(updated - workspace.log_u[row]);
-                if delta > max_du {
-                    max_du = delta;
-                }
-                *next_u = updated;
+                    max_du
+                };
+                #[cfg(test)]
+                parallel_feature_tests::completed_update(2);
             }
             mem::swap(&mut workspace.log_u, &mut workspace.next_log_u);
 
+            // Column update (log_v)
             let mut max_dv = 0.0f32;
-            for (col, (&tgt_w, next_v)) in target
-                .iter()
-                .zip(workspace.next_log_v.iter_mut())
-                .enumerate()
-            {
-                let mut acc = OnlineLogSumExp::new();
-                for row in 0..rows {
-                    let cost_value = cost.cost(row, col);
-                    if !cost_value.is_finite() {
-                        return Err(SinkhornError::NonFiniteCost {
-                            row,
-                            col,
-                            value: cost_value,
-                        });
+            #[cfg(feature = "parallel")]
+            if let Some(cost) = parallel_cost {
+                max_dv = {
+                    let log_u = workspace.log_u.as_slice();
+                    let old_log_v = workspace.log_v.as_slice();
+                    workspace
+                        .next_log_v
+                        .par_chunks_mut(PARALLEL_COL_BLOCK)
+                        .enumerate()
+                        .with_min_len(PARALLEL_MIN_ITEMS_PER_JOB)
+                        .map(|(block_idx, next_block)| -> Result<f32, SinkhornError> {
+                            let mut block_max = 0.0f32;
+                            let col0 = block_idx * PARALLEL_COL_BLOCK;
+                            for (offset, next_v) in next_block.iter_mut().enumerate() {
+                                let col = col0 + offset;
+                                let mut acc = OnlineLogSumExp::new();
+                                #[allow(clippy::needless_range_loop)]
+                                for row in 0..rows {
+                                    let cv = cost.cost(row, col);
+                                    if !cv.is_finite() {
+                                        return Err(SinkhornError::NonFiniteCost {
+                                            row,
+                                            col,
+                                            value: cv,
+                                        });
+                                    }
+                                    acc.push(log_u[row] - cv * inv_epsilon);
+                                }
+                                block_max = block_max.max(update_dual(
+                                    target[col],
+                                    beta,
+                                    min_marginal,
+                                    acc,
+                                    old_log_v[col],
+                                    next_v,
+                                ));
+                            }
+                            Ok(block_max)
+                        })
+                        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?
+                };
+                #[cfg(test)]
+                parallel_feature_tests::completed_update(1);
+            }
+            if parallel_cost.is_none() {
+                max_dv = {
+                    let mut max_dv = 0.0f32;
+                    for (col, (&tgt_w, next_v)) in target
+                        .iter()
+                        .zip(workspace.next_log_v.iter_mut())
+                        .enumerate()
+                    {
+                        let mut acc = OnlineLogSumExp::new();
+                        #[allow(clippy::needless_range_loop)]
+                        for row in 0..rows {
+                            let cost_value = cost.cost(row, col);
+                            if !cost_value.is_finite() {
+                                return Err(SinkhornError::NonFiniteCost {
+                                    row,
+                                    col,
+                                    value: cost_value,
+                                });
+                            }
+                            acc.push(workspace.log_u[row] - cost_value * inv_epsilon);
+                        }
+                        max_dv = max_dv.max(update_dual(
+                            tgt_w,
+                            beta,
+                            min_marginal,
+                            acc,
+                            workspace.log_v[col],
+                            next_v,
+                        ));
                     }
-                    acc.push(workspace.log_u[row] - cost_value * inv_epsilon);
-                }
-                let updated = beta * (safe_ln(tgt_w, min_marginal) - acc.finish());
-                let delta = abs(updated - workspace.log_v[col]);
-                if delta > max_dv {
-                    max_dv = delta;
-                }
-                *next_v = updated;
+                    max_dv
+                };
+                #[cfg(test)]
+                parallel_feature_tests::completed_update(3);
             }
             mem::swap(&mut workspace.log_v, &mut workspace.next_log_v);
 
@@ -722,6 +555,163 @@ mod parallel_feature_tests {
                 "dense numerical mismatch at {index}: {actual} versus {expected}"
             );
         }
+    }
+
+    #[test]
+    fn zero_marginals_match_removing_their_rows_and_columns() {
+        check_zero_marginals(3, 2, false);
+        check_zero_marginals(3, 4, false);
+        check_zero_marginals(3, 4, true);
+    }
+
+    #[test]
+    fn zero_marginals_above_parallel_threshold() {
+        check_zero_marginals(501, 503, true);
+    }
+
+    fn check_zero_marginals(rows: usize, cols: usize, dense: bool) {
+        fn mass(cost: &DenseCostMatrix, result: &UnbalancedResult, row: usize, col: usize) -> f64 {
+            f64::from(result.log_u[row] + result.log_v[col] - cost.cost(row, col) / result.epsilon)
+                .exp()
+        }
+        let reduced = DenseCostMatrix::new(2, 2, vec![0.0, 1.0, 0.5, 0.5]);
+        let weights = [0.5, 0.5];
+        let mut source = vec![0.0; rows];
+        source[0] = 0.5;
+        source[2] = 0.5;
+        let mut target = vec![-0.0; cols];
+        target[0] = 0.5;
+        target[cols - 1] = 0.5;
+        let mut data = vec![0.0; rows * cols];
+        data[cols - 1] = 1.0;
+        data[cols] = 1.0;
+        data[2 * cols] = 0.5;
+        data[3 * cols - 1] = 0.5;
+        let cost = DenseCostMatrix::new(rows, cols, data);
+
+        let epsilon = 0.05f32;
+        let mut workspace = SinkhornWorkspace::new(2, 2);
+        for tau in [epsilon / 5.0, epsilon, 5.0 * epsilon] {
+            let solver = UnbalancedSinkhornSolver::new(UnbalancedConfig {
+                epsilon,
+                tau_source: tau,
+                tau_target: tau,
+                max_iterations: 5000,
+                convergence_threshold: 1e-6,
+                check_convergence_every: 1,
+                ..UnbalancedConfig::default()
+            });
+            let reference = solver
+                .solve(&reduced, &weights, &weights, &mut workspace, None)
+                .unwrap();
+            assert!(reference.converged);
+            let mut observe = |state: ProgressState| {
+                assert!(state.last_error.is_finite());
+                true
+            };
+            COMPLETED_UPDATES.with(|counts| counts.set([0; 4]));
+            let result = if dense {
+                solver.solve_dense(&cost, &source, &target, &mut workspace, Some(&mut observe))
+            } else {
+                solver.solve(
+                    &cost as &dyn CostMatrix,
+                    &source,
+                    &target,
+                    &mut workspace,
+                    Some(&mut observe),
+                )
+            }
+            .unwrap();
+            if dense && cfg!(feature = "parallel") && rows > 500 {
+                assert_eq!(
+                    COMPLETED_UPDATES.with(Cell::get),
+                    [result.iterations, result.iterations, 0, 0]
+                );
+            }
+            assert!(result.converged && result.last_error.is_finite());
+
+            for (row, &weight) in source.iter().enumerate() {
+                let actual = (0..cols)
+                    .map(|col| mass(&cost, &result, row, col))
+                    .sum::<f64>();
+                if weight == 0.0 {
+                    assert_eq!(actual, 0.0, "row {row}, tau {tau}");
+                    assert_eq!(result.log_u[row], f32::NEG_INFINITY);
+                } else {
+                    let expected = (0..2)
+                        .map(|col| mass(&reduced, &reference, row / 2, col))
+                        .sum::<f64>();
+                    assert!((actual - expected).abs() <= 1e-6);
+                }
+            }
+            for col in 1..cols - 1 {
+                assert_eq!(result.log_v[col], f32::NEG_INFINITY);
+                assert!((0..rows).all(|row| mass(&cost, &result, row, col) == 0.0));
+            }
+            assert_eq!(result.iterations, reference.iterations);
+            assert!((result.transported_mass - reference.transported_mass).abs() <= 1e-6);
+            assert!((result.regularized_cost - reference.regularized_cost).abs() <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn zero_support_precedes_the_first_update_and_preserves_validation() {
+        let cost = DenseCostMatrix::new(2, 2, vec![0.0; 4]);
+        let solver = UnbalancedSinkhornSolver::new(UnbalancedConfig {
+            max_iterations: 0,
+            ..UnbalancedConfig::default()
+        });
+        let mut workspace = SinkhornWorkspace::new(2, 2);
+        let source = [0.0, 1.0];
+        let result = solver
+            .solve(&cost, &source, &[1.0, -0.0], &mut workspace, None)
+            .unwrap();
+        assert_eq!(result.transported_mass, 1.0);
+        for bad in [
+            [0.0, 0.0],
+            [-1.0, 2.0],
+            [f32::NAN, 1.0],
+            [1.0, f32::INFINITY],
+        ] {
+            assert!(matches!(
+                solver.solve(&cost, &bad, &source, &mut workspace, None),
+                Err(SinkhornError::InvalidMarginal { axis: "source", .. })
+            ));
+            assert!(matches!(
+                solver.solve_dense(&cost, &source, &bad, &mut workspace, None),
+                Err(SinkhornError::InvalidMarginal { axis: "target", .. })
+            ));
+        }
+        let solver = UnbalancedSinkhornSolver::default();
+        let invalid = DenseCostMatrix::new(2, 2, vec![f32::INFINITY, 0.0, 0.0, 0.0]);
+        assert!(matches!(
+            solver.solve(&invalid, &source, &source, &mut workspace, None),
+            Err(SinkhornError::NonFiniteCost { row: 0, col: 0, .. })
+        ));
+        let mut solve = |w| {
+            solver
+                .solve(&cost, &[w, 1.0], &source, &mut workspace, None)
+                .unwrap()
+                .log_u[0]
+        };
+        let below_floor = solve(1e-15);
+        assert!(below_floor.is_finite());
+        assert_eq!(below_floor, solve(solver.config.min_marginal));
+    }
+
+    #[test]
+    fn fixed_zero_has_zero_delta_before_max_reduction() {
+        let mut next = 1.0;
+        let delta = update_dual(
+            -0.0,
+            0.0,
+            1e-12,
+            OnlineLogSumExp::new(),
+            LOG_ZERO,
+            &mut next,
+        );
+        assert_eq!(next, LOG_ZERO);
+        assert_eq!(delta, 0.0);
     }
 
     #[test]

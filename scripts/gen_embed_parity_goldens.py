@@ -13,6 +13,11 @@ Usage:
     uv run --with transformers --with torch --with numpy \
         scripts/gen_embed_parity_goldens.py [--only <fixture.json>]
 
+EmbeddingGemma 2 (opt in):
+    With the versions in embeddinggemma2_snapshot() and LATTICE_EMBEDDINGGEMMA2_MODEL_DIR
+    set to a local download, --only embeddinggemma_2.json writes the generic, query and
+    passage fixtures together. The default run excludes all three.
+
 Requirements:
     - Model weights in ~/.lattice/models/{slug}/ (for E5, Qwen)
     - BAAI/bge-small-en-v1.5 loaded from HF hub (cached automatically)
@@ -378,19 +383,175 @@ def write_fixture(filename: str, goldens: list[dict]) -> None:
     print(f"Wrote {len(goldens)} goldens to {out_path} ({size_kb:.1f} KB)")
 
 
+EG2_REVISION = "914f7f89142e33e77833254d9c9b90c3cef7303b"
+EG2_FILES = {
+    ".gitattributes": (1301, "bcdccfaa66bc1240c7192dbd374cfb39b695bb1d8ff6b7ce0113aa5e9ac21a44"),
+    "1_Pooling/config.json": (90, "8759bdf7c77efc7df7723f64856a593c8943b71ee38baf2a88771fbaf78438f9"),
+    "2_Normalize/config.json": (97, "cdb09dfca347a56aa2d691744e38d5ad3c7cbc2834e7181272b9a15328b82524"),
+    "chat_template.jinja": (1016, "4b852efc0b9960283e735363331e6f325b33bc74bdbaa076f595bc4e9b94d85e"),
+    "config_sentence_transformers.json": (1565, "031e56a498d33c349ab489a21885bcfe25b4fcba841149dc99e1e90d4a7c28f5"),
+    "config.json": (4455, "b8f1e9931b57fbc054acdb445c41765d55b0074c58d145fa82839941ad1b5bb3"),
+    "model.safetensors": (1488915288, "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79"),
+    "modules.json": (413, "3d02572a0455b832de67fb8e63a54981bc7e8b46e337c95e917bd8122a533bfd"),
+    "preprocessor_config.json": (511, "ea2ae257e901064abdd98dceb19f2b0da06af600bed15e0f99f5c85c37ee9d78"),
+    "processor_config.json": (1788, "168f6a08522f3ce5dea596d94d003af2fd691742d4f41fe1f9d8cce76bfbf69c"),
+    "README.md": (21730, "b677a0ee2818c36f091b65fd3d9b4baea9f04d53b02b49cae916c74bf9682037"),
+    "sentence_bert_config.json": (747, "b1bcd9f2dce3ae863b359e87d0710b5dbc3314a59ecb4e2f97c7778fc8e4b228"),
+    "tokenizer_config.json": (1599, "17bd5d6e9364ca49a534e1502076593317c298d4a663623091ed45388f004874"),
+    "tokenizer.json": (32170510, "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4"),
+    "tokenizer.model": (4689013, "e594c8a90eb08d8bda498ff4747977dc827ae0c3c56b5c0d41a605a22d02ef03"),
+}
+EG2_PROMPTS = {
+    "embeddinggemma_2.json": "",
+    "embeddinggemma_2_query.json": "task: search result | query: ",
+    "embeddinggemma_2_passage.json": "title: none | text: ",
+}
+
+
+def embeddinggemma2_snapshot() -> Path:
+    import hashlib
+    from importlib.metadata import version
+
+    import transformers
+
+    if sys.version_info[:2] != (3, 12):
+        raise ValueError("EmbeddingGemma 2 requires Python 3.12")
+    for name, pin in {
+        "transformers": "5.19.0",
+        "torch": "2.14.1",
+        "tokenizers": "0.23.3",
+        "safetensors": "0.8.0",
+        "numpy": "2.5.5",
+    }.items():
+        found = version(name)
+        if found != pin:
+            raise ValueError(f"expected {name}=={pin}, found {found}")
+
+    # The wheel reports a version, not its source commit. Check both model files at
+    # huggingface/transformers c4c4605f961877852b89b97478536bb3a26b6fd1.
+    module = Path(transformers.__file__).parent / "models" / "embedding_gemma2"
+    for name, digest in {
+        "configuration_embedding_gemma2.py": "d85a68e7eac4c53ec3c95cc85b7b2907cbbed3f1f8ce3c3b5069dec891aefd01",
+        "modeling_embedding_gemma2.py": "132d8714852fa8f0c376af797229e7b48fe94e0cf6cae6f6640681e934062923",
+    }.items():
+        if hashlib.sha256((module / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"unexpected transformers source for {name}")
+
+    key = "LATTICE_EMBEDDINGGEMMA2_MODEL_DIR"
+    root = Path(os.environ.get(key, ""))
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError(f"set {key} to the absolute path of the downloaded snapshot")
+    records = root / ".cache" / "huggingface" / "download"
+    paths = list(records.rglob("*.metadata"))
+    if len(paths) < 14:
+        raise ValueError("missing download records for EmbeddingGemma 2")
+    for path in paths:
+        name = path.relative_to(records).as_posix().removesuffix(".metadata")
+        with path.open(encoding="utf-8") as record:
+            if name not in EG2_FILES or record.readline().strip() != EG2_REVISION:
+                raise ValueError(f"unexpected download revision for {name}")
+
+    files = {p.relative_to(root).as_posix() for p in root.rglob("*")
+             if not p.is_relative_to(root / ".cache") and p.is_file()}
+    if files != EG2_FILES.keys():
+        raise ValueError(f"unexpected snapshot files: {sorted(files ^ EG2_FILES.keys())}")
+    for name, (size, digest) in EG2_FILES.items():
+        with (root / name).open("rb") as f:
+            if os.fstat(f.fileno()).st_size != size or hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                raise ValueError(f"unexpected snapshot contents for {name}")
+    return root
+
+
+def embeddinggemma2_row(tokenizer, model, prefix: str, text: str) -> dict:
+    prompted = prefix + text
+    body = tokenizer.encode(prompted, add_special_tokens=False)
+    inputs = tokenizer(prompted, return_tensors="pt", return_attention_mask=True)
+    ids = inputs["input_ids"][0].tolist()
+    mask = inputs["attention_mask"]
+    bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
+    if (not body or bos in body or eos in body or len(ids) > 8192
+            or any(i < 0 or i >= model.config.text_config.vocab_size for i in body)
+            or inputs["input_ids"].shape != (1, len(ids))
+            or ids != [bos, *body, eos] or mask.shape != (1, len(ids)) or not (mask == 1).all()):
+        raise ValueError(f"expected unpadded BOS + body + EOS for {prompted!r}")
+
+    hidden = model(input_ids=inputs["input_ids"], attention_mask=mask).last_hidden_state
+    if hidden.shape != (1, len(ids), 768) or hidden.dtype != torch.float32:
+        raise ValueError("expected one f32 vector of width 768 per token")
+    # Every token is unmasked, including the prompt and both wrapping tokens.
+    vector = torch.nn.functional.normalize(hidden.mean(dim=1), dim=-1)[0]
+    norm = torch.linalg.vector_norm(vector).item()
+    if not 1.0 - 1e-5 <= norm <= 1.0 + 1e-5:
+        raise ValueError(f"invalid embedding norm for {prompted!r}")
+    return {
+        "model_id": "google/embeddinggemma-2",
+        "source_revision": EG2_REVISION,
+        "pooling": "mean",
+        "prompt_prefix": prefix,
+        "input": text,
+        "input_ids": ids,
+        "embedding": vector.tolist(),
+        "embedding_dim": 768,
+    }
+
+
+def write_embeddinggemma2_fixtures() -> None:
+    from tempfile import TemporaryDirectory
+
+    root = embeddinggemma2_snapshot()
+    options = dict(local_files_only=True, trust_remote_code=False)
+    tokenizer = AutoTokenizer.from_pretrained(root, **options)
+    model, issues = AutoModel.from_pretrained(root, dtype=torch.float32, output_loading_info=True, **options)
+    if any(issues.values()):
+        raise ValueError(f"EmbeddingGemma 2 checkpoint mismatch: {issues}")
+    model.cpu().eval()
+    config = model.config.text_config
+    bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
+    if model.config.model_type != "embedding_gemma2" or config.embedding_dim != 768:
+        raise ValueError("unexpected EmbeddingGemma 2 config")
+    if (bos is None or eos is None or bos == eos or bos != config.bos_token_id
+            or config.eos_token_id not in (eos, [eos])):
+        raise ValueError("inconsistent EmbeddingGemma 2 special tokens")
+    if len(INPUTS) != 5 or len(set(INPUTS)) != 5:
+        raise ValueError("expected five distinct inputs")
+
+    with torch.inference_mode():
+        rows = {
+            name: [embeddinggemma2_row(tokenizer, model, prefix, text) for text in INPUTS]
+            for name, prefix in EG2_PROMPTS.items()
+        }
+    if any(len({tuple(r["input_ids"]) for r in trio}) != 3 for trio in zip(*rows.values(), strict=True)):
+        raise ValueError("expected distinct generic, query and passage token sequences")
+    FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=FIXTURE_DIR) as staging:
+        for name, group in rows.items():
+            if (FIXTURE_DIR / name).is_dir():
+                raise ValueError(f"expected a fixture file for {name}")
+            data = json.dumps(group, ensure_ascii=False, indent=2, allow_nan=False)
+            (Path(staging) / name).write_text(data, encoding="utf-8")
+        for name in rows:
+            (Path(staging) / name).replace(FIXTURE_DIR / name)
+            print(f"Wrote {len(rows[name])} goldens to {FIXTURE_DIR / name}")
+
+
 def main() -> None:
     print("=== Generating HF parity goldens ===")
     print(f"Fixture output dir: {FIXTURE_DIR}")
     print()
 
     # `--only <fixture.json>` regenerates one fixture and leaves the others untouched.
-    if len(sys.argv) == 3 and sys.argv[1] == "--only":
+    if len(sys.argv) > 1:
+        if len(sys.argv) != 3 or sys.argv[1] != "--only":
+            sys.exit("usage: gen_embed_parity_goldens.py [--only <fixture.json>]")
+        if sys.argv[2] == "embeddinggemma_2.json":
+            write_embeddinggemma2_fixtures()
+            return
         generators = {
             "multilingual_e5_base.json": generate_e5_base_goldens,
             "paraphrase_multilingual_minilm_l12_v2.json": generate_paraphrase_multilingual_minilm_l12_v2_goldens,
         }
         if sys.argv[2] not in generators:
-            sys.exit(f"--only accepts: {', '.join(sorted(generators))}")
+            sys.exit(f"--only accepts: {', '.join(sorted([*generators, 'embeddinggemma_2.json']))}")
         write_fixture(sys.argv[2], generators[sys.argv[2]]())
         return
 

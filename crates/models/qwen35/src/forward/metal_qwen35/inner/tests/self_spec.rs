@@ -53,7 +53,9 @@ fn self_spec_round_respects_room_and_returns_next_at_committed_boundary() {
             );
 
             let mut metrics = SpeculativeMetrics::self_spec();
-            let round = state.speculative_round(&mut metrics, 0, room, &|_| false);
+            let round = state
+                .speculative_round(&mut metrics, 0, room, &|_| false)
+                .unwrap();
             let SpeculativeMetrics::SelfSpec(metrics) = metrics else {
                 panic!("self-spec route required");
             };
@@ -148,7 +150,9 @@ fn self_spec_accepted_stop_restores_committed_kv_and_gdn_state() {
         );
 
         let mut metrics = SpeculativeMetrics::self_spec();
-        let round = state.speculative_round(&mut metrics, 0, 3, &|id| id == 2);
+        let round = state
+            .speculative_round(&mut metrics, 0, 3, &|id| id == 2)
+            .unwrap();
         let SpeculativeMetrics::SelfSpec(metrics) = metrics else {
             panic!("self-spec route required");
         };
@@ -207,6 +211,30 @@ fn option_scoring_state(context: &str) -> Option<MetalQwen35State> {
         MetalQwen35State::new(&weights, &cfg, OPTION_CACHE_LEN)
             .expect("option scoring fixture constructs"),
     )
+}
+
+#[test]
+fn decode_profile_splits_gdn_only_when_enabled() {
+    let _gpu = gpu_test_lock();
+    let Some(mut state) = option_scoring_state("decode_profile_splits_gdn_only_when_enabled")
+    else {
+        return;
+    };
+    let cfg = &state.engine.config;
+    assert!(cfg.num_active_linear_attention_layers() > 0);
+    // Each dense layer has three mixer buffers and one MLP buffer, plus one head per step.
+    let buffers = 4 * cfg.num_active_layers() + 1;
+    let step = state
+        .forward_step_inner(2, 0, false, crate::forward::signpost::Scope::Decode)
+        .unwrap();
+    let (count, parts, mixer) = step.decode_profile;
+    if lattice_model_io::env_switch_enabled("LATTICE_DECODE_PROFILE") {
+        assert_eq!(count, buffers);
+        assert!(parts.iter().all(|&ms| ms > 0.0));
+        assert!((parts.iter().sum::<f64>() - mixer).abs() < 1e-9);
+    } else {
+        assert_eq!((count, parts, mixer), (0, [0.0; 3], 0.0));
+    }
 }
 
 /// Leave the state mid-session: one KV row written and a non-initial GDN state.
@@ -338,6 +366,8 @@ fn score_option_letters_repeat_calls_are_bit_identical_from_any_session_state() 
 
 #[test]
 fn score_option_letters_refuses_before_resetting_or_dispatching() {
+    use lattice_inference_core::InferenceError::InvalidInput;
+    const EMPTY: &str = "score_option_letters: prompt_ids must not be empty";
     let _gpu = gpu_test_lock();
     let Some(mut state) =
         option_scoring_state("score_option_letters_refuses_before_resetting_or_dispatching")
@@ -349,21 +379,19 @@ fn score_option_letters_refuses_before_resetting_or_dispatching() {
     let kv_before = snapshot_kv_bytes(&state);
     let gdn_before = snapshot_gdn_bytes(&state);
     let vocab = state.engine.config.vocab_size as u32;
-    let too_long = vec![1_u32; OPTION_CACHE_LEN + 1];
-    let oov_prompt = [1_u32, vocab];
-
+    let too_long = [1_u32; OPTION_CACHE_LEN + 1];
     let cases: [(&str, &[u32], &[u32]); 7] = [
         ("empty prompt", &[], &OPTION_LETTERS),
         ("no letters", &OPTION_PROMPT, &[]),
         ("letter id at vocab", &OPTION_PROMPT, &[3, vocab]),
         ("duplicate letter ids", &OPTION_PROMPT, &[3, 8, 3]),
-        ("prompt token at vocab", &oov_prompt, &OPTION_LETTERS),
+        ("prompt token at vocab", &[1, vocab], &OPTION_LETTERS),
         ("prompt beyond capacity", &too_long, &OPTION_LETTERS),
         ("letter id far out of range", &OPTION_PROMPT, &[u32::MAX]),
     ];
     for (name, prompt, letters) in cases {
         match state.score_option_letters(prompt, letters) {
-            Err(lattice_inference_core::InferenceError::InvalidInput(_)) => {}
+            Err(InvalidInput(msg)) if !prompt.is_empty() || msg == EMPTY => {}
             other => panic!("{name}: expected InvalidInput, got {other:?}"),
         }
         assert_eq!(state.session.kv_cache.seq_len, seq_len_before, "{name}");
@@ -714,6 +742,8 @@ fn the_kept_prefix_is_dropped_by_any_other_call_that_changes_the_state() {
 
 #[test]
 fn scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_changes_nothing() {
+    use lattice_inference_core::InferenceError::InvalidInput;
+    const EMPTY: &str = "prefill_scoring_prefix: prefix_ids must not be empty";
     let _gpu = gpu_test_lock();
     let Some(mut state) = option_scoring_state(
         "scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_changes_nothing",
@@ -760,15 +790,13 @@ fn scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_chang
         assert_eq!(snapshot_gdn_bytes(&state), gdn_before, "{name}");
         assert_eq!(state.scoring_prefix_ids(), Some(prefix), "{name}");
     }
+    let full = [1_u32; OPTION_CACHE_LEN];
     for (name, ids) in [
         ("an empty prefix", &[][..]),
-        (
-            "a prefix filling the session",
-            &[1_u32; OPTION_CACHE_LEN][..],
-        ),
+        ("a prefix filling the session", &full[..]),
     ] {
         match state.prefill_scoring_prefix_with_cancel(ids, &mut || false) {
-            Err(lattice_inference_core::InferenceError::InvalidInput(_)) => {}
+            Err(InvalidInput(msg)) if !ids.is_empty() || msg == EMPTY => {}
             other => panic!("{name}: expected InvalidInput, got {other:?}"),
         }
         assert_eq!(state.scoring_prefix_ids(), Some(prefix), "{name}");
@@ -873,7 +901,7 @@ fn scoring_after_the_prefix_applies_the_moe_rule_to_the_whole_prompt() {
 /// Regression test: batched prefill on an unsupported (MoE) config must
 /// reject before any state mutation, so a retry after the failure observes
 /// exactly the same clean session state — not a partially-encoded one.
-/// `assert_batched_prefill_dense_only` runs before the embedding copy, the
+/// `assert_dense_prefill_chunk` runs before the embedding copy, the
 /// command buffer, and any recurrent/KV encode, so `session.position` and
 /// `activations.hidden` (non-zero embedding rows would prove the copy ran)
 /// must stay untouched across repeated failed attempts.

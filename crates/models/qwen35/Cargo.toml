@@ -55,3 +55,7 @@ lattice-compute = { workspace = true, features = ["test-utils"] }
 lattice-model-io = { workspace = true, features = ["test-utils"] }
 lattice-weights = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
+
+[[example]]
+name = "decision_hidden"
+required-features = ["train-backward"]

@@ -411,7 +411,7 @@ fn check_request_buffer<T>(name: &str, factors: &[usize]) -> Result<(), Inferenc
 /// Checks `usize` element-product overflow and each buffer's `isize::MAX` byte extent before `run` allocates.
 ///
 /// Keep this manual inventory in sync with `run`, `Linear::apply`, `ResidualBlock::apply`,
-/// `time_attention`, `group_attention`, `feed_forward`, `rope_tables` and `location_scale`.
+/// `time_attention`, `group_attention`, `feed_forward` and `rope_tables`.
 /// Allocation changes also require updating the coexisting-storage totals in
 /// `request_memory_peak_bytes`.
 /// A checked size can cover several same-sized buffers, including encoder copies and
@@ -522,8 +522,8 @@ fn request_memory_peak_bytes(
         f32_bytes(extents.key_mask_elements)?,
         bsz.checked_mul(std::mem::size_of::<(f32, f32)>())?,
     ])?;
-    let mut peak = sum(&[preparation, f32_bytes(len)?])?;
-    peak = peak.max(sum(&[preparation, context_mid, context.checked_mul(2)?])?);
+    debug_assert!(len <= extents.padded_context_steps);
+    let mut peak = sum(&[preparation, context_mid, context.checked_mul(2)?])?;
     peak = peak.max(sum(&[
         preparation,
         context,
@@ -618,15 +618,19 @@ fn request_memory_peak_bytes(
 /// Mean and population standard deviation over present values, with the reference's fallbacks:
 /// no present value gives location 0 and scale 1, and a zero spread gives the scale floor.
 fn location_scale(x: &[f32]) -> (f32, f32) {
-    let present: Vec<f32> = x.iter().copied().filter(|v| !v.is_nan()).collect();
-    if present.is_empty() {
+    let present = x.iter().copied().filter(|v| !v.is_nan()).map(f64::from);
+    let (sum, count) = present
+        .clone()
+        .fold((0.0, 0usize), |(sum, n), v| (sum + v, n + 1));
+    if count == 0 {
         return (0.0, 1.0);
     }
-    let n = present.len() as f32;
-    let loc = present.iter().sum::<f32>() / n;
-    let var = present.iter().map(|v| (v - loc) * (v - loc)).sum::<f32>() / n;
-    let scale = var.sqrt();
-    (loc, if scale == 0.0 { SCALE_FLOOR } else { scale })
+    // Center before rounding the mean back to f32 so a large offset cannot inflate the spread.
+    let n = count as f64;
+    let loc = sum / n;
+    let var = present.map(|v| (v - loc).powi(2)).sum::<f64>() / n;
+    let scale = var.sqrt() as f32;
+    (loc as f32, if scale == 0.0 { SCALE_FLOOR } else { scale })
 }
 
 fn softmax_row(row: &mut [f32]) {
@@ -1299,6 +1303,15 @@ mod tests {
                 if message == HORIZON_OVERFLOW_MESSAGE),
             "predict must refuse a direct overflowing config before computation"
         );
+    }
+
+    #[test]
+    fn location_scale_retains_small_spread_at_a_large_offset() {
+        let series = [9_999_998.0_f32, 10_000_002.0].repeat(256);
+        assert_eq!(location_scale(&series), (10_000_000.0, 2.0));
+        assert_eq!(location_scale(&[f32::MAX; 4]), (f32::MAX, SCALE_FLOOR));
+        let tiny = SCALE_FLOOR / 2.0;
+        assert_eq!(location_scale(&[-tiny, f32::NAN, tiny]), (0.0, tiny));
     }
 
     #[test]

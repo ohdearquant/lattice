@@ -1,12 +1,18 @@
 //! Qwen3.5 model type, safetensors loader, accessors, LoRA setter, train-backward weight accessors, and layer weight statistics.
-use super::loading::{WeightLoadReport, load_weights_with_store, validate_required_tensor_names};
-use super::weights::{AttentionWeights, FeedForwardWeights, ModelWeights};
-use lattice_arch::qwen35_config::Qwen35Config;
+use super::loading::{
+    WeightLoadReport, WeightReader, load_mapped_weights, validate_required_tensor_names,
+};
+#[cfg(feature = "train-backward")]
+use super::weights::AttentionWeights;
+use super::weights::{AttentionView, FeedForwardWeights, ModelWeights};
+use lattice_arch::qwen35_config::{Qwen35Config, ValidatedQwen35Config};
 use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
 use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::bpe::BpeTokenizer;
 use lattice_weights::{SafetensorsFile, ShardedSafetensors, TensorSource};
+#[cfg(feature = "serving-support")]
+use lattice_weights::{bounded_read::read_bytes_bounded, consumed::ConsumedBytes};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -73,6 +79,123 @@ pub struct Qwen35Model {
     pub(crate) load_report: WeightLoadReport,
 }
 
+#[cfg(feature = "serving-support")]
+type CpuServiceOpen<F> = Result<(F, BpeTokenizer), InferenceError>;
+
+type Q8Upload = fn(&Qwen35Config) -> bool;
+
+type OpenedWeights = (Box<dyn TensorSource>, Option<Q8Upload>);
+
+fn open_weights(path: &Path, upload: Option<Q8Upload>) -> Result<OpenedWeights, InferenceError> {
+    let model_path = path.join("model.safetensors");
+    let index_path = path.join("model.safetensors.index.json");
+    if model_path.exists() {
+        let (mut source, uniform_bf16) = SafetensorsFile::open_owned_with_bf16_status(&model_path)?;
+        let metal = match upload {
+            Some(uses_q8) if uniform_bf16 && !source.has_tensor("lm_head.weight")? => Some(uses_q8),
+            _ => None,
+        };
+        return Ok((source, metal));
+    }
+    if index_path.exists() {
+        return Ok((Box::new(ShardedSafetensors::open_index(&index_path)?), None));
+    }
+    Err(InferenceError::ModelNotFound(format!(
+        "missing model.safetensors or model.safetensors.index.json in {}",
+        path.display()
+    )))
+}
+
+fn compact_staging(cfg: &Qwen35Config, upload: Option<Q8Upload>) -> bool {
+    let Some(uses_q8) = upload else {
+        return false;
+    };
+    let base = Qwen35Config::qwen35_0_8b();
+    !cfg.is_moe()
+        && cfg.tie_word_embeddings
+        && cfg.hidden_size == base.hidden_size
+        && cfg.intermediate_size == base.intermediate_size
+        && cfg.vocab_size == base.vocab_size
+        && cfg.num_hidden_layers == base.num_hidden_layers
+        && cfg.layer_types == base.layer_types
+        && cfg.layer_mask == base.layer_mask
+        && cfg.num_attention_heads == base.num_attention_heads
+        && cfg.num_key_value_heads == base.num_key_value_heads
+        && cfg.head_dim == base.head_dim
+        && cfg.rope_dim() == base.rope_dim()
+        && cfg.linear_num_key_heads == base.linear_num_key_heads
+        && cfg.linear_num_value_heads() == base.linear_num_value_heads()
+        && cfg.linear_key_head_dim == base.linear_key_head_dim
+        && cfg.linear_value_head_dim == base.linear_value_head_dim
+        && cfg.linear_conv_kernel_dim == base.linear_conv_kernel_dim
+        && uses_q8(cfg)
+}
+
+/// **Unstable**: a checkpoint whose config and tensor names have been checked and whose weights
+/// have not been read. `Qwen35Model::stage_for_metal` returns one for the Metal upload to read.
+#[doc(hidden)]
+pub struct Qwen35Checkpoint {
+    pub(crate) source: Box<dyn TensorSource>,
+    pub(crate) config: ValidatedQwen35Config,
+    pub(crate) store: CpuWeightStore,
+    pub(crate) report: WeightLoadReport,
+}
+
+impl Qwen35Checkpoint {
+    /// `store` holds the large matrices unless `upload` allows compact staging.
+    fn open(
+        path: &Path,
+        store: CpuWeightStore,
+        upload: Option<Q8Upload>,
+    ) -> Result<Self, InferenceError> {
+        let (mut source, metal) = open_weights(path, upload)?;
+
+        // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
+        // this directory's tensors are ever touched, and `validate_required_tensor_names` /
+        // `WeightReader::new` both require the resulting `ValidatedQwen35Config` -- an
+        // unvalidated config cannot reach either. See the CLASS C ingress table in the PR
+        // body.
+        let config = Qwen35Config::from_model_dir_validated(path)?;
+
+        validate_required_tensor_names(source.as_mut(), &config)?;
+
+        let store = if compact_staging(&config, metal) {
+            CpuWeightStore::Bf16
+        } else {
+            store
+        };
+        Ok(Self {
+            source,
+            config,
+            store,
+            report: WeightLoadReport::new(store),
+        })
+    }
+
+    pub(crate) fn reader(&mut self) -> Result<WeightReader<'_, dyn TensorSource>, InferenceError> {
+        WeightReader::new(self.source.as_mut(), &self.config, self.store)
+    }
+
+    /// **Unstable**: the checkpoint's configuration.
+    pub fn config(&self) -> &Qwen35Config {
+        &self.config
+    }
+
+    /// **Unstable**: how the tensors read so far were held; empty until the weights are read.
+    pub fn weight_load_report(&self) -> &WeightLoadReport {
+        &self.report
+    }
+}
+
+fn check_max_positions(max_positions: Option<usize>) -> Result<(), InferenceError> {
+    if max_positions == Some(0) {
+        return Err(InferenceError::InvalidInput(
+            "max_positions must be at least 1".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl Qwen35Model {
     /// **Unstable**: load Qwen3.5-2B or Qwen3.6 from a local safetensors directory.
     ///
@@ -123,6 +246,8 @@ impl Qwen35Model {
     /// matrix the checkpoint stores as BF16 is held as its bf16 bits, which halves its
     /// resident bytes; every other tensor is loaded as f32 as before.
     /// [`Self::weight_load_report`] counts what the load held in each store.
+    /// An immutable, all-BF16 single file is read in bounded chunks after validating
+    /// its mapped header. Both stores still own the decoded weights.
     ///
     /// # Errors
     ///
@@ -134,54 +259,187 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
-        if options.max_positions == Some(0) {
-            return Err(InferenceError::InvalidInput(
-                "max_positions must be at least 1".to_owned(),
-            ));
-        }
-        let max_positions = options.max_positions;
-        let model_path = path.join("model.safetensors");
-        let index_path = path.join("model.safetensors.index.json");
-        let mut source: Box<dyn TensorSource> = if model_path.exists() {
-            Box::new(SafetensorsFile::open(&model_path)?)
-        } else if index_path.exists() {
-            Box::new(ShardedSafetensors::open_index(&index_path)?)
-        } else {
-            return Err(InferenceError::ModelNotFound(format!(
-                "missing model.safetensors or model.safetensors.index.json in {}",
-                path.display()
-            )));
+        Self::load_with_tokenizer(path, options, BpeTokenizer::from_tokenizer_json)
+    }
+
+    /// Parse once for label validation and return a one-shot loader for the same directory.
+    /// Changing the returned tokenizer's limit leaves the model's limit intact.
+    #[cfg(feature = "serving-support")]
+    #[doc(hidden)]
+    pub fn prepare_cpu_service(
+        directory: std::path::PathBuf,
+    ) -> CpuServiceOpen<impl FnOnce(Qwen35LoadOptions) -> Result<Self, InferenceError>> {
+        let capture = |bytes: &[u8]| ConsumedBytes::capture(bytes, "tokenizer.json", &mut |_| {});
+        let mut input = None;
+        let tokenizer = BpeTokenizer::from_tokenizer_json_recording(
+            &directory.join("tokenizer.json"),
+            &mut |bytes| input = Some(capture(bytes)),
+        )?;
+        let input =
+            input.ok_or_else(|| InferenceError::Tokenizer("missing tokenizer input".into()))?;
+        let http = tokenizer.clone();
+        let load = move |options| {
+            Self::load_with_tokenizer(&directory, options, |path| {
+                let bytes = read_bytes_bounded(path, input.size()).map_err(|err| {
+                    InferenceError::Tokenizer(format!(
+                        "failed to recheck {}: {err:?}",
+                        path.display()
+                    ))
+                })?;
+                if capture(&bytes) != input {
+                    return Err(InferenceError::Tokenizer(format!(
+                        "{} changed during model loading",
+                        path.display()
+                    )));
+                }
+                Ok(tokenizer)
+            })
         };
+        Ok((load, http))
+    }
 
-        // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
-        // this directory's tensors are ever touched, and `validate_required_tensor_names` /
-        // `load_weights` both require the resulting `ValidatedQwen35Config` -- an
-        // unvalidated config cannot reach either. See the CLASS C ingress table in the PR
-        // body.
-        let validated_config = Qwen35Config::from_model_dir_validated(path)?;
+    /// Parse a private copy's configuration and tokenizer once and return a one-shot loader that
+    /// reads its large matrices in place.
+    ///
+    /// `snapshot` holds `config.json`, `tokenizer.json` and `model.safetensors`; all three are
+    /// read through the descriptors they were verified on. The model keeps the copy until it is
+    /// dropped. The loader holds BF16 only, so it refuses options that ask for another store.
+    #[cfg(all(
+        feature = "serving-support",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[doc(hidden)]
+    pub fn prepare_mapped_cpu_service(
+        snapshot: lattice_weights::__internal::Snapshot,
+    ) -> CpuServiceOpen<impl FnOnce(Qwen35LoadOptions) -> Result<Self, InferenceError>> {
+        const MAX_CONFIG_BYTES: usize = 8 << 20;
+        const MAX_TOKENIZER_BYTES: usize = 64 << 20;
+        let text = |name: &str, limit| {
+            let bytes = snapshot.read(name, limit).map_err(InferenceError::Io)?;
+            String::from_utf8(bytes)
+                .map_err(|error| InferenceError::Inference(format!("{name}: {error}")))
+        };
+        let config =
+            Qwen35Config::from_config_json_str_validated(&text("config.json", MAX_CONFIG_BYTES)?)?;
+        let tokenizer =
+            BpeTokenizer::from_tokenizer_json_str(&text("tokenizer.json", MAX_TOKENIZER_BYTES)?)?;
+        let http = tokenizer.clone();
+        let load = move |options: Qwen35LoadOptions| {
+            if options.cpu_weight_store != CpuWeightStore::Bf16 {
+                return Err(InferenceError::InvalidInput(
+                    "a mapped load holds its matrices as bf16".to_owned(),
+                ));
+            }
+            let file = lattice_weights::__internal::safetensors_from_snapshot(
+                snapshot,
+                "model.safetensors",
+            )?;
+            Self::from_mapped_safetensors(file, config, tokenizer, options.max_positions)
+        };
+        Ok((load, http))
+    }
 
-        validate_required_tensor_names(source.as_mut(), &validated_config)?;
+    /// Assemble owned CPU serving weights without retaining the full BF16 input mapping.
+    #[cfg(feature = "serving-support")]
+    #[doc(hidden)]
+    pub fn from_safetensors_for_cpu_service(
+        path: &Path,
+        options: Qwen35LoadOptions,
+    ) -> Result<Self, InferenceError> {
+        Self::from_safetensors_with_options(path, options)
+    }
 
-        let (weights, load_report) =
-            load_weights_with_store(source.as_mut(), &validated_config, options.cpu_weight_store)?;
-        let config = validated_config.into_inner();
+    /// Open and check a checkpoint for a standalone Metal upload, which then reads the weights
+    /// one layer at a time. With no `store` given, BF16 is preserved only for the measured Q8_0
+    /// layout. The same validated file supplies eligibility and bounded reads for all-BF16 input.
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    #[doc(hidden)]
+    pub fn stage_for_metal(
+        path: &Path,
+        store: Option<CpuWeightStore>,
+    ) -> Result<Qwen35Checkpoint, InferenceError> {
+        match store {
+            Some(store) => Qwen35Checkpoint::open(path, store, None),
+            None => Qwen35Checkpoint::open(path, CpuWeightStore::F32, Some(Self::uploads_q8)),
+        }
+    }
 
-        let tokenizer_path = path.join("tokenizer.json");
-        let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;
+    fn load_with_tokenizer(
+        path: &Path,
+        options: Qwen35LoadOptions,
+        load_tokenizer: impl FnOnce(&Path) -> Result<BpeTokenizer, InferenceError>,
+    ) -> Result<Self, InferenceError> {
+        check_max_positions(options.max_positions)?;
+        let mut checkpoint = Qwen35Checkpoint::open(path, options.cpu_weight_store, None)?;
+        let (weights, load_report) = checkpoint.reader()?.all()?;
+        let config = checkpoint.config.into_inner();
 
+        let tokenizer = load_tokenizer(&path.join("tokenizer.json"))?;
+        Ok(Self::assemble(
+            config,
+            weights,
+            tokenizer,
+            options.max_positions,
+            load_report,
+        ))
+    }
+
+    /// Build a dense model whose large matrices are read in place from `file`'s mapping.
+    ///
+    /// The model keeps the mapping and not the parsed file. The mapping lasts as long as the
+    /// model, so the file's bytes must not change until the model is dropped, not only while
+    /// it loads: `file` must be mapped from a private copy, which the mapping keeps. Scoring
+    /// runs the arithmetic of [`CpuWeightStore::Bf16`] on the same values.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::from_safetensors_with_options`] returns for that store, and an error
+    /// naming the tensor when a large matrix cannot be read in place: it is never copied into
+    /// memory instead.
+    #[cfg_attr(
+        not(all(
+            feature = "serving-support",
+            any(target_os = "linux", target_os = "macos")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_mapped_safetensors(
+        mut file: SafetensorsFile,
+        config: ValidatedQwen35Config,
+        tokenizer: BpeTokenizer,
+        max_positions: Option<usize>,
+    ) -> Result<Self, InferenceError> {
+        check_max_positions(max_positions)?;
+        validate_required_tensor_names(&mut file, &config)?;
+        let (weights, load_report) = load_mapped_weights(&mut file, &config)?;
+        Ok(Self::assemble(
+            config.into_inner(),
+            weights,
+            tokenizer,
+            max_positions,
+            load_report,
+        ))
+    }
+
+    pub(super) fn assemble(
+        config: Qwen35Config,
+        weights: ModelWeights,
+        tokenizer: BpeTokenizer,
+        max_positions: Option<usize>,
+        load_report: WeightLoadReport,
+    ) -> Self {
         let rope = match max_positions {
             Some(max_positions) => cpu_rope_table_up_to(&config, max_positions),
             None => cpu_rope_table(&config),
         };
-
-        Ok(Self {
+        Self {
             config,
             weights,
             tokenizer,
             rope,
             lora: Box::new(lattice_compute::lora_hook::NoopLoraHook),
             load_report,
-        })
+        }
     }
 
     /// **Unstable**: how the load held each tensor it read, counted per declared dtype and
@@ -341,7 +599,7 @@ impl Qwen35Model {
         let (attn, common) = &self.weights.layers[layer];
         let full = match attn {
             AttentionWeights::Full(w) => w,
-            AttentionWeights::Linear(_) => return None,
+            AttentionWeights::Linear(_) | AttentionWeights::LinearMapped(_) => return None,
         };
         let dense = match &common.ffn {
             FeedForwardWeights::Dense(d) => d,
@@ -389,7 +647,7 @@ impl Qwen35Model {
         let (attn, common) = &self.weights.layers[layer];
         let gdn = match attn {
             AttentionWeights::Linear(w) => w,
-            AttentionWeights::Full(_) => return None,
+            AttentionWeights::LinearMapped(_) | AttentionWeights::Full(_) => return None,
         };
         if gdn.in_proj_qkv.is_bf16() || gdn.in_proj_z.is_bf16() || gdn.out_proj.is_bf16() {
             return None;
@@ -451,21 +709,102 @@ impl Qwen35Model {
                 v.push(stats("router_gate", &moe.router.gate));
             }
         }
-        match attn {
-            AttentionWeights::Linear(w) => {
+        match attn.view() {
+            AttentionView::Linear(w) => {
                 v.push(stats("in_proj_qkv", &w.in_proj_qkv.to_f32()));
                 v.push(stats("in_proj_z", &w.in_proj_z.to_f32()));
-                v.push(stats("a_log", &w.a_log));
-                v.push(stats("dt_bias", &w.dt_bias));
-                v.push(stats("conv1d", &w.conv1d_weight));
-                v.push(stats("norm", &w.norm_weight));
+                v.push(stats("a_log", w.a_log));
+                v.push(stats("dt_bias", w.dt_bias));
+                v.push(stats("conv1d", w.conv1d_weight));
+                v.push(stats("norm", w.norm_weight));
             }
-            AttentionWeights::Full(w) => {
+            AttentionView::Full(w) => {
                 v.push(stats("q_proj", &w.q_proj.to_f32()));
                 v.push(stats("k_proj", &w.k_proj.to_f32()));
                 v.push(stats("o_proj", &w.o_proj.to_f32()));
             }
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn compact_staging_needs_the_measured_layout_and_q8() {
+        let base = Qwen35Config::qwen35_0_8b();
+        let allowed = |cfg: &Qwen35Config| compact_staging(cfg, Some(|_| true));
+        assert!(allowed(&base));
+        assert!(!compact_staging(&base, None));
+        assert!(!compact_staging(&base, Some(|_| false)));
+        assert!(!allowed(&Qwen35Config::qwen35_2b()));
+        let rejected = |label: &str, change: fn(&mut Qwen35Config)| {
+            let mut cfg = base.clone();
+            change(&mut cfg);
+            assert!(!allowed(&cfg), "{label}");
+        };
+        rejected("untied head", |c| c.tie_word_embeddings = false);
+        rejected("MoE", |c| c.num_experts = Some(2));
+        rejected("hidden", |c| c.hidden_size += 1);
+        rejected("intermediate", |c| c.intermediate_size += 1);
+        rejected("vocabulary", |c| c.vocab_size += 1);
+        rejected("layers", |c| c.num_hidden_layers -= 1);
+        rejected("layer order", |c| c.layer_types.swap(0, 3));
+        rejected("pruned", |c| c.layer_mask[1] = false);
+        rejected("query heads", |c| c.num_attention_heads *= 2);
+        rejected("KV heads", |c| c.num_key_value_heads *= 2);
+        rejected("head width", |c| c.head_dim /= 2);
+        rejected("rotary width", |c| c.partial_rotary_factor = 0.5);
+        rejected("linear keys", |c| c.linear_num_key_heads *= 2);
+        rejected("linear values", |c| c.linear_num_value_heads = None);
+        rejected("linear key width", |c| c.linear_key_head_dim /= 2);
+        rejected("linear value width", |c| c.linear_value_head_dim /= 2);
+        rejected("convolution", |c| c.linear_conv_kernel_dim += 1);
+    }
+
+    #[test]
+    fn compact_staging_requires_a_single_uniform_bf16_source() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.safetensors");
+        let open = |upload| open_weights(root.path(), upload).unwrap().1.is_some();
+        let q8: Q8Upload = |_| true;
+        let write = |header: &str, len: usize| {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.resize(bytes.len() + len, 0);
+            std::fs::write(&path, bytes).unwrap();
+        };
+        write("{}", 0);
+        assert!(!open(Some(q8)), "empty header");
+        write(r#"{"x":{"shape":[1],"data_offsets":[0,2]}}"#, 2);
+        assert!(
+            matches!(open_weights(root.path(), Some(q8)), Err(InferenceError::InvalidSafetensors(msg)) if msg.contains("dtype"))
+        );
+        for (name, dtype, expected) in [
+            ("extra", "F16", false),
+            ("extra", "F32", false),
+            ("extra", "I16", false),
+            ("lm_head.weight", "BF16", false),
+            ("extra", "BF16", true),
+        ] {
+            let width = if dtype == "F32" { 4 } else { 2 };
+            let header = serde_json::json!({
+                "x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},
+                (name):{"dtype":dtype,"shape":[1],"data_offsets":[2,2+width]},
+            })
+            .to_string();
+            write(&header, 2 + width);
+            assert_eq!(open(Some(q8)), expected, "{name} {dtype}");
+            assert!(!open(None));
+        }
+        std::fs::rename(path, root.path().join("one.safetensors")).unwrap();
+        std::fs::write(
+            root.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"one.safetensors","extra":"one.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(!open(Some(q8)), "shard index");
     }
 }

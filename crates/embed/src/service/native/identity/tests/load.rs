@@ -1,6 +1,27 @@
 use super::*;
 
 #[tokio::test]
+async fn ordered_l2_changes_the_loaded_bert_identity_and_freezes_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    Inputs::new(false, 0).write(dir.path());
+    let service = || NativeEmbeddingService::with_bge_small_directory(dir.path());
+    let ordinary = service();
+    let initial = result(&ordinary, EmbeddingRole::Generic).await;
+    assert!(ordinary.load_with_ordered_l2().await.is_err());
+
+    let ordered = service().load_with_ordered_l2().await.unwrap();
+    let changed = result(&ordered, EmbeddingRole::Generic).await;
+    assert_ne!(known(&initial.identity), known(&changed.identity));
+    let LoadedModel::Bert { model, .. } = ordered.ensure_model().await.unwrap() else {
+        panic!("BERT load arm required")
+    };
+    assert_eq!(
+        model.normalization().policy_name(false),
+        "l2-ordered-f64-v1"
+    );
+}
+
+#[tokio::test]
 async fn successful_native_once_lock_binds_frozen_inputs_and_roles() {
     let dir = tempfile::tempdir().unwrap();
     let inputs = Inputs::new(false, 0);

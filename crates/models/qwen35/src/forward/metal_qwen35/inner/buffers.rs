@@ -1,21 +1,14 @@
 use super::*;
+use lattice_compute::forward::cpu::weight_matrix::WeightView;
 
 // ---------------------------------------------------------------------------
 // GPU Buffer Structures
 // ---------------------------------------------------------------------------
 
-/// A quantized weight buffer, paired with the byte offset within that buffer where
-/// the actual Q4 payload starts.
-///
-/// For whole-file mmap buffers (H1 optimisation): `buffer` spans the entire
-/// mmapped file and `payload_offset` skips the file header.  For regular
-/// `new_buffer_with_data` buffers (Q8_0 path and concatenated Q4 tensors):
-/// `payload_offset` is 0.  Dispatch helpers always bind via
-/// `enc.set_buffer(slot, Some(&qw.buffer), qw.payload_offset)` so both cases
-/// are handled uniformly.
+/// A quantized payload in a dedicated buffer, a checked Q8_0 subrange or a Q4 mapping.
 pub(crate) struct Q4WeightBuf {
     pub(super) buffer: Buffer,
-    /// Byte offset of Q4 payload within `buffer`.
+    /// Byte offset of the first block. Q8_0 subranges use the offset-aware GEMM path.
     pub(super) payload_offset: u64,
     // Keeps the mmap alive as long as the Metal buffer needs the memory.
     _mmap: Option<memmap2::Mmap>,
@@ -29,6 +22,44 @@ impl Q4WeightBuf {
             payload_offset: 0,
             _mmap: None,
         }
+    }
+
+    pub(super) fn gdn_q8_views(
+        &self,
+        split: u64,
+        rows: [usize; 2],
+        k: usize,
+    ) -> Result<(Self, Self), String> {
+        let [qkv, z] = rows;
+        let invalid = "invalid GDN Q8_0 views";
+        if self._mmap.is_some()
+            || self.payload_offset != 0
+            || qkv == 0
+            || z == 0
+            || k == 0
+            || !k.is_multiple_of(QK8_0)
+            || u32::try_from(k).is_err()
+            || qkv
+                .checked_add(z)
+                .and_then(|n| u32::try_from(n).ok())
+                .is_none()
+        {
+            return Err(invalid.into());
+        }
+        let stride = (k / QK8_0) as u64 * Q8_0_BLOCK_SIZE as u64;
+        if (qkv as u64).checked_mul(stride) != Some(split)
+            || (z as u64)
+                .checked_mul(stride)
+                .and_then(|n| split.checked_add(n))
+                != Some(self.buffer.length())
+        {
+            return Err(invalid.into());
+        }
+        // Retain the same Metal allocation. The split belongs to the Z binding only.
+        let qkv = Self::from_buffer(self.buffer.clone());
+        let mut z = Self::from_buffer(self.buffer.clone());
+        z.payload_offset = split;
+        Ok((qkv, z))
     }
 
     /// Wrap a no-copy Metal buffer backed by `mmap` with a non-zero payload offset.
@@ -213,7 +244,7 @@ pub(super) fn mmap_q3_weight(
     Ok(Q3WeightBuf::from_mmap(buf, header.payload_offset, mmap))
 }
 
-/// Reusable activation buffers on GPU (pre-allocated for single-token decode).
+/// One session's activation scratch. The fields below may share storage across disjoint phases.
 pub(crate) struct MetalQwen35Activations {
     pub(super) hidden: Buffer,      // [hidden_size]
     pub(super) residual: Buffer,    // [hidden_size]
@@ -223,8 +254,8 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) gate_z: Buffer,      // [q_dim] gate after scatter
     pub(super) k: Buffer,           // [kv_dim]
     pub(super) v: Buffer,           // [kv_dim]
-    pub(super) gate: Buffer, // [2 * intermediate_size] for Dense decode gate||up; batch uses first bp rows
-    pub(super) up: Buffer,   // [intermediate_size] kept for batch separate-buffer paths
+    pub(super) gate: Buffer, // Dense decode packs gate||up into two rows. Prefill uses one per token.
+    pub(super) up: Buffer,   // Separate up rows for batched prefill and verification.
     pub(super) ffn_out: Buffer, // [hidden_size]
     // GDN projection buffers
     pub(super) gdn_qkv: Buffer, // [qkv_dim]  — used by batch/prefill and CPU paths
@@ -232,8 +263,8 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) gdn_qkvz: Buffer, // [qkv_dim+output_dim] — decode-only fused projection scratch
     pub(super) gdn_key_scratch: Buffer, // [num_key_heads*(2*key_dim+1) + num_value_heads*2] — H3 split key/value scratch
     pub(super) gdn_raw_out: Buffer,     // [output_dim] — H1 raw recurrence output before norm+SiLU
-    pub(super) gdn_chunk: GdnChunkScratch, // chunked-scan scratch (default path; serial if LATTICE_GDN_CHUNKED=0)
-    pub(super) logits: Buffer,             // [vocab_size]
+    pub(super) gdn_chunk: Option<GdnChunkScratch>,
+    pub(super) logits: Buffer, // [vocab_size]
     // Top-k compact readback buffers (zero-initialized; sized for MAX_TOP_K=256).
     pub(super) topk_scratch_a: Buffer, // [first_pass_groups * MAX_TOP_K] TopKCandidate pairs
     pub(super) topk_scratch_b: Buffer, // same — ping-pong merge target
@@ -253,6 +284,123 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) final_hidden: Buffer, // [hidden_size]
     // MTP: logits for all K verified tokens (K <= MTP_VERIFY_MAX_TOKENS).
     pub(super) verify_logits: Buffer, // [MTP_VERIFY_MAX_TOKENS * vocab_size]
+}
+
+impl MetalQwen35Activations {
+    pub(super) fn new(
+        device: &Device,
+        cfg: &Qwen35Config,
+        max_cache_len: usize,
+        bp: usize,
+    ) -> Self {
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+        let inter = cfg.intermediate_size;
+        let gate = make_zero_buffer(device, bp.max(2) * inter, "act_gate");
+        let up = make_zero_buffer(device, bp * inter, "act_up");
+        // The MLP only writes gate/up after consuming the attention result.
+        // Match the largest views first so smaller ones can use any remaining slot.
+        let (projection, z, q_separated) = {
+            let mut free = [&gate, &up].into_iter().peekable();
+            let mut scratch = |width: usize, label: &str| {
+                let n = bp * width;
+                free.next_if(|b| b.length() / 4 >= n as u64)
+                    .cloned()
+                    .unwrap_or_else(|| make_zero_buffer(device, n, label))
+            };
+            // Attention writes its result after Q scatter or the last QKV history read.
+            (
+                scratch((2 * q_dim).max(qkv_dim).max(hidden), "act_projection"),
+                scratch(q_dim.max(output_dim), "act_z"),
+                scratch(q_dim, "act_q"),
+            )
+        };
+        Self {
+            hidden: make_zero_buffer(device, bp * hidden, "act_hidden"),
+            residual: make_zero_buffer(device, bp * hidden, "act_residual"),
+            attn_out: projection.clone(),
+            q: projection.clone(),
+            q_separated,
+            gate_z: z.clone(),
+            k: make_zero_buffer(device, bp * kv_dim, "act_k"),
+            v: make_zero_buffer(device, bp * kv_dim, "act_v"),
+            gate,
+            // O is consumed before up, which the activation consumes before down.
+            // The projection scratch can borrow gate, never up.
+            ffn_out: if hidden <= inter {
+                up.clone()
+            } else {
+                make_zero_buffer(device, bp * hidden, "act_ffn_out")
+            },
+            up,
+            gdn_qkv: projection,
+            gdn_z: z,
+            gdn_qkvz: make_zero_buffer(device, qkv_dim + output_dim, "act_gdn_qkvz"),
+            gdn_key_scratch: make_zero_buffer(
+                device,
+                cfg.linear_num_key_heads * (2 * cfg.linear_key_head_dim + 1)
+                    + cfg.linear_num_value_heads() * 2,
+                "act_gdn_key_scratch",
+            ),
+            gdn_raw_out: make_zero_buffer(device, output_dim, "act_gdn_raw_out"),
+            // The scan can be toggled after upload. Only geometry rules it out for good.
+            gdn_chunk: MetalQwen35State::supports_gdn_chunked_prefill(cfg).then(|| {
+                let num_chunks = bp.div_ceil(GDN_CHUNK_SIZE);
+                let num_vh = cfg.linear_num_value_heads();
+                let kd = cfg.linear_key_head_dim;
+                let vd = cfg.linear_value_head_dim;
+                let chunk_rows = num_chunks * num_vh * GDN_CHUNK_SIZE;
+                let c2 = num_chunks * num_vh * GDN_CHUNK_SIZE * GDN_CHUNK_SIZE;
+                GdnChunkScratch {
+                    q: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_q"),
+                    k: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k"),
+                    v: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_v"),
+                    beta_log_alpha: make_zero_buffer(device, chunk_rows * 2, "gdn_chunk_bla"),
+                    gamma: make_zero_buffer(device, chunk_rows, "gdn_chunk_gamma"),
+                    gamma_end: make_zero_buffer(device, num_chunks * num_vh, "gdn_chunk_gamma_end"),
+                    qk_l: make_zero_buffer(device, c2, "gdn_chunk_qkl"),
+                    w: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_w"),
+                    u: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_u"),
+                    r: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_r"),
+                    k_right: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k_right"),
+                    raw_out: make_zero_buffer(device, bp * output_dim, "gdn_chunk_raw_out"),
+                }
+            }),
+            // This `[vocab_size]` buffer is allocated
+            // once per session and reused for both the compact and exact
+            // routes, so a compact-only generation still carries it. Issue
+            // #171's threadgroup-reduction claim is about *dispatch*, not
+            // this allocation: the compact greedy/top-k path (see
+            // `use_compact` in `generate_streaming`/`generate_cache_aware`)
+            // never issues the full-logit GEMV or reads/writes this buffer
+            // per token, so no per-token full-logit materialization or
+            // readback happens on that path. Making the allocation itself
+            // lazy/optional is a separate, larger session-layout change
+            // (this buffer backs the exact fallback used by grammar,
+            // repetition penalty, and non-compact sampling) and is left as
+            // follow-up rather than attempted under this round's scope.
+            logits: make_zero_buffer(device, cfg.vocab_size, "act_logits"),
+            topk_scratch_a: {
+                let groups = cfg.vocab_size.div_ceil(1024);
+                make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_a")
+            },
+            topk_scratch_b: {
+                let groups = cfg.vocab_size.div_ceil(1024);
+                make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
+            },
+            attn_partials: flash_partials(device, cfg, max_cache_len),
+            pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
+            final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
+            verify_logits: make_zero_buffer(
+                device,
+                MTP_VERIFY_MAX_TOKENS * cfg.vocab_size,
+                "act_verify_logits",
+            ),
+        }
+    }
 }
 
 /// KV cache for full-attention layers stored in Metal unified memory.
@@ -308,69 +456,169 @@ pub(super) const Q4_0_BLOCK_SIZE: usize = 20;
 /// Returns `Err` if any element in `src` is non-finite (NaN or ±inf).
 /// IEEE 754: `NaN > x` is always false, so a fold-max over NaN leaves
 /// `amax` unchanged and the NaN is silently cast to 0 by the `clamp` below.
+#[cfg(test)]
 pub(super) fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>, String> {
-    assert_eq!(src.len() % QK8_0, 0);
-    let nblocks = src.len() / QK8_0;
-    let mut packed = Vec::with_capacity(nblocks * Q8_0_BLOCK_SIZE);
-    for b in 0..nblocks {
-        let block = &src[b * QK8_0..(b + 1) * QK8_0];
-        for &v in block {
-            if !v.is_finite() {
-                return Err(format!(
-                    "Q8_0 weight block {b} contains a non-finite value ({v}); \
-                     source weights must be finite"
-                ));
-            }
-        }
-        let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        packed.extend_from_slice(&f32_to_f16(d).to_ne_bytes());
-        for &v in block {
-            packed.push((v * id).round().clamp(-127.0, 127.0) as i8 as u8);
-        }
+    let (blocks, tail) = src.as_chunks::<QK8_0>();
+    assert!(tail.is_empty());
+    let mut packed = Vec::with_capacity(blocks.len() * Q8_0_BLOCK_SIZE);
+    for (b, block) in blocks.iter().enumerate() {
+        packed.extend_from_slice(&pack_q8_block(b, block)?);
     }
     Ok(packed)
 }
 
-/// Create a Metal buffer with Q8_0 quantized weights from f32 data.
-pub(super) fn make_buffer_q8_0(
-    device: &Device,
-    data: &[f32],
-    label: &str,
-) -> Result<Buffer, String> {
-    assert_eq!(data.len() % QK8_0, 0);
-    let packed = quantize_row_q8_0(data)?;
-    let byte_len = packed.len() as u64;
-    let buf = device.new_buffer_with_data(
-        packed.as_ptr() as *const _,
-        byte_len,
-        MTLResourceOptions::StorageModeShared,
-    );
-    buf.set_label(label);
-    Ok(buf)
+#[inline]
+fn pack_q8_block(b: usize, block: &[f32; QK8_0]) -> Result<[u8; Q8_0_BLOCK_SIZE], String> {
+    for &v in block {
+        if !v.is_finite() {
+            return Err(format!(
+                "Q8_0 weight block {b} contains a non-finite value ({v}); \
+                     source weights must be finite"
+            ));
+        }
+    }
+    let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let d = amax / 127.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let mut bytes = [0; Q8_0_BLOCK_SIZE];
+    bytes[..2].copy_from_slice(&f32_to_f16(d).to_ne_bytes());
+    for (value, &v) in bytes[2..].iter_mut().zip(block) {
+        *value = (v * id).round().clamp(-127.0, 127.0) as i8 as u8;
+    }
+    Ok(bytes)
 }
 
-pub(super) fn make_buffer_q4_0(
+pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
+    let bytes = std::mem::size_of_val(blocks);
+    let chunks = blocks.iter().map(|block| {
+        let mut out = [0u8; 2 * QK8_0];
+        for (dest, &word) in out.chunks_exact_mut(2).zip(block) {
+            dest.copy_from_slice(
+                &f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(word)).to_ne_bytes(),
+            );
+        }
+        Ok(out)
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.f16", chunks)
+}
+
+fn bf16_blocks(
+    words: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<(&[[u16; QK8_0]], usize), String> {
+    if rows == 0
+        || cols == 0
+        || !cols.is_multiple_of(QK8_0)
+        || rows.checked_mul(cols) != Some(words.len())
+    {
+        return Err("invalid Q8_0 embedding dimensions".into());
+    }
+    let (blocks, tail) = words.as_chunks::<QK8_0>();
+    debug_assert!(tail.is_empty());
+    let bytes = blocks
+        .len()
+        .checked_mul(Q8_0_BLOCK_SIZE)
+        .ok_or("Q8_0 embedding size overflow")?;
+    Ok((blocks, bytes))
+}
+
+fn bf16_head(device: &Device, blocks: &[[u16; QK8_0]], bytes: usize) -> Result<Buffer, String> {
+    let chunks = blocks.iter().enumerate().map(|(b, words)| {
+        pack_q8_block(b, &words.map(lattice_weights::half_bits::bf16_bits_to_f32))
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.q8", chunks)
+}
+
+pub(super) fn bf16_tables(
     device: &Device,
-    data: &[f32],
+    words: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<(Buffer, Buffer), String> {
+    let (blocks, bytes) = bf16_blocks(words, rows, cols)?;
+    let lookup = bf16_lookup(device, blocks)?;
+    Ok((lookup, bf16_head(device, blocks, bytes)?))
+}
+
+pub(super) fn convert_lookup(words: &mut [u16]) {
+    for word in words {
+        *word = f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(*word));
+    }
+}
+
+pub(super) fn owned_bf16_tables(
+    device: &Device,
+    mut words: Vec<u16>,
+    rows: usize,
+    cols: usize,
+) -> Result<(EmbeddingTable, Buffer), String> {
+    let (blocks, bytes) = bf16_blocks(&words, rows, cols)?;
+    // Rounding the shared source to F16 first can change the Q8 output.
+    let head = bf16_head(device, blocks, bytes)?;
+    convert_lookup(&mut words);
+    Ok((EmbeddingTable::owned_f16(words, rows, cols)?, head))
+}
+
+/// Blocks of `width` weights in `parts`, or an error when a part does not fill whole ones.
+fn whole_blocks(parts: &[WeightView<'_>], width: usize, label: &str) -> Result<usize, String> {
+    let mut blocks = 0;
+    for len in parts.iter().map(|part| part.len()) {
+        if !len.is_multiple_of(width) {
+            return Err(format!(
+                "{label}: {len} weights do not fill blocks of {width}"
+            ));
+        }
+        blocks += len / width;
+    }
+    Ok(blocks)
+}
+
+/// Create a Metal buffer that holds `parts` one after another as Q8_0 blocks.
+///
+/// Each block goes into the buffer as it is made, so no f32 copy and no packed copy of a matrix
+/// is allocated: once freed, blocks of that size can stay charged to the process. An error
+/// counts blocks from the start of the buffer.
+pub(super) fn make_buffer_q8_0(
+    device: &Device,
+    parts: &[WeightView<'_>],
     label: &str,
 ) -> Result<Buffer, String> {
-    assert_eq!(
-        data.len() % QK4_0,
-        0,
-        "make_buffer_q4_0: data length {} not divisible by {QK4_0}",
-        data.len()
-    );
-    let packed = quantize_row_q4_0(data).map_err(|e| e.to_string())?;
-    let byte_len = packed.len() as u64;
-    let buf = device.new_buffer_with_data(
-        packed.as_ptr() as *const _,
-        byte_len,
-        MTLResourceOptions::StorageModeShared,
-    );
-    buf.set_label(label);
-    Ok(buf)
+    let bytes = whole_blocks(parts, QK8_0, label)? * Q8_0_BLOCK_SIZE;
+    let values = parts.iter().flat_map(|part| {
+        (0..part.len() / QK8_0).map(move |b| {
+            let mut block = [0.0; QK8_0];
+            part.copy_row_into(b, &mut block);
+            block
+        })
+    });
+    let blocks = values
+        .enumerate()
+        .map(|(b, block)| pack_q8_block(b, &block).map_err(|e| format!("{label}: {e}")));
+    lattice_metal_runtime::upload_bytes(device, bytes, label, blocks)
+}
+
+/// [`make_buffer_q8_0`] for Q4_0 blocks, which are packed a short run at a time. An error names
+/// the buffer and not the block.
+pub(super) fn make_buffer_q4_0(
+    device: &Device,
+    parts: &[WeightView<'_>],
+    label: &str,
+) -> Result<Buffer, String> {
+    const RUN: usize = 64;
+    let bytes = whole_blocks(parts, QK4_0, label)? * Q4_0_BLOCK_SIZE;
+    let runs = parts.iter().flat_map(|part| {
+        let blocks = part.len() / QK4_0;
+        (0..blocks).step_by(RUN).map(move |first| {
+            let mut values = [0.0; RUN * QK4_0];
+            let values = &mut values[..(blocks - first).min(RUN) * QK4_0];
+            for (b, block) in values.chunks_exact_mut(QK4_0).enumerate() {
+                part.copy_row_into(first + b, block);
+            }
+            quantize_row_q4_0(values).map_err(|e| format!("{label}: {e}"))
+        })
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, label, runs)
 }
 
 pub(super) fn make_zero_buffer(device: &Device, num_floats: usize, label: &str) -> Buffer {

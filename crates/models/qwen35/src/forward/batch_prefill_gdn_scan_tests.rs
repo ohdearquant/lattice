@@ -1,6 +1,6 @@
 use super::super::tests::tiny_test_config;
 use super::*;
-use crate::attention::gdn::require_qwen35_gdn_geometry;
+use crate::attention::gdn::{GatedDeltaNetWeights, require_qwen35_gdn_geometry};
 
 fn noise(rng: &mut u64, len: usize, scale: f32) -> Vec<f32> {
     (0..len)
@@ -142,9 +142,9 @@ fn assert_scans_match(cfg: &Qwen35Config, seq_len: usize, warm: bool, seed: u64)
         let work = workspace.work();
         pool.install(|| {
             if by_head {
-                scan_by_head(cfg, &weights, &mut state, seq_len, rows, work);
+                scan_by_head(cfg, &weights.view(), &mut state, seq_len, rows, work);
             } else {
-                scan_per_token(cfg, &weights, &mut state, seq_len, rows, work, 0);
+                scan_per_token(cfg, &weights.view(), &mut state, seq_len, rows, work, 0);
             }
         });
         (if by_head { z } else { out }, state)
@@ -209,7 +209,7 @@ fn one_head_step_matches_the_token_loop_bitwise() {
         };
         scan_per_token(
             &cfg,
-            &weights,
+            &weights.view(),
             &mut expected_state,
             seq_len,
             rows,
@@ -246,7 +246,7 @@ fn one_head_step_matches_the_token_loop_bitwise() {
         delta: &mut workspace.delta[..d.value_dim],
         out_head: &mut workspace.out_head[..d.value_dim],
     };
-    scan_head(&d, &weights, rows, h, seq_len, work);
+    scan_head(&d, &weights.view(), rows, h, seq_len, work);
 
     let expected_head: Vec<f32> = (0..seq_len)
         .flat_map(|t| {

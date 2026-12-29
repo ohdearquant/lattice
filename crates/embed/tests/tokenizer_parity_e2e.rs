@@ -7,10 +7,12 @@
 //! longest-match) are correctly wired through the `BertModel` load path that
 //! `NativeEmbeddingService` uses internally.
 //!
-//! Tests operate at the **tokenized-ID level** so no model weight files are
+//! The committed cases operate at the **tokenized-ID level** so no model weight files are
 //! required.  Tokenizer fixtures are committed under
 //! crates/inference/tests/fixtures/tokenizers/ and are read via a relative
 //! path from this crate's manifest directory so tests run on a clean checkout.
+//!
+//! The optional EmbeddingGemma 2 case loads a local snapshot for the model's BOS/EOS path.
 //!
 //! Run:
 //!   cargo test -p lattice-embed --test tokenizer_parity_e2e
@@ -255,5 +257,32 @@ fn embed_service_qwen_tokenizer_parity() {
             row.input_ids.as_slice(),
             "Qwen HF row {case} input_ids"
         );
+    }
+}
+
+#[cfg(feature = "native")]
+#[path = "fixtures/parity.rs"]
+mod parity;
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "requires the local EmbeddingGemma 2 snapshot"]
+fn embeddinggemma_2_tokenizer_parity() {
+    use lattice_embed::{EmbeddingModel, EmbeddingRole};
+    use lattice_model_embeddinggemma2::model::EmbeddingGemma2Model;
+
+    let Some(dir) = parity::model_dir(
+        "embeddinggemma_2_tokenizer_parity",
+        EmbeddingModel::EmbeddingGemma2,
+    ) else {
+        return;
+    };
+    let model = EmbeddingGemma2Model::from_model_dir(&dir).unwrap();
+    for role in [EmbeddingRole::Query, EmbeddingRole::Passage] {
+        for row in parity::embeddinggemma_2_rows(role) {
+            let text = format!("{}{}", row.prompt_prefix, row.input);
+            let ids = model.tokenize(&text).unwrap();
+            assert_eq!(ids, row.input_ids, "[{role:?}] {:?}", row.input);
+        }
     }
 }

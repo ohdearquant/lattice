@@ -658,7 +658,7 @@ fn load_real_qwen35_0_8b_q4_dir_or_skip() -> Option<(std::path::PathBuf, Qwen35C
 /// Test-only: recompile `MSL_SOURCE` and build the pipeline for a single
 /// named kernel, bypassing the group_size-based variant selection that
 /// `MetalQwen35Engine::new`/`from_q4_dir` perform at load time. Used to
-/// force the pre-specialization-equivalent g8 (`MAX_GRP=8`) prefill
+/// force the g8 (`MAX_GRP=8`) prefill
 /// attention variant onto an already-constructed state's pipeline table,
 /// so a live in-session reference is available without a second model
 /// checkpoint (see `prefill_g4_variant_matches_g8_reference_argmax_topk`).
@@ -717,6 +717,47 @@ fn prefill_maxgrp_suffix_rounds_up_never_down() {
     );
 }
 
+pub(super) fn finite_vocab_gap(left: &[f32], right: &[f32], vocab: usize) -> Result<f32, String> {
+    if vocab == 0 || left.len() != vocab || right.len() != vocab {
+        return Err(format!(
+            "expected a nonempty vocabulary of size {vocab}, got {} and {}",
+            left.len(),
+            right.len()
+        ));
+    }
+    let mut max = 0.0_f32;
+    for (token, (&a, &b)) in left.iter().zip(right).enumerate() {
+        // f32::max discards a single NaN. Subtracting finite extremes can also overflow.
+        let gap = (a - b).abs();
+        if !gap.is_finite() {
+            return Err(format!("non-finite gap at token {token}: {a} vs {b}"));
+        }
+        max = max.max(gap);
+    }
+    Ok(max)
+}
+
+#[test]
+fn finite_vocab_gap_checks_every_token() {
+    let row = [4.0, 3.0, 2.0, 1.0, -2.0];
+    let mut other = row;
+    other[4] -= 0.25;
+    assert_eq!(finite_vocab_gap(&row, &other, 5), Ok(0.25));
+    other[0] += 0.5;
+    assert_eq!(finite_vocab_gap(&row, &other, 5), Ok(0.5));
+    assert_eq!(finite_vocab_gap(&row, &row, 5), Ok(0.0));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        other[4] = bad;
+        assert!(finite_vocab_gap(&row, &other, 5).is_err());
+        assert!(finite_vocab_gap(&other, &row, 5).is_err());
+    }
+    assert!(finite_vocab_gap(&[f32::MAX], &[f32::MIN], 1).is_err());
+    assert!(finite_vocab_gap(&row[..4], &row, 5).is_err());
+    assert!(finite_vocab_gap(&row, &row[..4], 5).is_err());
+    assert!(finite_vocab_gap(&row, &row, 4).is_err());
+    assert!(finite_vocab_gap(&[], &[], 0).is_err());
+}
+
 /// Rung-0 occupancy change (group_size-specialized `MAX_GRP` prefill
 /// attention kernel, measured -17.4% TTFT@4096 on the 0.8b model at
 /// `MAX_GRP=4`): a PURE occupancy change — the `MAX_GRP` rows above a
@@ -727,9 +768,9 @@ fn prefill_maxgrp_suffix_rounds_up_never_down() {
 /// qwen3.5-0.8b-q4 has group_size=4 (8 attention heads / 2 KV heads),
 /// so production loading now selects the g4 variant. This test builds
 /// a second, independently-loaded state and forces its prefill
-/// pipeline fields to the g8 variant (byte-for-byte equivalent to the
-/// pre-change `MAX_GRP=8` kernel) as a live in-session reference, then
-/// asserts the two variants agree exactly on a fixed synthetic prompt.
+/// pipeline fields to the g8 variant (the same kernel body with
+/// `MAX_GRP=8`) as a live in-session reference, then asserts the two
+/// variants agree exactly on a fixed synthetic prompt.
 /// Any divergence is a wiring bug (wrong variant name, broken
 /// selection) — NOT expected numeric drift, per the task's bit-identical
 /// claim: the real per-row compute (`group_size`-bounded loops) indexes
@@ -771,7 +812,7 @@ fn prefill_g4_variant_matches_g8_reference_argmax_topk() {
             .expect("load qwen3.5-0.8b-q4 (g4 production selection)");
 
     // Path B: independently-loaded state with its prefill pipelines
-    // forced to the g8 (pre-change-equivalent) variant.
+    // forced to the g8 variant.
     let mut state_g8 =
         MetalQwen35State::from_q4_dir(&q4_dir, tokenizer_path.as_path(), &cfg, max_cache_len)
             .expect("load qwen3.5-0.8b-q4 (forced g8 reference)");
@@ -794,17 +835,10 @@ fn prefill_g4_variant_matches_g8_reference_argmax_topk() {
     let logits_g4 = state_g4.forward_prefill(&tokens);
     let logits_g8 = state_g8.forward_prefill(&tokens);
 
-    assert_eq!(logits_g4.len(), cfg.vocab_size);
-    assert_eq!(logits_g8.len(), cfg.vocab_size);
-
+    let max_abs_diff = finite_vocab_gap(&logits_g4, &logits_g8, cfg.vocab_size)
+        .expect("complete, finite g4 and g8 prefill logits");
     let top4_g4 = cpu_topk_token_ids(&logits_g4, 4);
     let top4_g8 = cpu_topk_token_ids(&logits_g8, 4);
-
-    let max_abs_diff = logits_g4
-        .iter()
-        .zip(logits_g8.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
 
     eprintln!(
         "prefill g4-vs-g8 parity: argmax_g4={}, argmax_g8={}, top4_g4={top4_g4:?}, \
