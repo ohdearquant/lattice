@@ -263,7 +263,7 @@ pub struct InferenceToken {
 /// The worker owns:
 /// - A [`SequenceManager`] for per-sequence token state and KV page tables.
 /// - A [`GdnStatePool`] for per-sequence GDN recurrent state.
-/// - A shared [`PagePool`] for KV page allocation.
+/// - A [`PagePool`] of page IDs. The forward closure owns the KV vectors.
 /// - A [`FifoScheduler`] for admission and batch selection.
 ///
 /// On each call to [`BatchWorker::step`], it runs one full iteration:
@@ -293,18 +293,14 @@ impl BatchWorker {
     /// # Arguments
     ///
     /// * `config` — Batching parameters (max_batch_size, chunk_size, etc.).
-    /// * `kv_pool_config` — Paged KV cache config; the worker creates its own
-    ///   `PagePool` from this.
+    /// * `kv_pool_config` — Page size and admission capacity.
     /// * `s_floats_per_slot` — GDN s_matrix floats per concurrent sequence.
     /// * `conv_floats_per_slot` — GDN conv buffer floats per concurrent sequence.
     /// * `eos_token_id` — Token ID that signals end-of-sequence, if any.
     ///
     /// # Deprecated
     ///
-    /// This constructor skips [`BatchConfig::validate`] and builds its pools
-    /// through the unchecked `PagePool::new` / `GdnStatePool::new` path, so an
-    /// invalid config or an overflowing page geometry is accepted here and
-    /// surfaces later as an allocator panic or a wrong-sized pool.
+    /// This constructor skips [`BatchConfig::validate`] and page geometry checks.
     /// [`BatchWorker::try_new`] takes the same arguments and returns
     /// `InferenceError::InvalidInput` instead. Retained only so the 0.7.x line
     /// stays source-compatible; scheduled for removal in 0.8.0.
@@ -319,27 +315,16 @@ impl BatchWorker {
         conv_floats_per_slot: usize,
         eos_token_id: Option<u32>,
     ) -> Self {
-        let floats_per_page = kv_pool_config.floats_per_page_pub();
         #[allow(deprecated)]
-        let kv_pool = PagePool::new(kv_pool_config.max_pages, floats_per_page);
+        let kv = PagePool::new(kv_pool_config.max_pages, 0);
+        let page_size = kv_pool_config.page_size;
         #[allow(deprecated)]
-        let gdn_pool = GdnStatePool::new(
+        let gdn = GdnStatePool::new(
             config.max_batch_size,
             s_floats_per_slot,
             conv_floats_per_slot,
         );
-        let scheduler = FifoScheduler::new(config.clone());
-        Self {
-            config,
-            seq_manager: SequenceManager::new(),
-            gdn_pool,
-            kv_pool,
-            kv_page_size: kv_pool_config.page_size,
-            scheduler,
-            samplers: HashMap::new(),
-            eos_token_id,
-            output_buffer: VecDeque::new(),
-        }
+        Self::with_pools(config, page_size, kv, gdn, eos_token_id)
     }
 
     /// Fallible constructor — validates the batch configuration and returns
@@ -352,30 +337,42 @@ impl BatchWorker {
         eos_token_id: Option<u32>,
     ) -> Result<Self, InferenceError> {
         config.validate().map_err(InferenceError::InvalidInput)?;
-        if kv_pool_config.page_size == 0 {
+        let page_size = kv_pool_config.page_size;
+        if page_size == 0 {
             return Err(InferenceError::InvalidInput(
                 "PagedKVCacheConfig.page_size must be non-zero".into(),
             ));
         }
         let floats_per_page = kv_pool_config.try_floats_per_page_pub()?;
-        let kv_pool = PagePool::try_new(kv_pool_config.max_pages, floats_per_page)?;
-        let gdn_pool = GdnStatePool::try_new(
+        PagePool::checked_data_len(kv_pool_config.max_pages, floats_per_page)?;
+        let kv = PagePool::try_new(kv_pool_config.max_pages, 0)?;
+        let gdn = GdnStatePool::try_new(
             config.max_batch_size,
             s_floats_per_slot,
             conv_floats_per_slot,
         )?;
+        Ok(Self::with_pools(config, page_size, kv, gdn, eos_token_id))
+    }
+
+    fn with_pools(
+        config: BatchConfig,
+        kv_page_size: usize,
+        kv_pool: PagePool,
+        gdn_pool: GdnStatePool,
+        eos_token_id: Option<u32>,
+    ) -> Self {
         let scheduler = FifoScheduler::new(config.clone());
-        Ok(Self {
+        Self {
             config,
             seq_manager: SequenceManager::new(),
             gdn_pool,
             kv_pool,
-            kv_page_size: kv_pool_config.page_size,
+            kv_page_size,
             scheduler,
             samplers: HashMap::new(),
             eos_token_id,
             output_buffer: VecDeque::new(),
-        })
+        }
     }
 
     /// Submit a new inference request.

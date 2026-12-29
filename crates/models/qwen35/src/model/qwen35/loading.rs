@@ -34,15 +34,33 @@ fn source_tensor_prefix<T: TensorSource + ?Sized>(
 pub(super) fn validate_required_tensor_names<T: TensorSource + ?Sized>(
     source: &mut T,
     validated_cfg: &ValidatedQwen35Config,
-) -> Result<(), InferenceError> {
+) -> Result<Vec<String>, InferenceError> {
     let cfg: &Qwen35Config = validated_cfg;
     let prefix = source_tensor_prefix(source)?;
-    for name in qwen_required_tensor_names_with_prefix(cfg, prefix) {
-        if !source.has_tensor(&name)? {
-            return Err(InferenceError::MissingTensor(name));
+    let names = qwen_required_tensor_names_with_prefix(cfg, prefix);
+    for name in &names {
+        if !source.has_tensor(name)? {
+            return Err(InferenceError::MissingTensor(name.clone()));
         }
     }
-    Ok(())
+    Ok(names)
+}
+
+// A shard index only maps names to files. Read the matrix dtypes from the same
+// opened shards the upload will use, after validating every required name.
+pub(super) fn indexed_matrices_are_bf16(
+    source: &mut dyn TensorSource,
+    names: &[String],
+) -> Result<bool, InferenceError> {
+    let mut all = true;
+    for name in names.iter().filter(|name| bf16_store_holds_as_bits(name)) {
+        match source.tensor_dtype(name)?.as_deref() {
+            Some("BF16") => {}
+            Some(_) => all = false,
+            None => return Err(InferenceError::MissingTensor(name.clone())),
+        }
+    }
+    Ok(all)
 }
 
 /// Loads and shape-checks a tensor, validating the declared shape against

@@ -1,6 +1,7 @@
 //! Qwen3.5 model type, safetensors loader, accessors, LoRA setter, train-backward weight accessors, and layer weight statistics.
 use super::loading::{
-    WeightLoadReport, WeightReader, load_mapped_weights, validate_required_tensor_names,
+    WeightLoadReport, WeightReader, indexed_matrices_are_bf16, load_mapped_weights,
+    validate_required_tensor_names,
 };
 #[cfg(feature = "train-backward")]
 use super::weights::AttentionWeights;
@@ -84,26 +85,51 @@ type CpuServiceOpen<F> = Result<(F, BpeTokenizer), InferenceError>;
 
 type Q8Upload = fn(&Qwen35Config) -> bool;
 
-type OpenedWeights = (Box<dyn TensorSource>, Option<Q8Upload>);
+enum MetalSource {
+    Uniform(Q8Upload),
+    Indexed(Q8Upload),
+}
+
+enum WeightSource {
+    Single(Box<dyn TensorSource>),
+    Indexed(Box<ShardedSafetensors>),
+}
+
+impl WeightSource {
+    fn as_mut(&mut self) -> &mut dyn TensorSource {
+        match self {
+            Self::Single(source) => source.as_mut(),
+            Self::Indexed(source) => source.as_mut(),
+        }
+    }
+}
+
+type OpenedWeights = (WeightSource, Option<MetalSource>);
 
 fn open_weights(path: &Path, upload: Option<Q8Upload>) -> Result<OpenedWeights, InferenceError> {
     let model_path = path.join("model.safetensors");
     let index_path = path.join("model.safetensors.index.json");
-    if model_path.exists() {
-        let (mut source, uniform_bf16) = SafetensorsFile::open_owned_with_bf16_status(&model_path)?;
-        let metal = match upload {
-            Some(uses_q8) if uniform_bf16 && !source.has_tensor("lm_head.weight")? => Some(uses_q8),
-            _ => None,
-        };
-        return Ok((source, metal));
+    let (mut source, metal): OpenedWeights = if model_path.exists() {
+        let (source, uniform_bf16) = SafetensorsFile::open_owned_with_bf16_status(&model_path)?;
+        (
+            WeightSource::Single(source),
+            upload.filter(|_| uniform_bf16).map(MetalSource::Uniform),
+        )
+    } else if index_path.exists() {
+        (
+            WeightSource::Indexed(Box::new(ShardedSafetensors::open_index(&index_path)?)),
+            upload.map(MetalSource::Indexed),
+        )
+    } else {
+        return Err(InferenceError::ModelNotFound(format!(
+            "missing model.safetensors or model.safetensors.index.json in {}",
+            path.display()
+        )));
+    };
+    if metal.is_some() && source.as_mut().has_tensor("lm_head.weight")? {
+        return Ok((source, None));
     }
-    if index_path.exists() {
-        return Ok((Box::new(ShardedSafetensors::open_index(&index_path)?), None));
-    }
-    Err(InferenceError::ModelNotFound(format!(
-        "missing model.safetensors or model.safetensors.index.json in {}",
-        path.display()
-    )))
+    Ok((source, metal))
 }
 
 fn compact_staging(cfg: &Qwen35Config, upload: Option<Q8Upload>) -> bool {
@@ -157,13 +183,22 @@ impl Qwen35Checkpoint {
         // body.
         let config = Qwen35Config::from_model_dir_validated(path)?;
 
-        validate_required_tensor_names(source.as_mut(), &config)?;
-
-        let store = if compact_staging(&config, metal) {
-            CpuWeightStore::Bf16
-        } else {
-            store
+        let names = validate_required_tensor_names(source.as_mut(), &config)?;
+        let (source, compact): (Box<dyn TensorSource>, bool) = match (source, metal) {
+            (WeightSource::Single(source), Some(MetalSource::Uniform(q8))) => {
+                (source, compact_staging(&config, Some(q8)))
+            }
+            (WeightSource::Indexed(mut source), Some(MetalSource::Indexed(q8)))
+                if !config.is_moe() && config.tie_word_embeddings && q8(&config) =>
+            {
+                let compact =
+                    source.check_bf16_window(|reader| indexed_matrices_are_bf16(reader, &names))?;
+                (source, compact)
+            }
+            (WeightSource::Single(source), _) => (source, false),
+            (WeightSource::Indexed(source), _) => (source, false),
         };
+        let store = if compact { CpuWeightStore::Bf16 } else { store };
         Ok(Self {
             source,
             config,
@@ -350,8 +385,10 @@ impl Qwen35Model {
     }
 
     /// Open and check a checkpoint for a standalone Metal upload, which then reads the weights
-    /// one layer at a time. With no `store` given, BF16 is preserved only for the measured Q8_0
-    /// layout. The same validated file supplies eligibility and bounded reads for all-BF16 input.
+    /// one layer at a time. Automatic Q8_0 staging preserves BF16 for the measured single-file
+    /// layout and for dense indexed checkpoints with tied embeddings, no separate head and
+    /// BF16 matrices. For a single indexed shard, a bounded buffer reads the matrices
+    /// through the descriptor that supplied their dtypes.
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     #[doc(hidden)]
     pub fn stage_for_metal(
@@ -360,7 +397,7 @@ impl Qwen35Model {
     ) -> Result<Qwen35Checkpoint, InferenceError> {
         match store {
             Some(store) => Qwen35Checkpoint::open(path, store, None),
-            None => Qwen35Checkpoint::open(path, CpuWeightStore::F32, Some(Self::uploads_q8)),
+            None => Qwen35Checkpoint::open(path, CpuWeightStore::F32, Some(Self::can_stage_q8)),
         }
     }
 
@@ -765,7 +802,7 @@ mod staging_tests {
     }
 
     #[test]
-    fn compact_staging_requires_a_single_uniform_bf16_source() {
+    fn single_file_staging_requires_uniform_bf16_without_a_head() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("model.safetensors");
         let open = |upload| open_weights(root.path(), upload).unwrap().1.is_some();
@@ -805,6 +842,181 @@ mod staging_tests {
             r#"{"weight_map":{"x":"one.safetensors","extra":"one.safetensors"}}"#,
         )
         .unwrap();
-        assert!(!open(Some(q8)), "shard index");
+        let candidate = open_weights(root.path(), Some(q8)).unwrap().1;
+        assert!(matches!(candidate, Some(MetalSource::Indexed(_))));
+        assert!(!open(None));
+    }
+
+    const EMBED: &str = "model.language_model.embed_tokens.weight";
+    const DOWN: &str = "model.language_model.layers.3.mlp.down_proj.weight";
+
+    fn indexed() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::qwen35_checkpoint_fixture::{write_checkpoint, write_checkpoint_with_tokenizer};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("indexed");
+        let wide = root.path().join("wide");
+        write_checkpoint_with_tokenizer(&dir, 7, "{}", true).unwrap();
+        write_checkpoint(&wide).unwrap();
+        for (from, shard) in [(&dir, "half.safetensors"), (&wide, "wide.safetensors")] {
+            std::fs::rename(from.join("model.safetensors"), dir.join(shard)).unwrap();
+        }
+        (root, dir)
+    }
+
+    fn write_index(dir: &Path, overrides: &[(&str, &str)]) {
+        let cfg = Qwen35Config::from_model_dir_validated(dir).unwrap();
+        let mut weights: std::collections::BTreeMap<_, _> =
+            lattice_arch::qwen35_tensors::qwen_required_tensor_names(&cfg)
+                .into_iter()
+                .map(|name| (name, "half.safetensors"))
+                .collect();
+        for &(name, file) in overrides {
+            weights.insert(name.to_owned(), file);
+        }
+        let index = serde_json::json!({ "weight_map": weights });
+        std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+    }
+
+    #[test]
+    fn automatic_indexed_store_requires_bf16_for_every_matrix_only() {
+        use CpuWeightStore::{Bf16, F32};
+        let (_root, dir) = indexed();
+        let open = |upload| Qwen35Checkpoint::open(&dir, F32, upload).unwrap();
+        let q8: Q8Upload = |_| true;
+        write_index(&dir, &[]);
+        let staged = open(Some(q8));
+        assert_eq!(staged.weight_load_report().store(), Bf16);
+        assert_eq!(staged.weight_load_report().held_as(Bf16), 0);
+        let cpu = open(None);
+        let q4 = open(Some(|_| false));
+        assert_eq!(cpu.weight_load_report().store(), F32);
+        assert_eq!(q4.weight_load_report().store(), F32);
+
+        let tail = dir.join("tail.safetensors");
+        std::fs::copy(dir.join("half.safetensors"), &tail).unwrap();
+        write_index(
+            &dir,
+            &[
+                (DOWN, "tail.safetensors"),
+                ("model.language_model.norm.weight", "wide.safetensors"),
+            ],
+        );
+        let mut staged = open(Some(q8));
+        // A second open by pathname would now fail.
+        std::fs::rename(tail, dir.join("moved.safetensors")).unwrap();
+        let (_, report) = staged.reader().unwrap().all().unwrap();
+        assert_eq!(report.count("BF16", Bf16), 26);
+        assert_eq!(report.count("F32", F32), 1);
+
+        for name in [EMBED, DOWN, "lm_head.weight"] {
+            write_index(&dir, &[(name, "wide.safetensors")]);
+            let mut fallback = open(Some(q8));
+            assert_eq!(fallback.weight_load_report().store(), F32, "{name}");
+            let (_, report) = fallback.reader().unwrap().all().unwrap();
+            assert_eq!(report.held_as(Bf16), 0, "{name}");
+        }
+
+        write_index(&dir, &[(DOWN, "wide.safetensors")]);
+        let mut explicit = Qwen35Checkpoint::open(&dir, Bf16, None).unwrap();
+        let (_, report) = explicit.reader().unwrap().all().unwrap();
+        assert_eq!(report.held_as(Bf16), 25);
+    }
+
+    #[test]
+    fn automatic_single_shard_keeps_the_checked_file_and_store() {
+        use CpuWeightStore::{Bf16, F32};
+        let (_root, dir) = indexed();
+        write_index(&dir, &[]);
+        let mut auto = Qwen35Checkpoint::open(&dir, F32, Some(|_| true)).unwrap();
+        let mut explicit = Qwen35Checkpoint::open(&dir, Bf16, None).unwrap();
+        // Pin the mapped reference before replacing the path.
+        assert_eq!(
+            explicit.source.tensor_dtype(EMBED).unwrap().as_deref(),
+            Some("BF16")
+        );
+        let first = dir.join("half.safetensors");
+        std::fs::rename(&first, dir.join("original.safetensors")).unwrap();
+        std::fs::write(&first, b"broken").unwrap();
+        let reference = explicit.source.get_bf16_bits_owned(EMBED).unwrap().unwrap();
+        assert_eq!(
+            auto.source.get_bf16_bits_owned(EMBED).unwrap(),
+            Some(reference)
+        );
+        let (_, report) = auto.reader().unwrap().all().unwrap();
+        assert_eq!(report.count("BF16", Bf16), 26);
+        assert_eq!(report.store(), Bf16);
+    }
+
+    #[test]
+    fn indexed_window_checks_names_before_opening_the_only_shard() {
+        use CpuWeightStore::{Bf16, F32};
+        let (_root, dir) = indexed();
+        write_index(&dir, &[]);
+        std::fs::write(dir.join("half.safetensors"), b"broken").unwrap();
+        let q4: Q8Upload = |_| false;
+        for (store, upload) in [(F32, None), (Bf16, None), (F32, Some(q4))] {
+            let mut mapped = Qwen35Checkpoint::open(&dir, store, upload).unwrap();
+            assert!(matches!(
+                mapped.reader().unwrap().embedding(),
+                Err(InferenceError::InvalidSafetensors(_))
+            ));
+        }
+        let auto = || Qwen35Checkpoint::open(&dir, F32, Some(|_| true));
+        assert!(matches!(auto(), Err(InferenceError::InvalidSafetensors(_))));
+        let path = dir.join("model.safetensors.index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            index["weight_map"]
+                .as_object_mut()
+                .unwrap()
+                .remove(DOWN)
+                .is_some()
+        );
+        std::fs::write(path, index.to_string()).unwrap();
+        assert!(matches!(auto(), Err(InferenceError::MissingTensor(n)) if n == DOWN));
+    }
+
+    #[test]
+    fn indexed_matrix_errors_survive_precision_selection() {
+        let (_root, dir) = indexed();
+        let file = dir.join("bad.safetensors");
+        std::fs::write(&file, b"broken").unwrap();
+        write_index(&dir, &[(DOWN, "bad.safetensors")]);
+        let auto = || Qwen35Checkpoint::open(&dir, CpuWeightStore::F32, Some(|_| true));
+        let got = auto().err().unwrap();
+        let mut original = Qwen35Checkpoint::open(&dir, CpuWeightStore::F32, None).unwrap();
+        let expected = original.reader().unwrap().all().err().unwrap();
+        assert!(matches!(got, InferenceError::InvalidSafetensors(_)));
+        assert_eq!(got.to_string(), expected.to_string());
+
+        write_index(
+            &dir,
+            &[(EMBED, "wide.safetensors"), (DOWN, "bad.safetensors")],
+        );
+        let got = auto().err().unwrap();
+        assert!(matches!(got, InferenceError::InvalidSafetensors(_)));
+    }
+
+    #[test]
+    fn indexed_checks_keep_missing_names_and_wrong_shapes_visible() {
+        let (_root, dir) = indexed();
+        let file = dir.join("other.safetensors");
+        let auto = || Qwen35Checkpoint::open(&dir, CpuWeightStore::F32, Some(|_| true));
+        write_index(&dir, &[(EMBED, "other.safetensors")]);
+        std::fs::write(&file, b"\x02\0\0\0\0\0\0\0{}").unwrap();
+        let error = auto().err().unwrap();
+        assert!(matches!(error, InferenceError::MissingTensor(name) if name == EMBED));
+
+        let header =
+            serde_json::json!({(EMBED): {"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})
+                .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        std::fs::write(file, bytes).unwrap();
+        let mut staged = auto().unwrap();
+        let error = staged.reader().unwrap().embedding().err().unwrap();
+        assert!(matches!(error, InferenceError::ShapeMismatch { name, .. } if name == EMBED));
     }
 }

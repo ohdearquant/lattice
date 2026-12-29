@@ -416,7 +416,7 @@ const RECORDS: &[Record] = &[
         package: ".",
         path: "src/bin/eval_perplexity.rs",
         standalone: None,
-        status: Status::Pending("two guarded helper callers and LoRA/perplexity tail lack owner"),
+        status: Status::Pending("two guarded helper callers and perplexity tail lack owner"),
     },
     Record {
         package: ".",

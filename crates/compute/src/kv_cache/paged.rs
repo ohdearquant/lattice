@@ -206,37 +206,34 @@ impl PagePool {
         }
     }
 
-    /// **Unstable**: create a pre-allocated page pool, returning an error on
-    /// overflow rather than panicking or producing a silently-wrong capacity.
-    pub fn try_new(max_pages: usize, floats_per_page: usize) -> Result<Self, InferenceError> {
+    pub(crate) fn checked_data_len(
+        max_pages: usize,
+        floats_per_page: usize,
+    ) -> Result<usize, InferenceError> {
         let len = max_pages.checked_mul(floats_per_page).ok_or_else(|| {
             InferenceError::InvalidInput(format!(
                 "max_pages ({max_pages}) * floats_per_page ({floats_per_page}) overflows usize"
             ))
         })?;
-        // `vec![0.0f32; len]` allocates `len * size_of::<f32>()` bytes; a length
-        // that fits usize can still overflow the byte layout. Guard it here so
-        // the fallible path fails closed instead of panicking ("capacity
-        // overflow") inside `vec!`.
         let byte_len = len.checked_mul(std::mem::size_of::<f32>()).ok_or_else(|| {
             InferenceError::InvalidInput(format!(
                 "page pool byte size ({len} * {}) overflows usize",
                 std::mem::size_of::<f32>()
             ))
         })?;
-        // Rust Vec panics when the byte allocation exceeds `isize::MAX`; a usize
-        // product that fits can still cross this tighter bound.
         if byte_len > isize::MAX as usize {
             return Err(InferenceError::InvalidInput(format!(
                 "page pool byte size ({byte_len}) exceeds isize::MAX — allocation would panic"
             )));
         }
-        // `free_list` is a sibling allocation drawn from the same `max_pages`
-        // cardinality as `data`, but sized in `usize` elements (8 bytes each)
-        // rather than floats. When `floats_per_page` is 0, `len`/`byte_len`
-        // above are 0 and pass trivially even for a huge `max_pages`, so this
-        // allocation needs its own byte-layout guard to fail closed instead of
-        // panicking ("capacity overflow") inside `.collect()`.
+        Ok(len)
+    }
+
+    /// **Unstable**: create a pre-allocated page pool, returning an error on
+    /// overflow rather than panicking or producing a silently-wrong capacity.
+    pub fn try_new(max_pages: usize, floats_per_page: usize) -> Result<Self, InferenceError> {
+        let len = Self::checked_data_len(max_pages, floats_per_page)?;
+        // Admission uses zero-width pages, so the payload bound cannot cover the free list.
         let free_list_bytes = max_pages
             .checked_mul(std::mem::size_of::<usize>())
             .ok_or_else(|| {

@@ -36,17 +36,18 @@ impl SafetensorsFile {
             data,
             data_offset,
             tensors,
-            source,
+            ..
         } = parsed;
         drop(data);
         verify_mmap_target_unchanged(&file, &prior, path).map_err(InvalidSafetensors)?;
         let buffer = vec![0; prior.len().min(WINDOW as u64) as usize];
         let uniform_bf16 = !tensors.is_empty();
         let window = Window {
-            file,
-            prior,
-            path: path.to_owned(),
-            source,
+            input: Input {
+                file,
+                prior,
+                path: path.to_owned(),
+            },
             data_offset,
             tensors,
             buffer,
@@ -56,13 +57,16 @@ impl SafetensorsFile {
 }
 
 struct Window {
-    file: File,
-    prior: Metadata,
-    path: PathBuf,
-    source: String,
+    input: Input,
     data_offset: usize,
     tensors: HashMap<String, TensorMeta>,
     buffer: Vec<u8>,
+}
+
+struct Input {
+    file: File,
+    prior: Metadata,
+    path: PathBuf,
 }
 
 impl Window {
@@ -75,13 +79,24 @@ impl Window {
             .tensors
             .get(name)
             .ok_or_else(|| InferenceError::MissingTensor(name.to_owned()))?;
-        let invalid =
-            || InvalidSafetensors(format!("{}: invalid BF16 extent for {name}", self.source));
-        let start = self
-            .data_offset
-            .checked_add(meta.start)
-            .ok_or_else(invalid)?;
-        let end = self.data_offset.checked_add(meta.end).ok_or_else(invalid)?;
+        self.input
+            .decode(name, meta, self.data_offset, &mut self.buffer, convert)
+    }
+}
+
+impl Input {
+    fn decode<T>(
+        &mut self,
+        name: &str,
+        meta: &TensorMeta,
+        data_offset: usize,
+        buffer: &mut [u8],
+        convert: impl Fn(u16) -> T,
+    ) -> Result<(Vec<T>, Vec<usize>), InferenceError> {
+        let source = self.path.to_string_lossy();
+        let invalid = || InvalidSafetensors(format!("{source}: invalid BF16 extent for {name}"));
+        let start = data_offset.checked_add(meta.start).ok_or_else(invalid)?;
+        let end = data_offset.checked_add(meta.end).ok_or_else(invalid)?;
         let mut remaining = end
             .checked_sub(start)
             .filter(|n| n.is_multiple_of(2))
@@ -89,24 +104,16 @@ impl Window {
         if end as u64 > self.prior.len() {
             return Err(invalid());
         }
-        let validator = DecodedTensorValidator::safetensors(
-            &self.source,
-            name,
-            &meta.shape,
-            "BF16",
-            remaining / 2,
-        )?;
+        let validator =
+            DecodedTensorValidator::safetensors(&source, name, &meta.shape, "BF16", remaining / 2)?;
         let mut values = Vec::new();
         values.try_reserve_exact(remaining / 2).map_err(|e| {
-            InvalidSafetensors(format!(
-                "{}: cannot reserve storage for {name}: {e}",
-                self.source
-            ))
+            InvalidSafetensors(format!("{source}: cannot reserve storage for {name}: {e}"))
         })?;
         self.file.seek(SeekFrom::Start(start as u64)).map_err(Io)?;
         while remaining > 0 {
-            let n = remaining.min(self.buffer.len());
-            let block = &mut self.buffer[..n];
+            let n = remaining.min(buffer.len());
+            let block = &mut buffer[..n];
             self.file.read_exact(block).map_err(Io)?;
             validate_bf16_chunk(&validator, values.len(), block)?;
             let (pairs, tail) = block.as_chunks::<2>();
@@ -145,5 +152,63 @@ impl TensorSource for Window {
     }
     fn get_bf16_bits_owned(&mut self, name: &str) -> Result<Option<Bf16Bits>, InferenceError> {
         self.decode(name, std::convert::identity).map(Some)
+    }
+}
+
+pub(super) struct ShardWindow {
+    input: Input,
+    buffer: Vec<u8>,
+}
+
+impl std::fmt::Debug for ShardWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardWindow").finish_non_exhaustive()
+    }
+}
+
+impl ShardWindow {
+    pub(super) fn open(
+        file: File,
+        path: PathBuf,
+    ) -> Result<(SafetensorsFile, Self), InferenceError> {
+        let prior = file.metadata().map_err(Io)?;
+        let parsed = SafetensorsFile::parse_open_file(&file, &path)?;
+        verify_mmap_target_unchanged(&file, &prior, &path).map_err(InvalidSafetensors)?;
+        Ok((
+            parsed,
+            Self {
+                input: Input { file, prior, path },
+                buffer: Vec::new(),
+            },
+        ))
+    }
+
+    pub(super) fn bits(
+        &mut self,
+        shard: &SafetensorsFile,
+        name: &str,
+    ) -> Result<Option<Bf16Bits>, InferenceError> {
+        let meta = shard
+            .tensors
+            .get(name)
+            .ok_or_else(|| InferenceError::MissingTensor(name.to_owned()))?;
+        if meta.dtype != DType::BF16 {
+            return Ok(None);
+        }
+        self.buffer.resize(WINDOW, 0);
+        self.input
+            .decode(
+                name,
+                meta,
+                shard.data_offset,
+                &mut self.buffer,
+                std::convert::identity,
+            )
+            .map(Some)
+            // Match the mapped reader's cached validation diagnostic.
+            .map_err(|error| match error {
+                InvalidSafetensors(_) => InvalidSafetensors(error.to_string()),
+                other => other,
+            })
     }
 }

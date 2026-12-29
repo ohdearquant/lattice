@@ -147,8 +147,9 @@ and an absolute tolerance. It cannot establish the quality of a rotated copy.
   must cover a window and defaults to the larger of 4096 and the window length.
 - Use a manageable UTF-8 corpus. The evaluator reads and tokenizes it before
   applying `--max-tokens`. Omit that flag to score the full text.
-- For synthetic Metal adapter tests, see `--random-lora-rank`, `--quarot-seed`
-  and `--lora-scale` in `eval_perplexity --help`. Leave them off for this comparison.
+- Score the base model without an adapter. `eval_perplexity` rejects
+  `--random-lora-rank` before loading the corpus or model. `--quarot-seed`
+  and `--lora-scale` alone have no effect on the score.
 - The evaluator acquires the machine's GPU measurement lock internally for each
   Metal run. Avoid taking the same lock around the command.
 

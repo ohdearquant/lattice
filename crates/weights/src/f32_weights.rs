@@ -1316,6 +1316,7 @@ pub struct ShardedSafetensors {
     index: SafetensorsIndex,
     shards: HashMap<String, SafetensorsFile>,
     full_report: Option<ShardedFullReport>,
+    window: Option<Box<read_window::ShardWindow>>,
 }
 
 /// Full evidence for an index and its actually opened shards.
@@ -1595,7 +1596,33 @@ impl ShardedSafetensors {
             index,
             shards: HashMap::new(),
             full_report,
+            window: None,
         })
+    }
+
+    /// Check the BF16 matrix selection after verifying the required index names.
+    /// For a single unopened shard, keep its descriptor for bounded BF16 reads
+    /// only if the check succeeds. Multi-shard indexes and full reports stay mapped.
+    #[doc(hidden)]
+    pub fn check_bf16_window(
+        &mut self,
+        check: impl FnOnce(&mut dyn TensorSource) -> Result<bool, InferenceError>,
+    ) -> Result<bool, InferenceError> {
+        let mut files = self.index.weight_map.values();
+        let Some(key) = files.next() else {
+            return check(self);
+        };
+        if self.full_report.is_some() || !self.shards.is_empty() || files.any(|file| file != key) {
+            return check(self);
+        }
+        let (file, path) = open_manifest_entry_once(&self.root, key)?;
+        let (shard, window) = read_window::ShardWindow::open(file, path)?;
+        self.shards.insert(key.clone(), shard);
+        let compact = check(self)?;
+        if compact {
+            self.window = Some(Box::new(window));
+        }
+        Ok(compact)
     }
 
     /// Evidence accumulated for this reader's parsed index and opened shards.
@@ -1680,8 +1707,13 @@ impl TensorSource for ShardedSafetensors {
 
     fn get_bf16_bits_owned(&mut self, name: &str) -> Result<Option<Bf16Bits>, InferenceError> {
         let shard_file = self.shard_file_for(name)?;
-        let shard = self.open_shard(&shard_file)?;
-        shard.get_bf16_bits_owned(name)
+        if let Some(window) = &mut self.window {
+            let shard = self.shards.get(&shard_file).ok_or_else(|| {
+                InferenceError::InvalidSafetensors(format!("missing open shard {shard_file}"))
+            })?;
+            return window.bits(shard, name);
+        }
+        self.open_shard(&shard_file)?.get_bf16_bits_owned(name)
     }
 }
 

@@ -141,8 +141,8 @@ its prefix among them, keeps the first 510 and the mark at the end, as in the ex
 that it cut. `pieces` gives the number of pieces of a text with its role before the cut, without running the model, and
 `MAX_PIECES` is the 510. A caller that needs the whole text compares the two and divides the text.
 
-The whole text is normalized before the cut, so the memory of a call grows with the length of its text, and an
-application that takes texts from outside limits them itself.
+A text is normalized and divided before the cut, so the time and the memory of a call grow with the length of its text,
+and an application that takes texts from outside limits them itself.
 
 Violated when: a long text keeps other pieces than its first 510, or `pieces` gives another number than the whole text
 has.

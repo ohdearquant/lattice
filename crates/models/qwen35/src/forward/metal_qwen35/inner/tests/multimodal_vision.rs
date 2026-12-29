@@ -1636,11 +1636,8 @@ fn generate_multimodal_vision_matches_cpu_oracle_on_real_fixture() {
         config
     };
 
-    // The CPU oracle still reads its own F16 weights from the same file.
-    // Release the mapping and weights before the Metal upload.
-    let safetensors_path = model_dir.join("model.safetensors");
-    let sf = lattice_weights::f32_weights::SafetensorsFile::open(&safetensors_path)
-        .expect("opening the checkpoint's safetensors file");
+    // Release the oracle's mapping and weights before the Metal upload.
+    let sf = open_cpu_oracle_weights(&model_dir).expect("opening the CPU oracle checkpoint");
     let f16_weights = crate::weights::f16_weights::load_f16_weights(&sf, &cfg)
         .expect("real f16 decoder weights must load");
     drop(sf);
@@ -1676,4 +1673,38 @@ fn generate_multimodal_vision_matches_cpu_oracle_on_real_fixture() {
         "Metal generate_multimodal_vision must match the CPU oracle \
                  (generate_multimodal_f16) on the real vision fixture"
     );
+}
+
+fn open_cpu_oracle_weights(
+    dir: &std::path::Path,
+) -> Result<lattice_weights::SafetensorsFile, lattice_inference_core::InferenceError> {
+    // Metal staging prefers a plain file when both layouts are present.
+    let plain = dir.join("model.safetensors");
+    if plain.exists() {
+        return lattice_weights::SafetensorsFile::open(&plain);
+    }
+    crate::vision::checkpoint::open_qwen35_single_decoder_safetensors(dir).map(|(file, _)| file)
+}
+
+#[test]
+fn cpu_oracle_matches_staging_layout_and_checks_index_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("model");
+    crate::qwen35_checkpoint_fixture::write_checkpoint(&dir).unwrap();
+    let index = dir.join("model.safetensors.index.json");
+    let plain = dir.join("model.safetensors");
+    let shard = "part.safetensors";
+    std::fs::write(&index, "{}").unwrap();
+    let mut manifest = {
+        let file = open_cpu_oracle_weights(&dir).expect("plain file wins over an invalid index");
+        let weight_map: std::collections::BTreeMap<_, _> =
+            file.tensor_names_iter().map(|k| (k, shard)).collect();
+        serde_json::json!({"weight_map": weight_map})
+    };
+    std::fs::rename(&plain, dir.join(shard)).unwrap();
+    std::fs::write(&index, manifest.to_string()).unwrap();
+    open_cpu_oracle_weights(&dir).expect("indexed single shard");
+    manifest["weight_map"]["absent"] = shard.into();
+    std::fs::write(&index, manifest.to_string()).unwrap();
+    assert!(open_cpu_oracle_weights(&dir).is_err(), "stale inventory");
 }

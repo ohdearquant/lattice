@@ -49,9 +49,11 @@ impl QuantFormat {
 }
 
 impl Qwen35Model {
-    pub(crate) fn uploads_q8(cfg: &Qwen35Config) -> bool {
+    pub(crate) fn can_stage_q8(cfg: &Qwen35Config) -> bool {
         // An unrecognized override keeps the old staging policy even if upload defaults to Q8.
-        QuantFormat::from_env(cfg) == Some(QuantFormat::Q8_0)
+        // Compact embeddings and GDN views require whole blocks per row.
+        cfg.hidden_size.is_multiple_of(QK8_0)
+            && QuantFormat::from_env(cfg) == Some(QuantFormat::Q8_0)
     }
 }
 
@@ -1108,4 +1110,9 @@ fn staging_quant_format_distinguishes_forced_q4_from_automatic_q8() {
     }
     assert_eq!(format(Some(OsStr::new("unknown"))), None);
     assert_eq!(format(Some(OsStr::from_bytes(&[0xff]))), None);
+
+    let mut unaligned = cfg;
+    unaligned.hidden_size = 48;
+    let can_stage = Qwen35Model::can_stage_q8(&unaligned);
+    assert!(!can_stage);
 }
