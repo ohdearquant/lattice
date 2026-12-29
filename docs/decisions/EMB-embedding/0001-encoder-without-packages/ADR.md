@@ -164,6 +164,40 @@ refuses unsafe code in every other file.
 
 Violated when: another file of the crate allows unsafe code.
 
+## The strict entry point
+
+D6 through D9 describe `Encoder`. A host that stores and searches vectors can instead call
+[`StrictEncoder`](../../../../crates/encoder/src/strict.rs) in the same crate. It reads the same converted file.
+The following rules apply to that entry point.
+
+The host opens the file and supplies a trusted `Pin` obtained separately and a fresh SHA-256 state of its own.
+`open` reads from byte zero on that handle. It checks the length and digest of the entire file, the two source
+digests recorded by the converter, the label, the width and both literal prefixes. Verify both source files at
+conversion time. The host needs only the converted file and its pin at run time.
+
+The host chooses how to keep the [word rows](../../../../crates/encoder/src/file.rs) at open time.
+
+- Normally choose `PrivateFile`. After verification the encoder keeps the handle and reads rows as needed.
+  The host must prevent writes and truncation from before opening through the last use. A read-only handle alone
+  cannot ensure this.
+- If the host cannot keep the file immutable, choose `Snapshot`. The encoder keeps the very bytes it hashed and
+  releases the handle. For multilingual-e5-small the extra word table occupies 250,037 × 384 × 2 = 192,028,416
+  bytes in the application. The change in resident memory depends on the host.
+
+The caller supplies raw texts and one role per batch. `count` includes the prefix and both marks even above 512.
+`tokenize` and `embed` reject an input above 512 with its index, full count and limit. The host bounds input bytes
+and concurrency. `embed` checks every input before reading any word row. It runs on the calling thread, starts no
+threads and returns the rows in order. An empty batch, a blank text, a stop request observed by the encoder or
+any other error yields no rows. The batch alternative below would have started threads.
+
+Both roles and both storage choices share one `Identity`. The encoder takes the mean in `f32`, then normalizes
+once in order in `f64`. Its name includes this rule and the file digest. Store the full identity alongside the
+vectors and require equality before comparing them. Vectors labeled only with `Encoder::space()` belong to a
+different space. The host also keeps track of how it prepares documents and scores matches.
+
+The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both storage choices, the boundary at
+512, cancellation and both normalization rules.
+
 ## Alternatives
 
 - **`lattice-model-bert` with fewer packages.** Several could go, and some would stay. The instruction allows none.
