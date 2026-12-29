@@ -168,7 +168,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-model-nemotron-h` or `crates/models/nemotron-h/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-nemotron-h` or `crates/models/nemotron-h/`:
 
 - [ADR-125: Running Nemotron-Labs-Cascade-3-30B-A3B on Metal](../../../docs/adr/ADR-125-nemotron-h-metal.md)
 

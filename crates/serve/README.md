@@ -326,7 +326,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-serve` or `crates/serve/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-serve` or `crates/serve/`:
 
 - [ADR-090: Shared decoder generation with model-owned execution sessions](../../docs/adr/ADR-090-shared-decoder-generation.md)
 - [ADR-098: A multi-slot decision read-out and a `/v1/systemone` endpoint](../../docs/adr/ADR-098-decision-readout.md)

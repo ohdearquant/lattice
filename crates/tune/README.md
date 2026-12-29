@@ -735,7 +735,7 @@ Default set: `sqlite`, `std`. Each description is the first sentence of the comm
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-tune` or `crates/tune/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-tune` or `crates/tune/`:
 
 <details>
 <summary>42 ADRs</summary>
