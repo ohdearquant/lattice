@@ -82,3 +82,63 @@ fn scalar_sampling_matches_previous_first_wins_loop() {
         assert_eq!(super::argmax_f32_scalar(logits), previous(logits));
     }
 }
+
+#[test]
+fn full_width_argmax_matches_scalar_at_every_lane_and_tail() {
+    let check = |row: &[f32], first: usize| {
+        let len = row.len();
+        assert_eq!(super::argmax_usize_scalar(row), first, "scalar len={len}");
+        assert_eq!(
+            super::argmax_f32_first_wins_usize(row),
+            first,
+            "usize len={len}"
+        );
+        assert_eq!(argmax_f32_first_wins(row) as usize, first, "u32 len={len}");
+    };
+    for len in 0usize..=65 {
+        for offset in 0..4 {
+            let mut storage = [f32::INFINITY; 72];
+            let row = &mut storage[offset..offset + len];
+            for value in [f32::NEG_INFINITY, f32::NAN] {
+                row.fill(value);
+                check(row, 0);
+            }
+            // Grow a tied suffix backwards through every lane and block boundary.
+            for first in (0..len).rev() {
+                row[first] = if first.is_multiple_of(2) { -0.0 } else { 0.0 };
+                check(row, first);
+            }
+            for first in 0..len {
+                row.fill(f32::from_bits(0x7f80_0001));
+                row[first] = -f32::MAX;
+                check(row, first);
+                row[len - 1] = f32::INFINITY;
+                row[first] = f32::INFINITY;
+                check(row, first);
+            }
+        }
+    }
+    let mut mixed = [0.0; 67];
+    for (i, x) in mixed.iter_mut().enumerate() {
+        *x = f32::from_bits((i as u32).wrapping_mul(0x9e37_79b9));
+    }
+    let mut first = 0;
+    for (i, &x) in mixed.iter().enumerate() {
+        if x > mixed[first] {
+            first = i;
+        }
+        check(&mixed[..=i], first);
+    }
+    for base in [151_936, 248_320] {
+        let mut logits = vec![f32::NEG_INFINITY; base + 15];
+        for len in base..=base + 15 {
+            let row = &mut logits[..len];
+            row[len - 1] = -1.0;
+            check(row, len - 1);
+            row[65_537] = -1.0;
+            check(row, 65_537);
+            row[65_537] = f32::NEG_INFINITY;
+            row[len - 1] = f32::NAN;
+        }
+    }
+}

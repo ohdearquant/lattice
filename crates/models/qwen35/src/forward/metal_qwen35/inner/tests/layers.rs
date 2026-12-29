@@ -102,7 +102,7 @@ fn metal_gdn_state_layer_index_drives_each_real_recurrence_pair() {
     };
 
     let before = read_layers(&state);
-    let _ = state.forward_step_gdn_only(1, 0);
+    let _ = state.forward_step_gdn_only(1, 0).unwrap();
     let after = read_layers(&state);
 
     assert_eq!(before.len(), state.session.gdn_gpu_state.len());
@@ -129,7 +129,7 @@ fn forward_step_gdn_only_does_not_advance_kv_cache() {
     let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
 
     let seq_len_before = state.session.kv_cache.seq_len;
-    let logits = state.forward_step_gdn_only(0, 0);
+    let logits = state.forward_step_gdn_only(0, 0).unwrap();
 
     assert_eq!(
         state.session.kv_cache.seq_len, seq_len_before,
@@ -151,7 +151,7 @@ fn forward_step_gdn_only_returns_finite_logits() {
     let (cfg, weights) = tiny_hybrid_fixture();
     let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
 
-    let logits = state.forward_step_gdn_only(1, 0);
+    let logits = state.forward_step_gdn_only(1, 0).unwrap();
     assert!(
         logits.iter().all(|v| v.is_finite()),
         "all GDN-only logits must be finite"
@@ -189,7 +189,7 @@ fn forward_step_gdn_only_decay_gate_clamps_overflow() {
     }
 
     let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
-    let logits = state.forward_step_gdn_only(1, 0);
+    let logits = state.forward_step_gdn_only(1, 0).unwrap();
 
     assert!(
         logits.iter().all(|v| v.is_finite()),

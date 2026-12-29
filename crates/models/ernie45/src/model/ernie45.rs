@@ -234,6 +234,11 @@ impl Ernie45Config {
                     .into(),
             ));
         }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(InferenceError::Inference(
+                "ernie45 config: rms_norm_eps must be finite and positive".into(),
+            ));
+        }
         if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
             return Err(InferenceError::Inference(
                 "ernie45 config: rope_theta must be finite and positive".into(),
@@ -1913,6 +1918,17 @@ mod tests {
         assert!(
             matches!(result, Err(InferenceError::Inference(message)) if message.contains("model.embed_tokens.weight"))
         );
+    }
+
+    #[test]
+    fn ernie45_requires_positive_finite_norm_epsilon() {
+        let mut cfg = tiny_config();
+        cfg.validate().unwrap();
+        for eps in [0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            cfg.rms_norm_eps = eps;
+            let err = cfg.validate().unwrap_err();
+            assert!(err.to_string().contains("rms_norm_eps"), "{eps}: {err}");
+        }
     }
 
     #[test]

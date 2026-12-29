@@ -141,8 +141,11 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         prof: &mut StepProfile,
         profiling: bool,
-        complete_norm: impl FnOnce(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
-    ) -> &'a ComputeCommandEncoderRef {
+        complete_norm: impl FnOnce(
+            &Commands,
+            &'a ComputeCommandEncoderRef,
+        ) -> CommandResult<&'a ComputeCommandEncoderRef>,
+    ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let (_, common_w) = &self.engine.layer_weights[compact_idx];
@@ -165,7 +168,7 @@ impl MetalQwen35State {
             MetalFfnWeights::Dense { .. } => false,
         };
         if matches!(&common_w.ffn, MetalFfnWeights::Moe(_)) && !device_route {
-            enc = complete_norm(enc);
+            enc = complete_norm(&self.session.commands, enc)?;
         }
         // SAFETY: FFN weight buffers are live for the command buffer lifetime.
         match &common_w.ffn {
@@ -252,7 +255,7 @@ impl MetalQwen35State {
         if let Some(t0) = mlp_t0 {
             prof.mlp_ns += t0.elapsed().as_nanos();
         }
-        enc
+        Ok(enc)
     }
 
     /// Encode a MoE FFN step into an already-open compute command encoder.

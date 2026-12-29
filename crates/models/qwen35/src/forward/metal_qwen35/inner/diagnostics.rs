@@ -615,12 +615,15 @@ impl MetalQwen35State {
             // Process all tokens; capture pre-final hidden for the last one.
             for (pos, &id) in token_ids.iter().enumerate() {
                 let is_last = pos == n - 1;
-                let _ = self.forward_step_inner(
+                if let Err(error) = self.forward_step_inner(
                     id,
                     pos,
                     is_last,
                     crate::forward::signpost::Scope::NotDecode,
-                );
+                ) {
+                    self.engine.config.layer_mask = orig_cfg.layer_mask;
+                    return Err(error);
+                }
             }
 
             // last_pre_final_hidden = post-last-active-layer hidden for the last token.

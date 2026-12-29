@@ -374,7 +374,13 @@ mod with_model {
         let joined = !split && widths == [0, 0];
         let proof = state.path_proof_snapshot();
         let kv = if split { 12 } else { 6 };
-        let count = if joined { 6 } else { 12 };
+        let count = if split {
+            12
+        } else if joined {
+            6
+        } else {
+            11
+        };
         assert_eq!(proof.kv_f16, state.use_kv_f16);
         assert_eq!(proof.prefill_kv_batch, kv, "KV batches");
         assert_eq!(
@@ -383,8 +389,13 @@ mod with_model {
         );
         assert_eq!(calls.len(), count, "recorded attention dispatches");
         for (i, call) in calls.into_iter().enumerate() {
-            let first = if split { i < 6 } else { i.is_multiple_of(2) };
-            let expected = if joined {
+            let final_tail = !split && i + 1 == count;
+            let first = if split {
+                i < 6
+            } else {
+                !final_tail && i.is_multiple_of(2)
+            };
+            let expected = if joined && !final_tail {
                 (start, left + right, 0, 0)
             } else if first {
                 (start, left, widths[0], 0)

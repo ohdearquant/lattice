@@ -23,8 +23,11 @@ impl MetalQwen35State {
         prof: &mut StepProfile,
         profiling: bool,
         mrope_override: Option<(&Buffer, &Buffer)>,
-        mut split: impl FnMut(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
-    ) -> &'a ComputeCommandEncoderRef {
+        mut split: impl FnMut(
+            &Commands,
+            &'a ComputeCommandEncoderRef,
+        ) -> CommandResult<&'a ComputeCommandEncoderRef>,
+    ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let hidden = cfg.hidden_size;
         let (w_q_proj, w_k_proj, w_v_proj, w_o_proj, w_q_norm, w_k_norm) = {
             let MetalLayerAttnWeights::Full(full_w) = &self.engine.layer_weights[compact_idx].0
@@ -187,7 +190,7 @@ impl MetalQwen35State {
             kv_cache_offset,
         );
 
-        enc = split(enc);
+        enc = split(&self.session.commands, enc)?;
 
         // Decode attention + gating + O projection
         let gqa_attn_t0 = profiling.then(std::time::Instant::now);
@@ -207,7 +210,7 @@ impl MetalQwen35State {
         if let Some(t0) = gqa_attn_t0 {
             prof.gqa_attention_ns += t0.elapsed().as_nanos();
         }
-        enc = split(enc);
+        enc = split(&self.session.commands, enc)?;
         // SAFETY: The O-projection buffer pointer is live for the command
         // buffer and dimensions match [hidden, q_dim].
         let gqa_oproj_t0 = profiling.then(std::time::Instant::now);
@@ -241,6 +244,6 @@ impl MetalQwen35State {
         if let Some(t0) = gqa_oproj_t0 {
             prof.projection_ns += t0.elapsed().as_nanos();
         }
-        enc
+        Ok(enc)
     }
 }

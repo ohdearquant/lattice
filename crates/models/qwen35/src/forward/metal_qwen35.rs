@@ -774,16 +774,19 @@ mod inner {
     use super::mtp_missing_weights_warning;
     use super::{MtpRoundOutcome, mtp_greedy_round, use_batch_gemm_verifier};
     use super::{mtp_route_active, multimodal_generate_preflight, self_spec_route_active};
+    use crate::forward::metal_command::{Commands, Result as CommandResult};
     #[cfg(feature = "bench-internals")]
     use buffers::read_buffer_offset;
     use buffers::{
         GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf,
         Q4_0_BLOCK_SIZE, Q4WeightBuf, Q8_0_BLOCK_SIZE, QK4_0, QK8_0, div_ceil, make_buffer,
-        make_buffer_f16, make_buffer_q4_0, make_buffer_q8_0, make_zero_buffer,
-        make_zero_byte_buffer, mmap_q4_weight, quantize_row_q8_0, read_buffer, write_buffer,
+        make_buffer_f16, make_buffer_q4_0, make_buffer_q8_0, make_zero_buffer, mmap_q4_weight,
+        read_buffer, write_buffer,
     };
     #[cfg(test)]
-    use buffers::{convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, read_buffer_f16};
+    use buffers::{
+        convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, quantize_row_q8_0, read_buffer_f16,
+    };
     #[cfg(test)]
     use diagnostics::{
         FORCED_MOE_EXPERTS_FOR_TEST, MOE_PREFETCH_ORDERING_GATE_FOR_TEST,

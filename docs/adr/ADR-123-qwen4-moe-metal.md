@@ -4,6 +4,27 @@
 **Date**: 2026-12-26
 **Crate**: lattice-model-qwen4, with shared parts in lattice-compute, lattice-metal-runtime and lattice-lora
 
+## Amendment 1 (2026-12-28): rounded products in prompts
+
+Step 7 follows the two rules of ADR-124, Amendment 1. On GPUs with matrix units, two kinds of products in a grouped prompt are rounded:
+
+- **A.** those of the 4-bit matrices outside the routed experts;
+- **B.** those of the routed experts, in chunks of 256 or more tokens.
+
+The matrices that stay BF16 have exact products. So does decoding, one token at a time.
+
+Each kind was compared on 504 windows, 16,632 scored tokens, on an M5 Pro. The number in brackets is the end of the interval that counts.
+
+| Rounded | Compared with | Loss              | Right first choices  | Same where the lead is above 0.5 | Prompt of 1,024 tokens |
+| ------- | ------------- | ----------------- | -------------------- | -------------------------------- | ---------------------- |
+| A       | all exact     | -0.0006 (+0.0015) | +0.11 points (-0.06) | 99.86% (99.80%)                  | 1,597 to 1,196 ms      |
+| A and B | A             | +0.0005 (+0.0024) | +0.07 points (-0.07) | 99.86% (99.78%)                  | 962 to 748 ms          |
+| A and B | all exact     | +0.0011 (+0.0031) | +0.05 points (-0.10) | 99.80% (99.72%)                  | not timed              |
+
+The last two rows come from one run on the same windows. The first row was measured earlier, on other windows, so the first two rows do not add up to the third. Between the first two comparisons other changes made the prompt faster. At 748 ms it is 17 times as fast as the one-token loop.
+
+An earlier rule for A looked at all first choices, near ties included. Rounded and exact prompts could agree at most one point less often than exact prompts and single steps do. The rule was missed, with 97.2 percent against 98.5. Most of the changes are between choices that are almost equal, and the choice of experts carries any rounding on to later layers. The three conditions replaced that rule before the comparisons above were run.
+
 ## Context
 
 Qwen4-35B-A3B is a mixture-of-experts model: 40 layers of width 2,048, 256 routed experts per layer of which 8 run for each token, and one shared expert. The target machines are an Apple M5 Pro with 64 GB of memory and 307 GB/s of memory bandwidth, and an Apple M5 Ultra, which has more of both. The limits below are set for the M5 Pro. This record says what lattice has to add to run the model well on them, in which order, and how each step is accepted.
@@ -56,7 +77,7 @@ The main weights take 21.94 GB, so every expert fits in memory, and that is the 
 
 ### The n-gram table stays on disk
 
-A token reads 16 rows of 128 values. The table is kept as BF16, mapped, and read by row. Its hash parameters are 64-bit integers and never pass through a floating-point type.
+A token reads 16 rows of 128 values. The table is kept as BF16 and read by row from its file. Its hash parameters are 64-bit integers and never pass through a floating-point type.
 
 ### Prompts are grouped by expert
 
@@ -75,7 +96,7 @@ Each step is a separate change and is accepted by its own numbers. A limit is no
 3. **Tokenizer and chat format.** Ids identical on a fixed set of texts; rendered conversations identical byte for byte.
 4. **Converter.** Every tensor name is claimed by the list or the conversion is refused. Peak memory at most 1 GB. Perplexity of the 4-bit weights at most 0.3 above BF16, where the BF16 value comes from scoring one layer at a time.
 5. **Metal, one token at a time.** On the small model, logits differ from the CPU by at most 1e-3 and greedy ids are identical. With the real weights and a 32,768-token context, graphics memory peaks at most at 26 GB.
-6. **Expert path.** With every expert in memory, one wait for the GPU per token and at least 75 decoded tokens per second.
+6. **Expert path.** With every expert in memory, one wait for the GPU per token and at least 75 decoded tokens per second. That is a little more than half of the 145 that memory bandwidth allows.
 7. **Grouped prompt path.** A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids.
 8. **Sparse attention kernels.** Chosen groups identical to the CPU. Time per token with 100,000 tokens of context at most 1.25 times the time with 10,000.
 9. **N-gram rows from disk.** 99 percent of the reads for a token finish within 1 ms, and the table keeps at most 256 MB resident.

@@ -257,6 +257,10 @@ path = "crates/serve/src/bin/moe_admission_sim.rs"
 reason = "Admission simulation utility, not a Metal measurement harness."
 
 [[non_measurement_surface]]
+path = "crates/serve/src/bin/moe_admission_sim/history.rs"
+reason = "Module of the admission simulator: counts the attention history groups that recorded selections would miss at each window size. No timing, no Criterion, no Metal dispatch."
+
+[[non_measurement_surface]]
 path = "crates/serve/src/bin/quantize_q4.rs"
 reason = "Weight-conversion tool; any elapsed-time logging is progress reporting, not a benchmark."
 
