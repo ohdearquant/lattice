@@ -20,6 +20,83 @@ final class QuantizationTests: XCTestCase {
         }
     }
 
+    private let tensors = """
+        [{"name":"norm","file":"n.f32","shape":[2],"numel":2,"quantized":false},
+         {"name":"projection","file":"w.q4","shape":[2,32],"numel":64,"quantized":true}]
+        """
+    private var recorded: String {
+        """
+        {"quarot_seed":18446744073709551615,"tensors":\(tensors),
+         "promotion":{"state":"promoted","reason":"measured","ppl_gate":{
+         "unrotated_ppl":8,"quarot_ppl":8.25,"delta":0.25,"delta_threshold":0.5}}}
+        """
+    }
+
+    private func inspect(_ text: String, in dir: URL) throws -> Q4Quality {
+        let index = dir.appendingPathComponent("quantize_index.json")
+        let bytes = Data(text.utf8)
+        try bytes.write(to: index)
+        let quality = Q4Quality.read(in: dir)
+        XCTAssertEqual(try Data(contentsOf: index), bytes)
+        return quality
+    }
+
+    func testRecordedQuaRotUsesStrictThresholdAndReloadsTheSameFolder() throws {
+        let dir = try source()
+        let scores = Q4Quality.Comparison(unrotatedPpl: 8, quarotPpl: 8.25, delta: 0.25, deltaThreshold: 0.5)
+        XCTAssertEqual(try inspect(recorded, in: dir), .measured(scores))
+        XCTAssertTrue(scores.passed)
+        XCTAssertTrue(scores.changeSummary.contains("+"))
+        let tie = recorded.replacingOccurrences(of: "0.5", with: "0.25")
+        XCTAssertEqual(try inspect(tie, in: dir), .unavailable)
+        let rejected = tie.replacingOccurrences(of: "promoted", with: "rejected")
+        guard case let .measured(limit) = try inspect(rejected, in: dir) else { return XCTFail("Missing result") }
+        XCTAssertFalse(limit.passed)
+        let lower = recorded.replacingOccurrences(of: "8.25", with: "7.75")
+            .replacingOccurrences(of: "0.25", with: "-0.25").replacingOccurrences(of: "0.5", with: "-0.125")
+        XCTAssertEqual(try inspect(lower, in: dir),
+                       .measured(.init(unrotatedPpl: 8, quarotPpl: 7.75, delta: -0.25, deltaThreshold: -0.125)))
+    }
+
+    func testInspectDistinguishesPlainQ4UnmeasuredAndUnreadable() throws {
+        let dir = try source()
+        XCTAssertEqual(Q4Quality.read(in: dir), .unavailable)
+        XCTAssertEqual(try inspect(tensors, in: dir), .plain)
+        let base = #""quarot_seed":1,"tensors":\#(tensors)"#
+        XCTAssertEqual(try inspect("{\(base)}", in: dir), .unmeasured)
+        let state = #""promotion":{"state":"unpromoted","reason":"no comparison"}"#
+        XCTAssertEqual(try inspect("{\(base),\(state)}", in: dir), .unmeasured)
+        for text in ["[]", "{}", "{", #"[{"file":"w.q4"}]"#,
+                     "{\(base),\(state.replacingOccurrences(of: "unpromoted", with: "promoted"))}"] {
+            XCTAssertEqual(try inspect(text, in: dir), .unavailable)
+        }
+        let oversized = recorded + String(repeating: " ", count: 8 * 1024 * 1024)
+        XCTAssertEqual(try inspect(oversized, in: dir), .unavailable)
+    }
+
+    func testInspectRefusesContradictoryOrMalformedRecords() throws {
+        let dir = try source()
+        for (field, replacement) in [
+            ("promoted", "rejected"), ("promoted", "unpromoted"), ("promoted", "unknown"),
+            ("0.25", "0.125"), ("0.25", "true"), ("0.5", #""0.5""#), ("0.5", "1e400"),
+            ("18446744073709551615", "true"), ("measured", " "), ("w.q4", "w.f32"),
+            ("quarot_ppl", "ignored"), ("ppl_gate", "missing"), ("delta_threshold", "deltaThreshold"),
+            ("numel", "missing"), ("[2,32]", "[2,0]"), ("[2,32]", "[2,31]"), ("w.q4", "../w.q4")
+        ] {
+            let bad = recorded.replacingOccurrences(of: field, with: replacement)
+            XCTAssertNotEqual(recorded, bad)
+            XCTAssertEqual(try inspect(bad, in: dir), .unavailable, field)
+        }
+    }
+
+    func testInspectDoesNotRoundDistinctScoresOrThresholdToATie() {
+        let delta = 8.0.nextUp - 8
+        let near = Q4Quality.Comparison(unrotatedPpl: 8, quarotPpl: 8.0.nextUp,
+                                        delta: delta, deltaThreshold: delta.nextUp)
+        XCTAssertNotEqual(near.scores.0, near.scores.1)
+        XCTAssertTrue(near.changeSummary.contains(String(near.deltaThreshold)))
+    }
+
     func testQuaRotEstimateIncludesDryRunsAndBothCatalogModels() {
         XCTAssertNil(QuantMethod.q4.peakMemoryNotice)
         XCTAssertEqual(QuantMethod.quarot.peakMemoryNotice, """

@@ -52,7 +52,10 @@ struct Product {
 #[derive(Clone)]
 pub(crate) struct HalfExperts {
     inputs: ComputePipelineState,
+    /// For the gate and for the projection.
     products: [ComputePipelineState; 3],
+    /// For the values. They are multiplied by the gate, or squared where there is none.
+    values: [ComputePipelineState; 3],
 }
 
 impl HalfExperts {
@@ -62,13 +65,33 @@ impl HalfExperts {
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
         let pipeline = |name| simd_pipeline(device, library, name, THREADS.into(), runtime);
+        let products = [
+            pipeline("expert_half_32")?,
+            pipeline("expert_half_64")?,
+            pipeline("expert_half_128")?,
+        ];
         Ok(Self {
             inputs: pipeline("expert_half_inputs")?,
-            products: [
-                pipeline("expert_half_32")?,
-                pipeline("expert_half_64")?,
-                pipeline("expert_half_128")?,
+            values: products.clone(),
+            products,
+        })
+    }
+
+    /// The same kernels for experts without a gate, from the library of [`new`](Self::new).
+    pub(super) fn squared(
+        &self,
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        let pipeline = |name| simd_pipeline(device, library, name, THREADS.into(), runtime);
+        Ok(Self {
+            values: [
+                pipeline("expert_half_squared_32")?,
+                pipeline("expert_half_squared_64")?,
+                pipeline("expert_half_squared_128")?,
             ],
+            ..self.clone()
         })
     }
 
@@ -79,17 +102,18 @@ impl HalfExperts {
         step: &Step<'_>,
         room: &HalfInputs,
     ) {
-        let (p, bank, v) = (step.p, step.layer.bank, step.vectors);
-        let (hidden, width) = (bank.hidden, bank.width);
+        let (p, layer, v) = (step.p, step.layer, step.vectors);
+        let (hidden, width) = (layer.hidden, layer.width);
         self.round(enc, step, room, v.input, [hidden, p.chosen]);
-        for (stage, matrices) in [&bank.gate, &bank.up].into_iter().enumerate() {
+        let gate = layer.gate.map(|gate| (0, gate));
+        for (stage, matrices) in gate.into_iter().chain([(1, layer.up)]) {
             let product = Product {
                 stride: matrices.stride,
                 rows: width,
                 columns: hidden,
                 start: 0,
                 span: width,
-                stage: stage as u32,
+                stage,
                 reserved: 0,
             };
             self.multiply(enc, step, room, matrices, v.inner, product);
@@ -97,7 +121,7 @@ impl HalfExperts {
         self.round(enc, step, room, v.inner, [width, 1]);
         for start in (0..hidden).step_by(p.stripe as usize) {
             let product = Product {
-                stride: bank.down.stride,
+                stride: layer.down.stride,
                 rows: hidden,
                 columns: width,
                 start,
@@ -106,7 +130,7 @@ impl HalfExperts {
                 reserved: 0,
             };
             let to = &step.batch.contributions;
-            self.multiply(enc, step, room, &bank.down, to, product);
+            self.multiply(enc, step, room, layer.down, to, product);
             step.reduce(enc, start);
         }
     }
@@ -145,8 +169,13 @@ impl HalfExperts {
         product: Product,
     ) {
         let t = &step.batch.tables;
-        let stage = if product.stage == 2 { 3 } else { 0 };
-        for (tier, pipeline) in self.products.iter().enumerate() {
+        let grid = if product.stage == 2 { 3 } else { 0 };
+        let pipelines = if product.stage == 1 {
+            &self.values
+        } else {
+            &self.products
+        };
+        for (tier, pipeline) in pipelines.iter().enumerate() {
             enc.set_compute_pipeline_state(pipeline);
             bind(enc, 0, &room.values);
             enc.set_buffer(1, Some(&matrices.buffer), matrices.offset);
@@ -158,7 +187,7 @@ impl HalfExperts {
             enc.set_buffer(7, Some(&t.work), 4 * tier as u64);
             enc.set_buffer(8, Some(&t.work), OFFSETS);
             enc.set_buffer(9, Some(&t.work), JOBS + 4 * 512 * tier as u64);
-            step.dispatch_tasks(enc, stage + tier, THREADS.into());
+            step.dispatch_tasks(enc, grid + tier, THREADS.into());
         }
     }
 }

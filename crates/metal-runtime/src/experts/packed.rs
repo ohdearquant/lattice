@@ -79,8 +79,7 @@ impl PackedSlots {
 pub struct CappedExperts {
     gate_up: PackedSlots,
     down: PackedSlots,
-    factors: Buffer,
-    route_scale: f32,
+    route: BiasedRoute,
     nvfp4: bool,
     params: CappedParams,
 }
@@ -147,15 +146,12 @@ impl ExpertLayer<CappedExperts> {
         // hidden >= 16 also cover rank * width and the final lane increment.
         let rows = elements("gate/up rows", 2, width, invalid)?;
         elements("gate/up matrix", rows, hidden, invalid)?;
-        if [route_scale, gate_cap, up_cap]
+        if [gate_cap, up_cap]
             .iter()
             .any(|&v| !v.is_normal() || v < 0.0)
             || !(gate_cap * up_cap).is_finite()
         {
-            return Err(invalid("invalid expert caps or route scale".into()));
-        }
-        if bias.len() != experts {
-            return Err(invalid("expected a selection bias per expert".into()));
+            return Err(invalid("invalid expert caps".into()));
         }
         let multipliers = match encoding {
             ExpertEncoding::Nvfp4(values) => {
@@ -173,16 +169,10 @@ impl ExpertLayer<CappedExperts> {
             }
             ExpertEncoding::Mxfp8 => None,
         };
-        let mut factors = Vec::with_capacity(3 * experts);
-        for (id, &selection) in bias.iter().enumerate() {
-            let [first, second] = multipliers.map_or([1.0; 2], |m| m[id]);
-            factors.extend([selection.to_bits(), first.to_bits(), second.to_bits()]);
-        }
         let bank = CappedExperts {
             gate_up,
             down,
-            factors: words(device, "expert factors", &factors)?,
-            route_scale,
+            route: BiasedRoute::new(device, params.experts, bias, multipliers, route_scale)?,
             nvfp4,
             params: CappedParams {
                 hidden: hidden as u32,
@@ -226,13 +216,7 @@ impl PackedExpertKernels {
         };
         Ok(Self {
             dense: GemvDense::new(device, library, runtime)?,
-            route: make_pipeline(
-                device,
-                library,
-                "expert_biased_route",
-                ROUTE_THREADS,
-                runtime,
-            )?,
+            route: BiasedRoute::pipeline(device, library, runtime)?,
             nvfp4: pair("expert_first_nvfp4", "expert_second_nvfp4")?,
             mxfp8: pair("expert_first_mxfp8", "expert_second_mxfp8")?,
         })
@@ -264,7 +248,8 @@ impl PackedExpertKernels {
 
         self.dense
             .encode(enc, &layer.router, vectors.input, vectors.inner)?;
-        self.choose(enc, layer, vectors.inner, &route.buffer, 1);
+        bank.route
+            .encode(enc, &self.route, layer, [vectors.inner, &route.buffer], 1);
         let [first, second] = if bank.nvfp4 { &self.nvfp4 } else { &self.mxfp8 };
         for (pipeline, matrices, src, dst, grid, threads) in [
             (
@@ -288,7 +273,7 @@ impl PackedExpertKernels {
             bind(enc, 0, src);
             bind(enc, 1, &matrices.codes.buffer);
             bind(enc, 2, &matrices.scales.buffer);
-            bind(enc, 3, &bank.factors);
+            bind(enc, 3, &bank.route.factors);
             bind(enc, 4, &route.buffer);
             bind(enc, 5, dst);
             scalar(enc, 6, &matrices.layout());
@@ -296,19 +281,6 @@ impl PackedExpertKernels {
             enc.dispatch_thread_groups(grid, MTLSize::new(threads, 1, 1));
         }
         Ok(())
-    }
-
-    fn choose(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        layer: &ExpertLayer<CappedExperts>,
-        scores: &Buffer,
-        routes: &Buffer,
-        count: u32,
-    ) {
-        bind(enc, 4, &layer.bank.factors);
-        scalar(enc, 5, &layer.bank.route_scale);
-        rank_rows(enc, &self.route, layer, scores, routes, count);
     }
 }
 

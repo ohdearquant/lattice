@@ -17,6 +17,9 @@ pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 /// The product of a 4-bit matrix and a vector, and the block helpers behind it.
 pub const GEMV_Q4: &str = include_str!("../shaders/gemv_q4.metal");
 
+/// The product of an 8-bit matrix and a vector. Compile after [`GEMV_Q4`].
+pub const GEMV_U8: &str = include_str!("../shaders/gemv_u8.metal");
+
 /// The mixture-of-experts step. It uses the helpers of [`GEMV_Q4`], which must come before it.
 pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
 
@@ -36,12 +39,23 @@ pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
 /// Matrix-vector products on NVFP4 and MXFP8 blocks.
 pub const GEMV_PACKED: &str = include_str!("../shaders/gemv_packed.metal");
 
-/// Biased expert selection and capped, interleaved products. Compile after
-/// [`GEMV_Q4`], [`EXPERTS`] and [`GEMV_PACKED`] with fast math off.
+/// The choice of experts by a sigmoid score plus a bias. Compile after [`EXPERTS`] with fast math
+/// off.
+pub const BIASED_ROUTE: &str = include_str!("../shaders/biased_route.metal");
+
+/// The first product of experts without a gate, `max(up * x, 0)^2`. Compile after [`EXPERTS`] with
+/// fast math off.
+pub const SQUARED_EXPERTS: &str = include_str!("../shaders/squared_experts.metal");
+
+/// Capped, interleaved expert products. Compile after [`BIASED_ROUTE`] and [`GEMV_PACKED`] with
+/// fast math off.
 pub const PACKED_EXPERTS: &str = include_str!("../shaders/packed_experts.metal");
 
 /// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
 pub const GEMM: &str = include_str!("../shaders/gemm.metal");
+
+/// Grouped products of 8-bit matrices. Compile after [`GEMM`], with the same requirements.
+pub const GEMM_U8: &str = include_str!("../shaders/gemm_u8.metal");
 
 /// Grouped Q4 products on half-precision factors. Compile it in a library of its own. Requires
 /// Metal 4, and gains from the matrix units of Apple10 and later.
@@ -53,6 +67,9 @@ pub const HALF_EXPERTS: &str = include_str!("../shaders/half_experts.metal");
 
 /// A convolution over the latest tokens, each channel on its own.
 pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
+
+/// The sum of two vectors.
+pub const VECTOR_ADD: &str = include_str!("../shaders/add.metal");
 
 /// The RMS norm of consecutive groups.
 pub const GROUP_NORM: &str = include_str!("../shaders/group_norm.metal");

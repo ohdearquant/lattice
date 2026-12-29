@@ -7,12 +7,12 @@ struct GetModelsSheet: View {
     @State private var query = ""
     @State private var filter = Filter.all
 
-    private enum Filter: String, CaseIterable {
+    enum Filter: String, CaseIterable {
         case all = "All models", chat = "Chat", embed = "Embed", local = "On this Mac"
     }
 
     /// Every word of the query must appear in `terms`; a word ending in "s" also matches without it.
-    static func matches(_ query: String, _ terms: String) -> Bool {
+    nonisolated static func matches(_ query: String, _ terms: String) -> Bool {
         query.split(whereSeparator: \.isWhitespace).allSatisfy { word in
             terms.localizedCaseInsensitiveContains(String(word))
                 || (word.count > 3 && word.lowercased().hasSuffix("s")
@@ -20,11 +20,11 @@ struct GetModelsSheet: View {
         }
     }
 
-    static func terms(_ entry: CuratedModel) -> String {
+    nonisolated static func terms(_ entry: CuratedModel) -> String {
         ([entry.repo, entry.title, entry.detail] + entry.taskWords).joined(separator: " ")
     }
 
-    static func terms(_ model: ModelInfo) -> String {
+    nonisolated static func terms(_ model: ModelInfo) -> String {
         let entry = model.catalogEntry
         return ([model.name, model.format.rawValue, entry?.repo ?? "", entry?.title ?? "", entry?.detail ?? ""]
             + model.taskWords).joined(separator: " ")
@@ -37,28 +37,85 @@ struct GetModelsSheet: View {
         return !["", "0", "off", "false", "no"].contains(flag)
     }
 
-    private func includes(_ embedding: Bool) -> Bool {
-        filter == .all || filter == .local || filter == (embedding ? .embed : .chat)
-    }
+    struct LocalMatch: Identifiable {
+        let model: ModelInfo
+        let entry: CuratedModel?
+        let setup: Screen?
+        var id: String { model.id }
 
-    private var catalog: [CuratedModel] {
-        guard filter != .local else { return [] }
-        let present = Set(store.models.map(\.name))
-        return curatedCatalog.filter {
-            !present.contains($0.id) && includes($0.isEmbedding) && Self.matches(query, Self.terms($0))
+        @MainActor
+        func open(in store: AppStore, on screen: Screen?) {
+            if screen == .train && store.lastTrain?.isActive == true {
+                store.selection = .train
+            } else if let screen {
+                store.use(model, on: screen)
+            } else {
+                store.selectSidebarModel(model)
+                store.selection = model.canEmbedText ? .embed : model.canServe ? .chat : .inspect
+            }
         }
     }
 
-    private var local: [ModelInfo] {
-        store.models.filter { model in
-            includes(model.isEmbedding) && Self.matches(query, Self.terms(model))
+    private static let actions = Set(curatedCatalog.flatMap(\.taskWords) + ["inspect"])
+
+    static func search(_ query: String, in models: [ModelInfo], filter: Filter = .all)
+        -> (local: [LocalMatch], catalog: [CuratedModel]) {
+        let words = query.split(whereSeparator: \.isWhitespace).map { word in
+            var key = word.lowercased()
+            if key.hasSuffix("s"), actions.contains(String(key.dropLast())) { key.removeLast() }
+            let prefixes = actions.filter { key.count > 1 && $0.hasPrefix(key) }
+            return (text: String(word), key: key, prefixes: prefixes)
+        }
+        let serving = words.contains { $0.key == "serve" }
+        let train = words.contains { ModelInfo.trainingWords.contains($0.key) }
+        let quantize = words.contains { ModelInfo.quantizationWords.contains($0.key) }
+
+        func includes(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
+            let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
+            guard filter == .all || filter == .local || (filter == .embed ? task == .embed : task == .chat) else { return false }
+            if words.isEmpty { return true }
+            let available = model?.taskWords ?? entry?.taskWords ?? []
+            lazy var text = model.map { terms($0) } ?? entry.map { terms($0) } ?? ""
+            func supports(_ key: String) -> Bool {
+                switch key {
+                case "inspect": true
+                case "encoder": available.contains("text")
+                case "image": !serving && available.contains(key)
+                case "embed", "embedding", "compare", "comparison":
+                    serving ? available.contains("encoder") : available.contains("compare")
+                default: available.contains(key)
+                }
+            }
+            return words.allSatisfy { word in
+                if actions.contains(word.key) {
+                    return supports(word.key) || model.map { matches(word.text, $0.name) } == true
+                }
+                return word.prefixes.contains(where: supports) || matches(word.text, text)
+            }
+        }
+
+        let local = models.compactMap { model -> LocalMatch? in
+            let entry = model.catalogEntry
+            guard includes(entry, model) else { return nil }
+            let setup: Screen? = switch (serving, train, quantize) {
+            case (true, false, false) where model.canServe || model.canServeEmbeddings: .serve
+            case (false, true, false) where model.canTrain: .train
+            case (false, false, true) where model.canQuantize: .quantize
+            default: nil
+            }
+            return LocalMatch(model: model, entry: entry, setup: setup)
         }.sorted {
-            if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
-            return ($0.sizeBytes, $0.name) < ($1.sizeBytes, $1.name)
+            let a = $0.model, b = $1.model
+            if a.isEmbedding != b.isEmbedding { return !a.isEmbedding }
+            return (a.sizeBytes, a.name) < (b.sizeBytes, b.name)
         }
+        if filter == .local { return (local, []) }
+        let present = Set(models.map { $0.name.lowercased() })
+        return (local, curatedCatalog.filter { !present.contains($0.id) && includes($0) })
     }
 
     var body: some View {
+        let results = Self.search(query, in: store.models, filter: filter)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
@@ -101,17 +158,15 @@ struct GetModelsSheet: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(local) { model in
-                        row(model.catalogEntry, model)
-                    }
-                    ForEach(catalog) { entry in row(entry, nil) }
+                    ForEach(results.local) { row($0.entry, $0) }
+                    ForEach(results.catalog) { row($0, nil) }
                 }
                 .padding(.horizontal, 22)
             }
             .id([filter.rawValue, query])
             .background(Theme.Palette.panel)
             .overlay {
-                if local.isEmpty && catalog.isEmpty {
+                if results.local.isEmpty && results.catalog.isEmpty {
                     if query.isEmpty {
                         ContentUnavailableView("No local models", systemImage: "externaldrive",
                                                description: Text("Download a model from All models or import a folder below."))
@@ -128,19 +183,45 @@ struct GetModelsSheet: View {
         .tint(Theme.Palette.signal)
     }
 
-    private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
+    private func openButton(_ local: LocalMatch, on screen: Screen?) -> some View {
+        let run = screen == .train ? store.lastTrain : nil
+        let serving = screen == .serve && store.serveDisplayRunning
+        let status = run?.isActive == true
+        let title: String
+        if serving { title = "Server status" }
+        else if status { title = "Status" }
+        else if run?.modelName == local.model.name { title = "Results" }
+        else if screen == .train { title = "LoRA…" }
+        else { title = screen.map { $0.title + "…" } ?? "Open" }
+        let active = serving ? store.serveDisplayServingModel : (status ? run?.modelName : nil)
+        let name = active ?? local.model.name
+        return Button {
+            local.open(in: store, on: screen)
+            dismiss()
+        } label: {
+            Label(title, systemImage: screen?.symbol ?? "checkmark.circle.fill")
+        }
+        .accessibilityLabel(Text("\(title) · \(name)"))
+    }
+
+    private func row(_ entry: CuratedModel?, _ local: LocalMatch?) -> some View {
+        let model = local?.model
         let id = entry?.id ?? model?.name ?? ""
-        let isEmbedding = entry?.isEmbedding ?? model?.isEmbedding ?? false
-        let color = isEmbedding ? Theme.Palette.signal : Color.teal
-        let symbol = isEmbedding ? "point.3.connected.trianglepath.dotted" : "bubble.left.and.bubble.right"
+        let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
+        let color = task == .embed ? Theme.Palette.signal : Color.teal
+        let badge: (symbol: String, label: String) = switch task {
+        case .chat: ("bubble.left.and.bubble.right", Screen.chat.title)
+        case .embed: (Screen.embed.symbol, "Embedding")
+        case .inspect: (Screen.inspect.symbol, Screen.inspect.title)
+        }
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                Image(systemName: symbol)
+                Image(systemName: badge.symbol)
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(color)
                     .frame(width: 38, height: 38)
                     .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityLabel(isEmbedding ? "Embedding" : "Chat")
+                    .accessibilityLabel(badge.label)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(entry?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
                     Text(store.downloads[id] == nil ? (entry?.detail ?? model?.format.rawValue ?? "") : "Downloading and verifying…")
@@ -161,14 +242,8 @@ struct GetModelsSheet: View {
                             ProgressView().controlSize(.small).accessibilityLabel("Downloading and verifying \(id)")
                             Button("Cancel") { transfer.stop() }
                         }
-                    } else if let model {
-                        Button {
-                            store.selectSidebarModel(model)
-                            store.selection = model.canEmbedText ? .embed : model.isEmbedding ? .inspect : .chat
-                            dismiss()
-                        } label: {
-                            Label("Open", systemImage: "checkmark.circle.fill")
-                        }
+                    } else if let local {
+                        openButton(local, on: local.setup)
                     } else if let entry {
                         Button { store.downloadModel(entry) } label: {
                             Label(store.downloadErrors[id] == nil ? "Download" : "Retry", systemImage: "arrow.down.circle")
@@ -188,11 +263,18 @@ struct GetModelsSheet: View {
                             NSPasteboard.general.setString(url.absoluteString, forType: .string)
                         }
                     }
-                    if let model {
+                    if let local, let model {
+                        if local.setup != nil { openButton(local, on: nil) }
+                        if local.setup != .serve && (model.canServe || model.canServeEmbeddings) {
+                            openButton(local, on: .serve)
+                        }
+                        if model.canTrain && local.setup != .train { openButton(local, on: .train) }
+                        if model.canQuantize && local.setup != .quantize { openButton(local, on: .quantize) }
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
-                        if model.imageAlignment != nil {
+                        if model.imageEncoder != nil {
                             Button("Compare images") {
                                 store.selectSidebarModel(model)
+                                store.embedImageMode = true
                                 store.selection = .embed
                                 dismiss()
                             }

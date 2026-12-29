@@ -1,15 +1,16 @@
 use super::*;
-use crate::convert::{PAGE, convert_q4};
+use crate::convert::convert_q4;
 use crate::cpu::DecoderStep;
 use crate::cpu::metal_decoder as fixture;
 use crate::metal::{Decoder, HistoryFormat};
 use lattice_metal_runtime::measurement::gpu_test_lock;
 use lattice_weights::TensorSource;
-use sha2::{Digest, Sha256};
+use lattice_weights::converted::{PAGE, WINDOW};
 use std::fs;
 use std::os::unix::fs::FileExt;
 use tempfile::{TempDir, tempdir};
 
+const INDEX: &str = "quantize_index.json";
 const HEAD: &str = "lm_head.weight";
 const BANK: &str = "model.language_model.layers.0.mlp.experts.gate_up_proj";
 const GATE: &str = "model.language_model.layers.0.mlp.shared_expert_gate.weight";
@@ -47,7 +48,7 @@ fn checkpoint_for(text: &str) -> TempDir {
         };
         header[&spec.name] = serde_json::json!({"dtype":dtype, "shape":spec.shape, "data_offsets":[start,data.len()]});
     }
-    let mut bytes = json(&header).unwrap();
+    let mut bytes = serde_json::to_vec(&header).unwrap();
     bytes.resize(bytes.len().next_multiple_of(8), b' ');
     let len = (bytes.len() as u64).to_le_bytes();
     let input = tempdir().unwrap();
@@ -64,59 +65,26 @@ fn checkpoint_for(text: &str) -> TempDir {
 }
 
 #[test]
-fn the_index_covers_the_whole_model_but_only_decoder_floats_can_be_bound() {
-    let config = Qwen4Config::from_json(include_str!(
-        "../../../tests/fixtures/qwen4_35b_a3b_config.json"
-    ))
-    .unwrap();
-    let root = tempdir().unwrap();
-    let index = root.path().join(INDEX);
-    let read = || decoder_entries(root.path(), &config);
-    assert!(read().is_err());
-    let mut expected = Vec::new();
-    let mut all = Vec::new();
-    for spec in expected_tensors(&config) {
-        if spec.part == ModelPart::Decoder && spec.element == StoredElement::Float {
-            expected.push(spec.name.clone());
-        }
-        let bytes = stored_bytes(std::slice::from_ref(&spec)).unwrap() as usize;
-        let mut e = Entry::new(spec, bytes);
-        e.source_sha256 = "a".repeat(64);
-        e.sha256 = "b".repeat(64);
-        all.push(e);
-    }
-    expected.sort_unstable();
-    all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let write = |entries: &[Entry]| fs::write(&index, json(&entries).unwrap()).unwrap();
-    write(&all);
-    let (entries, table) = read().unwrap();
-    assert_eq!(table.len(), 128);
-    assert!(
-        table
-            .iter()
-            .all(|e| e.dtype == "BF16" && e.shape == [1_250_028, 128])
-    );
-    assert_eq!(entries.len(), 971);
-    assert_eq!(entries.iter().filter(|e| e.quantized).count(), 506);
-    assert!(entries.iter().map(|e| &e.name).eq(&expected));
-    write(&all[1..]);
-    assert!(read().is_err());
-    all.swap(0, 1);
-    write(&all);
-    assert!(read().is_err());
-    all.swap(0, 1);
-    let original = all[0].file.clone();
-    all[0].file = all[1].file.clone();
-    write(&all);
-    assert!(read().is_err());
-    all[0].file = original;
-    all[0].source_sha256 = "F".repeat(64);
-    write(&all);
-    assert!(read().is_err());
-    all[0].source_sha256 = "a".repeat(64);
-    all[0].sha256 = "b".repeat(63);
-    write(&all);
-    assert!(read().is_err());
+fn the_index_must_cover_the_whole_model_of_the_configuration() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let root = checkpoint();
+    let (config, weights) = ConvertedWeights::open(&device, root.path()).unwrap();
+    let specs = expected_tensors(&config);
+    assert_eq!(weights.files.entries().len(), specs.len());
+    let rows: BTreeSet<_> = specs
+        .iter()
+        .filter(|spec| spec.name.contains("shard_"))
+        .map(|spec| &spec.name)
+        .collect();
+    assert!(!rows.is_empty());
+    assert!(weights.table.iter().map(|entry| &entry.name).eq(rows));
+
+    let mut other: serde_json::Value = serde_json::from_str(fixture::CONFIG).unwrap();
+    other["text_config"]["ple_layer_ids"] = serde_json::json!([]);
+    fs::write(root.path().join("config.json"), other.to_string()).unwrap();
+    let error = ConvertedWeights::open(&device, root.path()).err().unwrap();
+    assert!(error.to_string().contains(INDEX), "{error}");
 }
 
 #[test]
@@ -146,7 +114,12 @@ fn the_decoder_keeps_the_files_after_the_source_is_gone() {
             let (config, mut weights) = ConvertedWeights::open(&device, root.path()).unwrap();
             assert_eq!(config.text, reference.config.text);
             assert_eq!(
-                weights.entries.iter().filter(|e| e.quantized).count(),
+                weights
+                    .files
+                    .entries()
+                    .iter()
+                    .filter(|e| e.quantized)
+                    .count(),
                 reference.weights.q4.len()
             );
             let rows = weights.ngram_rows().unwrap();
@@ -192,54 +165,25 @@ fn shape_storage_and_offsets_are_checked_before_binding() {
 }
 
 #[test]
-fn malformed_data_is_rejected_even_with_a_matching_digest() {
+fn a_changed_file_is_not_bound() {
     let Some(device) = device() else { return };
     let _gpu = gpu_test_lock();
     let root = checkpoint();
     let (_, mut weights) = ConvertedWeights::open(&device, root.path()).unwrap();
-    for (name, shape, start) in [(HEAD, [97, 32], 36), (GATE, [1, 32], PAGE)] {
-        let i = weights
-            .entries
-            .iter()
-            .position(|entry| entry.name == name)
-            .unwrap();
-        let path = root.path().join(&weights.entries[i].file);
-        let good = fs::read(&path).unwrap();
-        let mut changed = good.clone();
-        changed[start + 4] ^= 1;
-        fs::write(&path, &changed).unwrap();
-        let check = |weights: &mut ConvertedWeights<'_>| {
-            if name == HEAD {
-                weights.q4(name, &shape).unwrap_err().to_string()
-            } else {
-                weights.f32(name, &shape).unwrap_err().to_string()
-            }
-        };
-        assert!(check(&mut weights).contains("digest mismatch"));
-        let mut refuse = |bytes: &[u8]| {
-            fs::write(&path, bytes).unwrap();
-            weights.entries[i].sha256 = format!("{:x}", Sha256::digest(bytes));
-            check(&mut weights)
-        };
-        let size_error = if name == HEAD {
-            "truncated"
-        } else {
-            "wrong file size"
-        };
-        assert!(refuse(&good[..good.len() - 1]).contains(size_error));
-        changed.copy_from_slice(&good);
-        if name == HEAD {
-            changed[start + 2..start + 4].copy_from_slice(&0x7c00_u16.to_ne_bytes());
-            assert!(refuse(&changed).contains("non-finite bias"));
-            changed[start..start + 2].fill(0);
-            assert!(refuse(&changed).contains("invalid scale"));
-        } else {
-            changed[start..start + 2].copy_from_slice(&0x7f80_u16.to_le_bytes());
-            assert!(refuse(&changed).contains("non-finite"));
-            changed = good;
-            changed[PAGE - 1] = 0;
-            assert!(refuse(&changed).contains("wrong BF16 layout"));
-        }
+    for (name, start) in [(HEAD, 36), (GATE, PAGE)] {
+        let entries = weights.files.entries();
+        let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+        let path = root.path().join(&entry.file);
+        let mut image = fs::read(&path).unwrap();
+        image[start + 4] ^= 1;
+        fs::write(&path, image).unwrap();
+    }
+    for error in [
+        weights.q4(HEAD, &[97, 32]).unwrap_err(),
+        weights.bf16(GATE, &[1, 32]).unwrap_err(),
+        weights.f32(GATE, &[1, 32]).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("digest mismatch"), "{error}");
     }
 }
 

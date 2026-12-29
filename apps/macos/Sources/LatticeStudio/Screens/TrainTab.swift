@@ -15,11 +15,17 @@ struct TrainTab: View {
     @State private var scrub: Int?
     @State private var advanced = false
 
+    var displayedRun: LiveRun? {
+        guard let run = store.lastTrain else { return nil }
+        if !run.isActive, let target = store.targetModel, target.canTrain, target.name != run.modelName { return nil }
+        return run
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Create a LoRA").font(Theme.Fonts.screenTitle)
-                if let run = store.lastTrain, let config = run.train {
+                if let run = displayedRun, let config = run.train {
                     progress(run, config)
                 } else if let model = store.targetModel, model.canTrain {
                     setup(model)
@@ -53,19 +59,26 @@ struct TrainTab: View {
                 preview(config)
                 HStack {
                     Button("Choose examples…", action: chooseDataFolder)
-                        .buttonStyle(LatticeSecondaryButtonStyle()).disabled(choosing)
                     if let folder = config.dataDir {
                         Text(folder.lastPathComponent).lineLimit(1).truncationMode(.middle).help(folder.path)
                         Spacer()
                         GatePill(.pass, label: config.hasValidation ? "Train + validation" : "Train only")
+                    } else {
+                        Button("Use sample data") { selectExamples(nil) }
                     }
-                }
+                }.buttonStyle(LatticeSecondaryButtonStyle()).disabled(choosing)
                 if let dataError { Text(dataError).foregroundStyle(Theme.Palette.error) }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Use one prompt and answer per line in train.jsonl. Add valid.jsonl to check on separate examples.")
-                    Text(#"{"prompt":"What is the capital of Japan?","completion":"Tokyo"}"#)
-                        .font(Theme.Fonts.codeFont).textSelection(.enabled)
-                }.foregroundStyle(Theme.Palette.inkDim)
+                    if config.dataDir == nil || config.usingSample {
+                        Text("DeskLabels teaches the model to answer X for music, Q for gardening and Z for baking.")
+                        Text("A better score may just mean the model learned the answer format. Quality and training time aren’t guaranteed.")
+                    }
+                    if !config.usingSample {
+                        Text("Use one prompt and answer per line in train.jsonl. Add valid.jsonl to check on separate examples.")
+                        Text(#"{"prompt":"What is the capital of Japan?","completion":"Tokyo"}"#)
+                            .font(Theme.Fonts.codeFont).textSelection(.enabled)
+                    }
+                }.foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 Divider()
                 HStack {
                     Text("Rank").font(Theme.Fonts.bodyStrong)
@@ -91,6 +104,7 @@ struct TrainTab: View {
                         Text(error).foregroundStyle(Theme.Palette.error)
                     } else {
                         VStack(alignment: .leading, spacing: 3) {
+                            Text(config.summary)
                             Text("Up to \(config.maxTrain) training examples · \(config.seqLen) tokens each")
                             Text(config.hasValidation && Int(config.maxValid) != 0 ? "Up to \(config.maxValid) held-out examples" : "Validation off")
                                 .foregroundStyle(Theme.Palette.inkDim)
@@ -123,9 +137,9 @@ struct TrainTab: View {
                 Button(applied ? "Preset applied" : "Apply preset") { store.training = preset }
                     .disabled(applied)
             }
-            Text("Rank \(preset.rank) · Alpha \(Int(preset.alpha)) · Layers \(preset.firstLayer)–23 · \(preset.steps) steps · Learning rate \(String(preset.lr))")
+            Text("\(applied ? "In use" : "Would set"): rank \(preset.rank) · alpha \(Int(preset.alpha)) · layers \(preset.firstLayer)–23 · \(preset.steps) steps · learning rate \(String(preset.lr))")
                 .monospacedDigit()
-            Text("Check average loss at every step on up to \(preset.maxTrain) training examples and \(preset.maxValid) held-out examples if available. Examples over \(preset.seqLen) tokens are skipped.")
+            Text("\(applied ? "Checks" : "Would check") average loss at every step on up to \(preset.maxTrain) training examples and \(preset.maxValid) held-out examples if available. Examples over \(preset.seqLen) tokens are skipped.")
             Text("Small runs can memorize answers. \(caution)")
                 .foregroundStyle(Theme.Palette.inkDim)
         }
@@ -168,14 +182,17 @@ struct TrainTab: View {
         panel.canChooseFiles = false
         panel.message = "Choose the folder containing train.jsonl and, optionally, valid.jsonl."
         guard panel.runModal() == .OK, let folder = panel.url else { return }
+        selectExamples(folder)
+    }
+
+    private func selectExamples(_ folder: URL?) {
         choosing = true
         Task {
-            let (train, held) = await Task.detached {
-                (TrainConfig.hasData(folder, "train.jsonl"), TrainConfig.hasData(folder, "valid.jsonl"))
+            let files = await Task.detached {
+                TrainConfig.examples(folder, support: folder == nil ? AppStore.appSupportDir : nil)
             }.value
-            store.training.dataDir = train ? folder : nil
-            store.training.hasValidation = train && held
-            dataError = train ? nil : "Choose a folder with a readable, nonempty train.jsonl file."
+            store.training.useExamples(files)
+            dataError = files != nil ? nil : (folder == nil ? TrainConfig.sampleError : TrainConfig.folderError)
             choosing = false
         }
     }
@@ -184,16 +201,20 @@ struct TrainTab: View {
 
     /// The step selected on the chart while the run still holds its point, and the point the
     /// readout shows: the selected one, or the latest once the selection has left the window.
-    static func readout(_ points: [TrainPoint], selected step: Int?) -> (step: Int?, point: TrainPoint?) {
+    nonisolated static func readout(_ points: [TrainPoint], selected step: Int?) -> (step: Int?, point: TrainPoint?) {
         guard let step, let point = points.first(where: { $0.step == step }) else { return (nil, points.last) }
         return (step, point)
     }
 
+
+    nonisolated static func selection(_ scrub: Int?, in points: [TrainPoint]) -> (scrub: Int?, point: TrainPoint?) {
+        let shown = readout(points, selected: scrub)
+        return (shown.step, shown.point)
+    }
     private func progress(_ run: LiveRun, _ config: TrainConfig) -> some View {
         let status = run.cancelled ? (run.isActive ? "Stopping" : "Stopped") : run.status == .failed ? "Failed" :
             run.status == .paused ? "Paused" : run.finalizing ? "Saving" : run.isActive ? "Training" : "Saved"
-        let shown = Self.readout(run.points, selected: scrub)
-        let point = shown.point
+        let (selected, point) = Self.selection(scrub, in: run.points)
         return OpaquePanel {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -227,11 +248,12 @@ struct TrainTab: View {
                     HStack {
                         Text("Loss at step \(point.step)").font(Theme.Fonts.bodyStrong)
                         Spacer()
-                        if shown.step != nil { Button("Latest") { scrub = nil }.buttonStyle(.link) }
+                        if selected != nil { Button("Latest") { scrub = nil }.buttonStyle(.link) }
                     }
                     HStack {
                         if let loss = point.loss {
-                            ReadoutWell(label: point.sample == nil ? "TRAIN NLL" : "SAMPLE NLL", value: String(format: "%.4f", loss))
+                            let label = point.sample.map { "SAMPLE \($0) NLL" } ?? "TRAIN NLL"
+                            ReadoutWell(label: label, value: String(format: "%.4f", loss))
                         }
                         if let held = point.valLoss {
                             ReadoutWell(label: "HELD-OUT NLL", value: String(format: "%.4f", held))
@@ -241,12 +263,12 @@ struct TrainTab: View {
                         }
                     }
                     if run.points.lazy.filter({ $0.loss != nil || $0.valLoss != nil }).prefix(2).count == 2 {
-                        StripChart(points: run.points, scrubStep: Binding(get: { shown.step }, set: { scrub = $0 }))
-                            .frame(height: 145)
+                        let cursor = Binding<Int?>(get: { point.step }, set: { scrub = $0 })
+                        StripChart(points: run.points, scrubStep: cursor).frame(height: 145)
                     }
                     Text("Lower negative log likelihood (NLL) means better predictions on the supplied answers. " +
-                         (point.valLoss == nil ? "" : "The dashed line tracks held-out examples. ") +
-                         (config.scoreAll ? "" : "Each sample score may describe a different example."))
+                         (point.valLoss == nil ? "" : "The dashed line shows the held-out mean at baseline and after updates. ") +
+                         (config.scoreAll && point.sample == nil ? "" : "Sample NLL is measured before the update. Dots can represent different examples."))
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 }
                 comparison(run.trainingChange, run.heldOutChange)
@@ -288,6 +310,9 @@ struct TrainTab: View {
                 }
             }.padding(Theme.Space.lg)
         }
+        .onChange(of: selected != scrub, initial: true) { _, expired in
+            if expired { scrub = nil }
+        }
     }
 
     @ViewBuilder private func comparison(_ train: LossChange?, _ held: LossChange?) -> some View {
@@ -321,10 +346,8 @@ struct TrainTab: View {
     }
 
     @ViewBuilder private var history: some View {
-        let previous = store.runs.filter { $0.kind == .train && $0.startedAt != store.lastTrain?.startedAt }
-        if let notice = store.runHistoryNotice {
-            Label(notice, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.Palette.inkDim)
-        }
+        let shown = displayedRun?.startedAt
+        let previous = store.runs.filter { $0.kind == .train && $0.startedAt != shown }
         if !previous.isEmpty {
             Text("Training history").font(Theme.Fonts.bodyStrong)
             LazyVStack(spacing: 10) {

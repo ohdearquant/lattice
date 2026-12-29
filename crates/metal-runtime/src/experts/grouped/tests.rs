@@ -2,6 +2,7 @@
 
 use super::super::tests::{Layer, product, reference_route, router as router_values};
 use super::*;
+use crate::half::HalfGemmQ4;
 use crate::measurement::gpu_test_lock;
 use crate::testing::{Gpu, Random, bits, floats, largest_difference, wide};
 use crate::{concat_msl, msl};
@@ -216,7 +217,7 @@ fn extreme_populations_keep_every_rank_and_fill_each_table_to_its_limit() {
             width: 512,
             stripe: 256,
         };
-        for (tiles, expected) in [(Tiles::full(p), full), (Tiles::half(p), half)] {
+        for (tiles, expected) in [(Tiles::full(p, 1), full), (Tiles::half(p), half)] {
             let mut choices = valid.clone();
             check_tables(&gpu, &group, p, tiles, &choices, Some(expected));
             let prev = choices.len() - (3 * chosen + 1);
@@ -239,8 +240,9 @@ fn the_grids_cover_every_row_of_the_matrices() {
         width: 544,
         stripe: 256,
     };
-    let (full, half) = (Tiles::full(p), Tiles::half(p));
+    let (full, half) = (Tiles::full(p, 1), Tiles::half(p));
     assert_eq!(full.grid, [544, 17, 17, 32, 8, 8]);
+    assert_eq!(Tiles::full(p, 2).grid, [272, 17, 17, 32, 8, 8]);
     assert_eq!(half.grid, [9, 9, 9, 4, 4, 4]);
     assert_eq!((full.most, full.rows), ([2, 16], [1, 8, 32]));
     assert_eq!((half.most, half.rows), ([32, 64], [32, 64, 128]));

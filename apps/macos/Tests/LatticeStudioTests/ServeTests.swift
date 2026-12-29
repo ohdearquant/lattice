@@ -3,6 +3,8 @@ import XCTest
 
 private final class RefreshedList: LocalProtocol {}
 private final class LongBody: LocalProtocol {}
+private class DecisionChat: LocalProtocol {}
+private final class RejectedDecision: DecisionChat {}
 private final class DuplicateIDs: LocalProtocol {}
 private final class AdapterChat: LocalProtocol {
     static let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".safetensors")
@@ -39,6 +41,9 @@ private class LocalProtocol: URLProtocol {
             {"adapters":[{"id":8,"name":"local","path":"/foreign.safetensors"},
                          {"id":7,"name":"local","path":\#(AdapterChat.path)},{"id":9,"name":"local"}]}
             """#
+        case "/v1/chat/completions" where self is DecisionChat:
+            if self is RejectedDecision { status = 422 }
+            body = #"{"constraint_applied":true,"choices":[{"message":{"role":"assistant","content":"{\"ok\":false}"}}]}"#
         case "/v1/chat/completions" where self is AdapterChat: body = "{}"
         case "/v1/messages" where self is AdapterChat: body = "{}"
         case "/v1/lora" where self is DuplicateIDs:
@@ -85,9 +90,158 @@ private class LocalProtocol: URLProtocol {
         }
     }
 
+    func testStudioMemoryCountsCurrentOnceAndKeepsPeaksSeparate() {
+        let gib: UInt64 = 1 << 30
+        var reads: [Int32] = []
+        let snapshot = StudioMemory([("Studio", 1), ("Chat", 2), ("Job", 3), ("Serve", 4),
+                                     ("Duplicate", 2), ("Stopped", nil), ("Invalid", 0)]) { pid in
+            reads.append(pid)
+            switch pid {
+            case 1: return (gib / 4, gib)
+            case 2: return (3 * gib / 2, 4 * gib)
+            case 3: return (gib, 0)
+            default: return (2 * gib, gib)
+            }
+        }
+        XCTAssertEqual(reads, [1, 2, 3, 4])
+        XCTAssertEqual(snapshot.rows.map(\.id), ["Studio", "Chat", "Job", "Serve"])
+        XCTAssertEqual(snapshot.rows.map(\.currentGiB), [0.25, 1.5, 1, 2])
+        XCTAssertEqual(snapshot.rows.map(\.peakGiB), [1, 4, nil, nil])
+        XCTAssertEqual(snapshot.currentGiB, 4.75)
+    }
+
+    func testStudioMemoryDoesNotReportAPartialTotal() {
+        let partial = StudioMemory([("Studio", 1), ("Chat", 2)]) { $0 == 1 ? (1024, 2048) : nil }
+        XCTAssertNil(partial.currentGiB)
+        XCTAssertNotNil(partial.rows.first?.currentGiB)
+        XCTAssertEqual(partial.rows.last?.id, "Chat")
+        XCTAssertNil(partial.rows.last?.currentGiB)
+        XCTAssertNil(partial.rows.last?.peakGiB)
+        XCTAssertNil(StudioMemory().currentGiB)
+    }
+
+    func testStudioMemoryTracksLiveChatAndServeIndependently() throws {
+        let store = AppStore(restoringSession: false)
+        let chat = RunHandle(), server = RunHandle()
+        let serve = daemon(server)
+        store.serve = serve
+        XCTAssertNil(serve.runningPID)
+        XCTAssertTrue(serve.start(model: base))
+        defer { serve.stop() }
+        XCTAssertEqual(serve.runningPID, server.pid)
+        try chat.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        defer { chat.closeInput() }
+        store.installChatSession(chat, for: store.chatConfig(for: base, environment: [:]), turn: nil)
+        let both = store.computeMemoryUsage()
+        XCTAssertEqual(both.rows.map(\.id), ["Studio", "Chat", "Serve"])
+        XCTAssertGreaterThan(try XCTUnwrap(both.rows.first?.currentGiB), 0)
+        serve.stop()
+        XCTAssertNil(serve.runningPID)
+        XCTAssertEqual(store.computeMemoryUsage().rows.map(\.id), ["Studio", "Chat"])
+        chat.onExit?(0)
+        XCTAssertEqual(store.computeMemoryUsage().rows.map(\.id), ["Studio"])
+    }
+
     private func encoder(_ name: String) -> ModelInfo {
         ModelInfo(name: name, path: URL(fileURLWithPath: "/tmp/" + name), format: .embedding,
                   dtype: "F32", sizeBytes: 1, fileCount: 2, hasTokenizer: true, isEmbedding: true)
+    }
+
+    private func openServe(_ query: String, in store: AppStore) throws {
+        let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first, query)
+        XCTAssertEqual(match.setup, .serve, query)
+        match.open(in: store, on: match.setup)
+        XCTAssertEqual(store.selection, .serve, query)
+    }
+
+    func testServeSearchSelectsLocalEncoderWithoutStarting() throws {
+        let store = AppStore(restoringSession: false)
+        let bert = encoder("bge-small-en-v1.5")
+        store.models = [base, encoder("embeddinggemma-2"), bert]
+        store.serve = ServeController(environment: ["LATTICE_SERVE_EMBEDDING_MODEL": "other"]) { _ in
+            XCTFail("Opening setup must not launch a server")
+            return nil
+        }
+        for query in ["SERVE encoder", "embeddings serve", "Serve BGE"] {
+            store.serveEncoderID = nil
+            try openServe(query, in: store)
+            let tab = ServeTab(store: store)
+            XCTAssertEqual(tab.encoder, bert)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertNil(tab.setupIssue)
+        }
+        for query in ["Serv", "Embed", "Serve Quantize"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first, query)
+            XCTAssertNil(match.setup, query)
+        }
+        XCTAssertTrue(GetModelsSheet.search("serve embeddinggemma", in: store.models).local.isEmpty)
+    }
+
+    private var otherChat: ModelInfo {
+        var other = base
+        other.name = "other"
+        other.path = URL(fileURLWithPath: "/tmp/other")
+        return other
+    }
+
+    func testServeEncoderKeepsTheWorkingOrLastChatModel() throws {
+        let store = AppStore(restoringSession: false)
+        let other = otherChat
+        let bert = encoder("multilingual-e5-small")
+        store.models = [base, other, bert]
+        store.selectSidebarModel(other)
+        store.use(base, on: .inspect)
+        try openServe("serve e5", in: store)
+        XCTAssertEqual(store.targetModel, base)
+        XCTAssertEqual(store.chatSelectedModelName, other.name)
+        store.selectSidebarModel(bert)
+        try openServe("serve e5", in: store)
+        XCTAssertEqual(store.targetModel, other)
+        try openServe("serve qwen", in: store)
+        XCTAssertEqual(store.targetModel, base)
+        XCTAssertEqual(store.serveEncoderID, bert.id)
+    }
+
+    func testServeSearchShowsStatusWhileStartingOrReady() throws {
+        let child = RunHandle()
+        let serve = daemon(child)
+        defer { serve.stop() }
+        let store = AppStore(restoringSession: false)
+        let original = encoder("bge-small-en-v1.5")
+        store.models = [base, otherChat, original, encoder("multilingual-e5-base")]
+        store.serve = serve
+        store.serveEncoderID = original.id
+        XCTAssertTrue(serve.start(model: base, embedding: original))
+        for ready in [false, true] {
+            if ready { child.onEvent?(.ready) }
+            try openServe("serve e5", in: store)
+            try openServe("serve other", in: store)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertTrue(serve.isRunning)
+            XCTAssertEqual(serve.isReady, ready)
+            XCTAssertEqual(serve.servingModelPath, base.path)
+            XCTAssertEqual(serve.servingEncoderPath, original.path)
+            XCTAssertEqual(store.serveEncoderID, original.id)
+        }
+    }
+
+    func testServeSetupExplainsMissingChatModelAndMissingEncoder() throws {
+        let store = AppStore(restoringSession: false)
+        let bert = encoder("all-minilm-l6-v2")
+        store.models = [bert]
+        try openServe("serve", in: store)
+        let tab = ServeTab(store: store)
+        XCTAssertEqual(tab.encoder, bert)
+        XCTAssertEqual(tab.setupIssue, "Add a chat model from the model library to start.")
+        store.models = [base, bert]
+        XCTAssertNil(tab.setupIssue)
+        store.models[1].hasTokenizer = false
+        XCTAssertNil(tab.encoder)
+        XCTAssertTrue(try XCTUnwrap(tab.setupIssue).contains("unavailable"))
+        store.models = [base]
+        XCTAssertNotNil(tab.setupIssue)
+        store.serveEncoderID = nil
+        XCTAssertNil(tab.setupIssue)
     }
 
     func testOnlyLocalBertEncodersLaunchOnLoopback() {
@@ -194,6 +348,291 @@ private class LocalProtocol: URLProtocol {
         XCTAssertThrowsError(try request(.load, id: adapter.id))
     }
 
+    func testRequestLogDistinguishesEmbeddingInputFromReplyOutput() throws {
+        let child = RunHandle()
+        let serve = daemon(child)
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base, embedding: encoder("bge-small-en-v1.5")))
+        child.onEvent?(.ready)
+        let missing = "Token count unavailable"
+        let cases: [(ServeRoute, Int, String, String, String)] = [
+            (.embed, 200, #""prompt_tokens":17,"tokens":null"#, "17", "17 input tokens for the batch"),
+            (.embed, 200, #""prompt_tokens":1,"tokens":8"#, "1", "1 input token for the batch"),
+            (.embed, 400, #""prompt_tokens":17,"tokens":null"#, "—", missing),
+            (.embed, 200, #""tokens":8"#, "—", missing),
+            (.embed, 200, #""prompt_tokens":null"#, "—", missing),
+            (.embed, 200, #""prompt_tokens":-1"#, "—", missing),
+            (.chat, 200, #""prompt_tokens":17,"tokens":3"#, "3", "3 output tokens"),
+            (.messages, 200, #""tokens":1"#, "1", "1 output token"),
+            (.chat, 200, #""tokens":0"#, "0", "0 output tokens"),
+            (.chat, 200, #""prompt_tokens":17"#, "—", missing),
+            (.chat, 500, #""tokens":2"#, "—", missing),
+            (.health, 200, #""tokens":null"#, "—", missing),
+            (.load, 200, #""prompt_tokens":5,"tokens":3"#, "—", missing),
+        ]
+        for (route, status, counts, text, label) in cases {
+            let line = #"@@lattice {"ev":"http_request","method":"\#(route.method)","route":"\#(route.rawValue)","#
+                + #""status":\#(status),\#(counts),"dur_ms":4.5,"stream":\#(route == .chat)}"#
+            let prior = serve.requestLog.count
+            child.onEvent?(try XCTUnwrap(LatticeEventParser.parse(line: line)))
+            XCTAssertEqual(serve.requestLog.count, prior + 1, line)
+            let display = try XCTUnwrap(serve.requestLog.last).tokenDisplay
+            XCTAssertEqual(display.text, text, line)
+            XCTAssertEqual(display.label, label, line)
+        }
+        XCTAssertEqual(ServeRoute.models.help, "See the running chat model's ID. This list omits the encoder.")
+    }
+
+    func testYesNoChangesOnlyChatFormatAndPreservesWeights() throws {
+        let model = base.path
+        for resident in [nil, UInt32(7)] {
+            for route in [ServeRoute.chat, .messages, .embed] {
+                func fields(_ enabled: Bool) throws -> [String: Any] {
+                    let request = try route.request(model: model, encoder: "bge", text: "Is it local?",
+                                                    resident: resident, yesNo: enabled)
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+                }
+                let plain = try fields(false)
+                var preset = try fields(true)
+                XCTAssertNil(plain["response_format"])
+                if route == .chat {
+                    let format = try XCTUnwrap(preset.removeValue(forKey: "response_format"))
+                    let data = try JSONSerialization.data(withJSONObject: format, options: .sortedKeys)
+                    XCTAssertEqual(String(decoding: data, as: UTF8.self),
+                        #"{"json_schema":{"name":"result","schema":{"additionalProperties":false,"properties":{"ok":{"type":"boolean"}},"required":["ok"],"type":"object"},"strict":true},"type":"json_schema"}"#)
+                    XCTAssertEqual(plain["stream"] as? Bool, false)
+                    XCTAssertEqual(plain["lora"] as? [[String: Int]], resident == nil ? [] : [["id": 7, "scale": 1]])
+                }
+                XCTAssertEqual(try JSONSerialization.data(withJSONObject: plain, options: .sortedKeys),
+                               try JSONSerialization.data(withJSONObject: preset, options: .sortedKeys))
+            }
+        }
+    }
+
+    private func decision(marker: Any? = true, content: String = #"{"ok":true}"#) throws -> ServeRoute.Decision? {
+        let request = try ServeRoute.chat.request(model: base.path, encoder: nil, text: "Local?", yesNo: true)
+        var response: [String: Any] = ["choices": [["message": ["content": content]]]]
+        response["constraint_applied"] = marker
+        return ServeRoute.Decision.read(request: request.httpBody,
+                                        response: try JSONSerialization.data(withJSONObject: response))
+    }
+
+    func testYesNoRejectsMissingMarker() throws { XCTAssertEqual(try decision(marker: nil), .unconfirmed) }
+    func testYesNoRejectsFalseMarker() throws { XCTAssertEqual(try decision(marker: false), .unconfirmed) }
+    func testYesNoRejectsNumericMarker() throws { XCTAssertEqual(try decision(marker: 1), .unconfirmed) }
+    func testYesNoRejectsStringMarker() throws { XCTAssertEqual(try decision(marker: "true"), .unconfirmed) }
+
+    func testYesNoRejectsExtraField() throws {
+        XCTAssertEqual(try decision(content: #"{"ok":true,"extra":false}"#), .unconfirmed)
+    }
+
+    func testYesNoRequiresBooleanContent() throws {
+        XCTAssertEqual(try decision(), .yes)
+        XCTAssertEqual(try decision(content: #"{"ok":false}"#), .no)
+        for content in ["yes", "{}", "[]", #"{"other":true}"#, #"{"ok":1}"#, #"{"ok":"true"}"#] {
+            XCTAssertEqual(try decision(content: content), .unconfirmed, content)
+        }
+    }
+
+    func testYesNoChecksTheSubmittedRequestBeforeConfirming() async throws {
+        let child = RunHandle()
+        let serve = daemon(child) { DecisionChat.self }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        child.onEvent?(.ready)
+        serve.send(.chat, text: "Is it remote?", yesNo: true)
+        await serve.pending?.value
+        let reply = try XCTUnwrap(serve.response)
+        XCTAssertEqual(reply.decision, .no)
+        XCTAssertTrue(reply.confirmed)
+        XCTAssertEqual(reply.chatWeights, "Base model")
+
+        let config = configuration()
+        config.protocolClasses = [DecisionChat.self]
+        var request = try ServeRoute.chat.request(model: base.path, encoder: nil, text: "Local?")
+        let plain = try await ServeRoute.chat.send(request, configuration: config)
+        XCTAssertNil(plain.decision)
+        XCTAssertTrue(plain.confirmed)
+        request = try ServeRoute.chat.request(model: base.path, encoder: nil, text: "Local?", yesNo: true)
+        let refusal = configuration()
+        refusal.protocolClasses = [RejectedDecision.self]
+        let failed = try await ServeRoute.chat.send(request, configuration: refusal)
+        XCTAssertEqual(failed.status, 422)
+        XCTAssertNil(failed.decision)
+        XCTAssertFalse(failed.confirmed)
+
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        var format = try XCTUnwrap(fields["response_format"] as? [String: Any])
+        var schema = try XCTUnwrap(format["json_schema"] as? [String: Any])
+        schema.removeValue(forKey: "strict")
+        format["json_schema"] = schema
+        fields["response_format"] = format
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+        let missing = try await ServeRoute.chat.send(request, configuration: config)
+        XCTAssertEqual(missing.decision, .unconfirmed)
+        XCTAssertFalse(missing.confirmed)
+    }
+
+    func testRestartWaitsForTheStoppedServerToExit() async throws {
+        let old = RunHandle(), next = RunHandle()
+        var children = [old, next]
+        let serve = ServeController { _ in
+            (children.removeFirst(), LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        let exit = try XCTUnwrap(old.onExit)
+        let stopped = expectation(description: "previous server exited")
+        old.onExit = { _ in stopped.fulfill() }
+        serve.stop()
+        XCTAssertTrue(serve.start(model: base))
+        await fulfillment(of: [stopped], timeout: 5)
+        old.onEvent?(.ready)
+        XCTAssertNil(serve.runningPID)
+        XCTAssertNil(serve.launchCommand)
+        XCTAssertFalse(next.isRunning)
+        XCTAssertFalse(serve.isReady)
+        serve.send(.health)
+        XCTAssertNil(serve.pending)
+
+        exit(15)
+        let pid = try XCTUnwrap(serve.runningPID)
+        exit(15)
+        XCTAssertEqual(serve.runningPID, pid)
+        XCTAssertEqual(next.pid, pid)
+        XCTAssertFalse(serve.isReady)
+        next.onEvent?(.ready)
+        XCTAssertTrue(serve.isReady)
+    }
+
+    func testRestartCanBeCancelledWhileExitIsMissing() throws {
+        let old = RunHandle(), next = RunHandle()
+        var calls = 0
+        let serve = ServeController { _ in
+            calls += 1
+            return (calls == 1 ? old : next, LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        let exit = try XCTUnwrap(old.onExit)
+        old.onExit = nil
+        XCTAssertTrue(serve.start(model: base))
+        XCTAssertFalse(serve.start(model: base))
+        XCTAssertEqual(calls, 2)
+        XCTAssertTrue(serve.isClosing)
+        XCTAssertTrue(serve.restartPending)
+        XCTAssertTrue(old.stopped)
+        XCTAssertFalse(next.isRunning)
+        serve.cancelRestart()
+        XCTAssertFalse(serve.restartPending)
+        XCTAssertTrue(serve.isClosing)
+        XCTAssertNil(serve.servingModelPath)
+        XCTAssertTrue(serve.start(model: base))
+        serve.stop()
+        exit(15)
+        exit(15)
+        XCTAssertFalse(next.isRunning)
+        XCTAssertFalse(serve.isClosing)
+        XCTAssertFalse(serve.restartPending)
+        XCTAssertNil(serve.launchCommand)
+    }
+
+    func testRestartRechecksTheModelAndEncoder() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ name: String, _ family: String, _ tokenizer: String) throws -> ModelInfo {
+            let dir = root.appendingPathComponent(name)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for file in ["model.safetensors", tokenizer] {
+                try Data([1]).write(to: dir.appendingPathComponent(file))
+            }
+            let config = try JSONSerialization.data(withJSONObject: ["model_type": family])
+            try config.write(to: dir.appendingPathComponent("config.json"))
+            return try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        }
+        let model = try folder("qwen", "qwen3_5", "tokenizer.json")
+        let bert = try folder("bge-small-en-v1.5", "bert", "vocab.txt")
+        for dir in [model.path, bert.path] {
+            for file in ["config.json", "model.safetensors"] {
+                let old = RunHandle(), next = RunHandle()
+                var children = [old, next]
+                let serve = ServeController { _ in
+                    (children.removeFirst(), LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+                }
+                defer { serve.stop() }
+                XCTAssertTrue(serve.start(model: model))
+                XCTAssertTrue(serve.start(model: model, embedding: bert))
+                XCTAssertTrue(serve.restartPending)
+                let url = dir.appendingPathComponent(file)
+                let original = try Data(contentsOf: url)
+                if file == "config.json" {
+                    try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: url)
+                } else {
+                    try fm.removeItem(at: url)
+                }
+                old.onExit?(15)
+                old.onExit?(15)
+                XCTAssertNotNil(serve.lastError)
+                XCTAssertFalse(serve.restartPending)
+                XCTAssertNil(serve.servingEncoder)
+                XCTAssertFalse(next.isRunning)
+                try original.write(to: url)
+            }
+        }
+    }
+
+    func testRestartChecksTheExecutableBeforeAndAfterClosing() throws {
+        let fm = FileManager.default
+        let file = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cat = URL(fileURLWithPath: "/bin/cat")
+        let old = RunHandle(), next = RunHandle()
+        var count = 0
+        let serve = ServeController { _ in
+            count += 1
+            return (count == 1 ? old : next, LaunchSpec(executable: count == 1 ? cat : file, arguments: []))
+        }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        old.onEvent?(.ready)
+        XCTAssertFalse(serve.start(model: base))
+        XCTAssertTrue(serve.isReady)
+        XCTAssertFalse(old.stopped)
+        try fm.copyItem(at: cat, to: file)
+        defer { try? fm.removeItem(at: file) }
+        XCTAssertTrue(serve.start(model: base))
+        XCTAssertTrue(serve.restartPending)
+        try fm.removeItem(at: file)
+        old.onExit?(15)
+        XCTAssertFalse(serve.isClosing)
+        XCTAssertNil(serve.runningPID)
+        XCTAssertFalse(next.isRunning)
+        XCTAssertTrue(serve.lastError?.contains("lattice_serve") == true)
+    }
+
+    func testUnexpectedExitCanBeFollowedByAFreshStart() async throws {
+        let old = RunHandle(), next = RunHandle()
+        var children = [old, next]
+        let serve = ServeController { _ in
+            let child = children.removeFirst()
+            let path = child === old ? "/bin/echo" : "/bin/cat"
+            return (child, LaunchSpec(executable: URL(fileURLWithPath: path), arguments: []))
+        }
+        defer { serve.stop() }
+        let failed = expectation(description: "startup ended before ready")
+        serve.onChange = { [weak serve] in
+            if serve?.lastError != nil { failed.fulfill() }
+        }
+        XCTAssertTrue(serve.start(model: base))
+        await fulfillment(of: [failed], timeout: 5)
+        serve.onChange = nil
+        XCTAssertFalse(serve.isClosing)
+        XCTAssertTrue(serve.start(model: base))
+        serve.cancelRestart()
+        XCTAssertEqual(serve.runningPID, next.pid)
+        XCTAssertNil(serve.lastError)
+    }
+
     func testRetiredHandlesCannotActivateTheReplacement() throws {
         let first = RunHandle(), next = RunHandle()
         var handles = [first, next]
@@ -263,6 +702,15 @@ private class LocalProtocol: URLProtocol {
         serve.chatAdapter = nil
         XCTAssertEqual(serve.response?.chatWeights, "#7 · scale 1 · local")
         serve.chatAdapter = selected
+        serve.send(.chat, text: "Local?", models: [model], residentID: 8, yesNo: true)
+        await serve.pending?.value
+        let noMarker = try XCTUnwrap(serve.response)
+        XCTAssertEqual(noMarker.chatWeights, "#7 · scale 1 · local")
+        XCTAssertEqual(noMarker.decision, .unconfirmed)
+        XCTAssertFalse(noMarker.confirmed)
+        let payload = Data(try XCTUnwrap(noMarker.payload).utf8)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        XCTAssertEqual(sent["lora"] as? [[String: Int]], [["id": 7, "scale": 1]])
         let messages = try await post(.messages, unloadID: 7)
         XCTAssertNil(messages["lora"])
         XCTAssertNil(serve.response?.chatWeights)

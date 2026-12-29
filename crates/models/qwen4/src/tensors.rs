@@ -1,8 +1,7 @@
 //! Every tensor a Qwen4 mixture-of-experts checkpoint stores, by name and shape.
 
-use std::collections::BTreeSet;
-
 use lattice_inference_core::InferenceError;
+use lattice_weights::converted::check_names;
 
 use crate::config::{
     LinearAttentionConfig, MixerKind, MoeConfig, NgramConfig, Qwen4Config, Qwen4TextConfig,
@@ -12,8 +11,6 @@ use crate::ngram::NgramTable;
 
 /// Prefix of the text decoder's tensors, except the output head.
 pub(crate) const DECODER: &str = "model.language_model";
-/// Names listed in one error message before the rest are only counted.
-const MAX_LISTED_NAMES: usize = 8;
 
 /// The part of the model a tensor belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,33 +115,8 @@ pub fn check_tensor_names<'a>(
     specs: &[TensorSpec],
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), InferenceError> {
-    let expected: BTreeSet<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
-    let mut found = BTreeSet::new();
-    let mut repeated = BTreeSet::new();
-    for name in names {
-        if !found.insert(name) {
-            repeated.insert(name);
-        }
-    }
-    let problems: Vec<String> = [
-        ("missing", expected.difference(&found).copied().collect()),
-        ("unknown", found.difference(&expected).copied().collect()),
-        ("repeated", repeated.into_iter().collect::<Vec<_>>()),
-    ]
-    .into_iter()
-    .filter(|(_, names)| !names.is_empty())
-    .map(|(problem, names)| {
-        let listed = names[..names.len().min(MAX_LISTED_NAMES)].join(", ");
-        format!("{} {problem}: {listed}", names.len())
-    })
-    .collect();
-    if problems.is_empty() {
-        return Ok(());
-    }
-    Err(InferenceError::InvalidSafetensors(format!(
-        "Qwen4 checkpoint tensors do not match its config; {}",
-        problems.join("; ")
-    )))
+    let expected = specs.iter().map(|spec| spec.name.as_str());
+    check_names(crate::convert::FAMILY, expected, names)
 }
 
 struct TensorList {

@@ -100,7 +100,8 @@ for ((i = 1; i <= count; i++)); do
         printf '%s' "${new[i]}"
         tail -c "+$after" "$work/original"
     } > "$active"
-    swift build "${flags[@]}" || fail "$label: build failed"
+    # Build each edit with the same testable release configuration as the assertion.
+    swift test list "${flags[@]}" > "$work/list" || { cat "$work/list"; fail "$label: build failed"; }
     if ! swift test "${flags[@]}" --filter "$test" > "$work/test" 2>&1 &&
         assertion=$(grep -Em1 ": error: -\[([[:alnum:]_]+[.])?${test%/*} ${test#*/}] : (XCT(Assert[[:alnum:]]*|Unwrap|Fail) failed([: ]|$)|failed - )" "$work/test"); then
         printf '%s\n' "$assertion"

@@ -13,9 +13,10 @@ import AppKit
 struct ServeTab: View {
     @Bindable var store: AppStore
 
-    @State private var encoderID: String?
     @State private var route: ServeRoute = .health
     @State private var prompt = "What makes an embedding useful?"
+    @State private var yesNo = false
+    @State private var question = "Does this review recommend the product?\n“I use it every day and would buy it again.”"
     @State private var adapterID: String?
     @State private var residentID: UInt32?
 
@@ -24,8 +25,21 @@ struct ServeTab: View {
         return target
     }
 
-    private var encoders: [ModelInfo] { store.models.filter(\.canServeEmbeddings) }
-    private var encoder: ModelInfo? { encoders.first { $0.id == encoderID } }
+    var encoder: ModelInfo? {
+        guard let id = store.serveEncoderID else { return nil }
+        return store.models.first { $0.id == id && $0.canServeEmbeddings }
+    }
+
+    var setupIssue: String? {
+        if store.serveEncoderID != nil && encoder == nil {
+            return "The selected encoder is unavailable. Choose another option under Embeddings."
+        }
+        guard selected == nil else { return nil }
+        return store.models.contains(where: \.canServe)
+            ? "Choose a chat model in the sidebar to start."
+            : "Add a chat model from the model library to start."
+    }
+
     private var adapters: [AdapterInfo] {
         store.models.first { $0.path == store.serve?.servingModelPath }?.chatAdapters ?? []
     }
@@ -40,6 +54,8 @@ struct ServeTab: View {
     // MARK: - Derived state
 
     private var running: Bool { store.serveDisplayRunning }
+    private var closing: Bool { store.serve?.isClosing == true }
+    private var restarting: Bool { store.serve?.restartPending == true }
     private var ready: Bool   { store.serveDisplayReady }
     private var port: Int     { store.serveDisplayPort }
 
@@ -47,11 +63,12 @@ struct ServeTab: View {
 
     private var statusDotColor: Color {
         if running && ready { return Theme.Palette.success }
-        if running          { return Theme.Palette.amber }
+        if running || closing { return Theme.Palette.amber }
         return Theme.Palette.idle
     }
 
     private var statusText: String {
+        if closing { return restarting ? "restart queued" : "stopping…" }
         if running && ready { return "healthy" }
         if running          { return "starting\u{2026}" }
         return "off"
@@ -68,7 +85,7 @@ struct ServeTab: View {
             "model": \(model),
             "stream": true,
             "messages": [
-              {"role": "user", "content": "Explain the hybrid layer stripe."}
+              {"role": "user", "content": "Name three uses for a paper clip."}
             ]
           }'
         """
@@ -85,7 +102,7 @@ struct ServeTab: View {
 
         stream = client.chat.completions.create(
             model=\(modelLiteral),
-            messages=[{"role": "user", "content": "What is a GDN layer?"}],
+            messages=[{"role": "user", "content": "Name three uses for a paper clip."}],
             stream=True,
         )
 
@@ -118,9 +135,6 @@ struct ServeTab: View {
             adapterID = nil
             residentID = nil
         }
-        .onChange(of: encoders.map(\.id)) { _, ids in
-            if let encoderID, !ids.contains(encoderID) { self.encoderID = nil }
-        }
         .onChange(of: store.serve?.residents) { _, _ in residentID = nil }
     }
 
@@ -144,7 +158,7 @@ struct ServeTab: View {
                             .frame(width: 7, height: 7)
                         Text(statusText)
                             .font(Theme.Fonts.caption)
-                            .foregroundStyle(running ? statusDotColor : Theme.Palette.textTertiary)
+                            .foregroundStyle(running || closing ? statusDotColor : Theme.Palette.textTertiary)
                     }
                 }
 
@@ -182,34 +196,46 @@ struct ServeTab: View {
 
     private var controlRow: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if running {
+            if running || restarting {
                 Label(store.serveDisplayServingModel ?? "Local model", systemImage: "cube")
                 if let name = store.serve?.servingEncoder {
                     Label(store.serve?.servingEncoderPath == nil ? "Environment · \(name)" : name, systemImage: "text.magnifyingglass")
                 }
-                Button("Stop Server") { store.serve?.stop() }.buttonStyle(LatticeSecondaryButtonStyle())
+                if restarting {
+                    Text("The new model will load after the previous server exits.")
+                    Button("Cancel Restart") { store.serve?.cancelRestart() }
+                        .buttonStyle(LatticeSecondaryButtonStyle())
+                } else {
+                    Button("Stop Server") { store.serve?.stop() }.buttonStyle(LatticeSecondaryButtonStyle())
+                }
             } else {
                 if let selected {
                     Label(selected.name, systemImage: "cube")
-                } else {
-                    Text("Choose a chat model in the sidebar to start.")
                 }
-                Picker("Embeddings", selection: $encoderID) {
+                if let issue = setupIssue {
+                    Text(issue)
+                    if selected == nil { Button("Open model library") { store.getModelsPresented = true } }
+                }
+                let encoders = store.models.filter(\.canServeEmbeddings)
+                Picker("Embeddings", selection: $store.serveEncoderID) {
+                    if let id = store.serveEncoderID, encoder == nil {
+                        Text("Unavailable").tag(Optional(id))
+                    }
                     Text(store.serve?.environmentEncoder.map { "Environment · \($0)" } ?? "Off").tag(String?.none)
                     ForEach(encoders) { Text($0.name).tag(Optional($0.id)) }
                 }
-                .disabled(encoders.isEmpty)
-                if encoderID == nil, store.serve?.environmentEncoder != nil {
+                .disabled(encoders.isEmpty && store.serveEncoderID == nil)
+                if store.serveEncoderID == nil, store.serve?.environmentEncoder != nil {
                     Text("Using LATTICE_SERVE_EMBEDDING_MODEL. Choose a local encoder to override it.")
                         .foregroundStyle(Theme.Palette.textTertiary)
-                } else if encoders.isEmpty {
+                } else if encoders.isEmpty && selected != nil {
                     Button("Get a BERT encoder") { store.getModelsPresented = true }
                 }
-                Button("Start Server") {
-                    if let selected { store.serve?.start(model: selected, embedding: encoder) }
+                Button(closing ? "Start When Stopped" : "Start Server") {
+                    if let selected, setupIssue == nil { store.serve?.start(model: selected, embedding: encoder) }
                 }
                 .buttonStyle(LatticePrimaryButtonStyle())
-                .disabled(selected == nil || store.serve == nil || (encoderID != nil && encoder == nil))
+                .disabled(setupIssue != nil || store.serve == nil)
                 if let error = store.serve?.lastError {
                     Text(verbatim: error).foregroundStyle(Theme.Palette.crimson).textSelection(.enabled)
                 }
@@ -280,7 +306,7 @@ struct ServeTab: View {
                 .frame(width: 48, alignment: .trailing)
             Text("tokens")
                 .frame(width: 52, alignment: .trailing)
-                .help("Output tokens for a chat reply. Input tokens for an embeddings request.")
+                .help("Embeddings show input tokens for the whole batch. Generated replies show output tokens.")
             Text("dur")
                 .frame(width: 52, alignment: .trailing)
         }
@@ -301,6 +327,7 @@ struct ServeTab: View {
         let methodColor: Color = entry.method == "GET"
             ? Theme.Palette.textSecondary
             : Theme.Palette.signal
+        let tokens = entry.tokenDisplay
 
         return HStack(spacing: 0) {
             Text(entry.clock)
@@ -318,10 +345,11 @@ struct ServeTab: View {
             Text("\(entry.status)")
                 .frame(width: 48, alignment: .trailing)
                 .foregroundStyle(statusColor)
-            Text(entry.tokenText)
+            Text(tokens.text)
                 .frame(width: 52, alignment: .trailing)
+                .help(tokens.label)
+                .accessibilityLabel(Text(tokens.label))
                 .foregroundStyle(Theme.Palette.textTertiary)
-                .accessibilityLabel(entry.tokenAccessibilityLabel)
             Text(durStr)
                 .frame(width: 52, alignment: .trailing)
                 .foregroundStyle(Theme.Palette.textTertiary)
@@ -331,7 +359,10 @@ struct ServeTab: View {
     }
 
     // MARK: - RIGHT panel
+    private var input: Binding<String> { route == .chat && yesNo ? $question : $prompt }
+
     private var instruction: String? {
+        if closing { return "Waiting for the previous server to exit." }
         if !running { return "Start a local server to try this request." }
         if !ready { return "Waiting for the selected models to load." }
         switch route {
@@ -343,7 +374,7 @@ struct ServeTab: View {
             return "Request the adapter list first."
         case .unload where store.serve?.residents?.contains(where: { $0.id == residentID }) != true:
             return store.serve?.residents?.isEmpty == true ? "No adapters in memory." : "Choose a loaded adapter."
-        default: return route.inputIssue(prompt)
+        default: return route.inputIssue(input.wrappedValue)
         }
     }
 
@@ -363,9 +394,21 @@ struct ServeTab: View {
                     .disabled(store.serve?.pending != nil)
                     CopyButton(route.destination).help("Copy endpoint URL")
                 }
-                Text(route.help).fixedSize(horizontal: false, vertical: true)
+                if route == .chat {
+                    Picker("Reply format", selection: $yesNo) {
+                        Text("Text").tag(false)
+                        Text("Yes or no").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(store.serve?.pending != nil)
+                }
+                Text(route == .chat && yesNo
+                     ? "Ask a yes or no question. In the JSON reply, “ok” is true for yes and false for no."
+                     : route.help)
+                    .fixedSize(horizontal: false, vertical: true)
                 if route.needsText {
-                    TextField("Enter text", text: $prompt, axis: .vertical).lineLimit(2...5)
+                    TextField(route == .chat && yesNo ? "Question" : "Enter text", text: input, axis: .vertical)
+                        .lineLimit(2...5)
                 }
                 if let options, let serve = store.serve {
                     @Bindable var session = serve
@@ -402,8 +445,8 @@ struct ServeTab: View {
                         Button("Cancel request") { serve.cancelRequest() }
                     } else {
                         Button(actionTitle) {
-                            store.serve?.send(route, text: prompt, models: store.models,
-                                              adapterID: adapterID, residentID: residentID)
+                            store.serve?.send(route, text: input.wrappedValue, models: store.models,
+                                              adapterID: adapterID, residentID: residentID, yesNo: yesNo)
                         }
                         .buttonStyle(LatticePrimaryButtonStyle())
                         .disabled(hint != nil)
@@ -417,6 +460,7 @@ struct ServeTab: View {
                 }
                 if let reply = store.serve?.response { ServeReplyView(reply: reply) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Theme.Space.lg)
             .font(Theme.Fonts.caption)
         }
@@ -426,6 +470,7 @@ struct ServeTab: View {
         switch route {
         case .load: "Load adapter"
         case .unload: "Unload adapter"
+        case .chat where yesNo: "Ask question"
         case .chat, .messages: "Send message"
         case .embed: "Embed text"
         default: "Send GET"
@@ -482,6 +527,18 @@ private struct ServeReplyView: View {
                 .font(Theme.Fonts.codeFont).textSelection(.enabled)
             if let weights = reply.chatWeights {
                 Text(verbatim: "Requested weights · \(weights)").textSelection(.enabled)
+            }
+            if let decision = reply.decision {
+                if decision == .unconfirmed {
+                    Label("Couldn’t verify the yes or no format. Check the response below.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Theme.Palette.crimson)
+                } else {
+                    HStack {
+                        Text(decision == .yes ? "Yes" : "No").font(Theme.Fonts.inspectorTitle)
+                        Label("JSON format verified", systemImage: "checkmark.seal")
+                            .foregroundStyle(Theme.Palette.success)
+                    }
+                }
             }
             if let payload = reply.payload {
                 DisclosureGroup("Request JSON") {

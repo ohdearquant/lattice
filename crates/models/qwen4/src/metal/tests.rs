@@ -10,6 +10,7 @@ use lattice_metal_runtime::measurement::gpu_test_lock;
 use lattice_metal_runtime::upload_bytes;
 use lattice_weights::TensorSource;
 use lattice_weights::q4_weights::q4_block_bytes;
+use metal::MTLResourceOptions;
 use serde_json::json;
 
 use super::kernels::{LinearParams, Rows};
@@ -48,6 +49,8 @@ struct Uploads<'a> {
     device: &'a Device,
     tensors: GeneratedTensors,
     reads: Vec<String>,
+    /// A part of the names of packed tensors that the CPU cannot read.
+    private: Option<&'static str>,
 }
 
 /// Bytes before the blocks of every packed tensor.
@@ -63,6 +66,7 @@ impl<'a> Uploads<'a> {
                 q4: from.q4.clone(),
             },
             reads: Vec::new(),
+            private: None,
         }
     }
 
@@ -79,7 +83,13 @@ impl MetalWeights for Uploads<'_> {
         assert_eq!(tensor.shape, shape, "{name}");
         let mut bytes = vec![0xff; OFFSET];
         bytes.extend_from_slice(q4_block_bytes(&tensor.blocks));
-        Ok((self.upload(&bytes)?, OFFSET as u64))
+        let buffer = if self.private.is_some_and(|part| name.contains(part)) {
+            let mode = MTLResourceOptions::StorageModePrivate;
+            self.device.new_buffer(bytes.len() as u64, mode)
+        } else {
+            self.upload(&bytes)?
+        };
+        Ok((buffer, OFFSET as u64))
     }
 
     fn bf16(&mut self, name: &str, shape: &[usize]) -> Result<Buffer, InferenceError> {
@@ -465,6 +475,19 @@ fn a_refused_prompt_runs_none_of_its_tokens() {
     sequence.failed = true;
     let lost = decoder.prefill(&mut sequence, &inputs[..2]).err().unwrap();
     assert!(lost.to_string().contains("was lost"), "{lost}");
+}
+
+#[test]
+fn an_embedding_that_the_cpu_cannot_read_is_refused() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let config = &reference().config.text;
+    let mut uploads = Uploads::new(&device, &reference().weights);
+    uploads.private = Some("embed_tokens");
+    let rows = NgramRows::load(config, &mut uploads.tensors, CpuWeightStore::F32).unwrap();
+    let decoder = Decoder::load(&device, config, &mut uploads, rows, HistoryFormat::F16);
+    let error = decoder.err().unwrap().to_string();
+    assert!(error.contains("not in shared memory"), "{error}");
 }
 
 #[test]

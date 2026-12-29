@@ -8,6 +8,8 @@ use crate::{At, GemmGroup, simd_pipeline};
 
 mod half;
 pub(crate) use half::HalfExperts;
+mod squared;
+pub use squared::GroupedSquaredExperts;
 
 const WORK_WORDS: usize = 28 + 257 + 512 + 512 + 496;
 
@@ -41,13 +43,14 @@ struct Tiles {
 }
 
 impl Tiles {
-    /// Those of the FP32 products.
-    fn full(p: Shape) -> Self {
+    /// Those of the FP32 products. A group computes `single` rows of the first product of a
+    /// single input.
+    fn full(p: Shape, single: u32) -> Self {
         let (first, down) = (p.width / 32, p.stripe / 32);
         Self {
             most: [2, 16],
             rows: [1, 8, 32],
-            grid: [p.width, first, first, p.stripe / 8, down, down],
+            grid: [p.width / single, first, first, p.stripe / 8, down, down],
         }
     }
 }
@@ -131,44 +134,104 @@ struct Rounded {
     fewest: u32,
 }
 
+/// How a step chooses its experts and weighs them.
+#[derive(Clone, Copy)]
+enum Choice<'a> {
+    /// The only one, by the sigmoid of its score.
+    Gate,
+    /// The best scores, by their softmax.
+    Softmax(&'a ExpertLayer),
+    /// The best biased sigmoids, by their share.
+    Biased(&'a ExpertLayer<SquaredExperts>),
+}
+
+impl<'a> Choice<'a> {
+    /// The counts of a layer that chooses, and its slot table.
+    fn table(self) -> Option<(RouteParams, &'a Buffer)> {
+        match self {
+            Self::Gate => None,
+            Self::Softmax(layer) => Some((layer.params, &layer.slots)),
+            Self::Biased(layer) => Some((layer.params, &layer.slots)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Weights<'a> {
-    bank: &'a ExpertBank,
+    /// Without one, the first product is squared where it is positive.
+    gate: Option<&'a SlotMatrices>,
+    up: &'a SlotMatrices,
+    down: &'a SlotMatrices,
+    hidden: u32,
+    width: u32,
+    slots: usize,
+    rounds: bool,
     router: &'a DenseMatrix,
-    routed: Option<&'a ExpertLayer>,
+    choice: Choice<'a>,
+}
+
+impl<'a> Weights<'a> {
+    fn gated(bank: &'a ExpertBank, router: &'a DenseMatrix, choice: Choice<'a>) -> Self {
+        Self {
+            gate: Some(&bank.gate),
+            up: &bank.up,
+            down: &bank.down,
+            hidden: bank.hidden,
+            width: bank.width,
+            slots: bank.slots,
+            rounds: bank.rounds,
+            router,
+            choice,
+        }
+    }
+
+    fn params(self, chosen: u32, output: ExpertOutput) -> ExpertParams {
+        let gate = self.gate.map_or(0, |gate| gate.stride);
+        let strides = [gate, self.up.stride, self.down.stride];
+        ExpertParams::new(strides, [self.hidden, self.width], chosen, output)
+    }
+
+    /// Refuse a step that would write to the weights.
+    fn check(self, written: [Span<'_>; 2]) -> Result<(), InferenceError> {
+        let (hidden, width) = (self.hidden as usize, self.width as usize);
+        ExpertVectors::check_weights(written, [self.router.span()?])?;
+        for (name, matrices, rows, columns) in [
+            ("expert gate", self.gate, width, hidden),
+            ("expert up", Some(self.up), width, hidden),
+            ("expert down", Some(self.down), hidden, width),
+        ] {
+            if let Some(matrices) = matrices {
+                let span = matrices.span(name, self.slots, rows, columns)?;
+                ExpertVectors::check_weights(written, [span])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'a> From<&'a ExpertLayer> for Weights<'a> {
     fn from(layer: &'a ExpertLayer) -> Self {
-        Self {
-            bank: &layer.bank,
-            router: &layer.router,
-            routed: Some(layer),
-        }
+        Self::gated(&layer.bank, &layer.router, Choice::Softmax(layer))
     }
 }
 
 impl<'a> From<&'a GatedExpert> for Weights<'a> {
     fn from(shared: &'a GatedExpert) -> Self {
-        Self {
-            bank: &shared.bank,
-            router: &shared.gate,
-            routed: None,
-        }
+        Self::gated(&shared.bank, &shared.gate, Choice::Gate)
     }
 }
 
 impl Shape {
     fn new<'a>(layer: impl Into<Weights<'a>>, vectors: usize) -> Result<Self, InferenceError> {
         let layer = layer.into();
-        let bank = layer.bank;
+        let (hidden, width) = (layer.hidden, layer.width);
         let (experts, chosen) = layer
-            .routed
-            .map_or((1, 1), |r| (r.params.experts, r.params.chosen));
+            .choice
+            .table()
+            .map_or((1, 1), |(params, _)| (params.experts, params.chosen));
         let bad = || {
             invalid(format!(
-                "unsupported expert batch {vectors} rows, {chosen} of {experts} experts, {} by {}",
-                bank.hidden, bank.width
+                "unsupported expert batch {vectors} rows, {chosen} of {experts} experts, {hidden} by {width}"
             ))
         };
         let m = u32::try_from(vectors).map_err(|_| bad())?;
@@ -177,9 +240,9 @@ impl Shape {
         if !(2..=1024).contains(&m)
             || experts > 256
             || chosen > 8
-            || bank.hidden.checked_mul(m).is_none()
-            || bank.width.checked_mul(chosen * m).is_none()
-            || bank.width.checked_mul(Q4_THREADS as u32).is_none()
+            || hidden.checked_mul(m).is_none()
+            || width.checked_mul(chosen * m).is_none()
+            || width.checked_mul(Q4_THREADS as u32).is_none()
         {
             return Err(bad());
         }
@@ -190,8 +253,8 @@ impl Shape {
             vectors: m,
             experts,
             chosen,
-            width: bank.width,
-            stripe: bank.hidden.min(256),
+            width,
+            stripe: hidden.min(256),
         })
     }
 
@@ -363,15 +426,14 @@ impl GroupedExperts {
         {
             return Err(invalid("workspace does not fit this expert batch".into()));
         }
-        let bank = layer.bank;
-        vectors.check_buffers(bank, layer.router, count, p.inner())?;
+        layer.check(vectors.written(count * layer.hidden as usize, p.inner())?)?;
         let tile = GemmGroup::router(p.experts as usize, count)?;
         let half = match (&self.half, &batch.rounded) {
             (Some(kernels), Some(Rounded { room, fewest }))
-                if bank.rounds && p.vectors >= *fewest =>
+                if layer.rounds && p.vectors >= *fewest =>
             {
                 let ranks = p.vectors * p.chosen;
-                room.check(half::vectors(ranks), bank.hidden.max(bank.width))?;
+                room.check(half::vectors(ranks), layer.hidden.max(layer.width))?;
                 Some((kernels, room))
             }
             _ => None,
@@ -382,10 +444,27 @@ impl GroupedExperts {
             batch,
             vectors,
             p,
-            params: ExpertParams::new(bank, p.chosen, output),
+            params: layer.params(p.chosen, output),
             tile,
             half,
         })
+    }
+
+    fn run<'a>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        layer: impl Into<Weights<'a>>,
+        batch: &mut ExpertBatch,
+        vectors: ExpertVectors<'_>,
+        output: ExpertOutput,
+        count: usize,
+    ) -> Result<(), InferenceError> {
+        batch.active = 0;
+        let layer: Weights<'_> = layer.into();
+        self.step(layer, batch, vectors, output, count)?
+            .encode(enc)?;
+        batch.active = count;
+        Ok(())
     }
 }
 
@@ -424,18 +503,29 @@ impl GroupedExperts {
         library: &Library,
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
+        let first = ["expert_first_1", "expert_first_8", "expert_first_32"];
+        Self::build(device, library, runtime, "expert_route", first)
+    }
+
+    fn build(
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+        route: &str,
+        first: [&str; 3],
+    ) -> Result<Self, InferenceError> {
         let pipeline = |name| simd_pipeline(device, library, name, Q4_THREADS, runtime);
         Ok(Self {
             single: GemvDense::new(device, library, runtime)?,
             product: GemmBf16::new(device, library, runtime)?,
-            route: make_pipeline(device, library, "expert_route", ROUTE_THREADS, runtime)?,
+            route: make_pipeline(device, library, route, ROUTE_THREADS, runtime)?,
             gate: make_pipeline(device, library, "expert_gate", 1, runtime)?,
             zero_slot: words(device, "shared expert slot", &[0])?,
             group: Grouping::new(device, library, runtime)?,
             first: [
-                pipeline("expert_first_1")?,
-                pipeline("expert_first_8")?,
-                pipeline("expert_first_32")?,
+                pipeline(first[0])?,
+                pipeline(first[1])?,
+                pipeline(first[2])?,
             ],
             down: [
                 pipeline("expert_down_1")?,
@@ -473,11 +563,7 @@ impl GroupedExperts {
         output: ExpertOutput,
         count: usize,
     ) -> Result<(), InferenceError> {
-        batch.active = 0;
-        let step = self.step(layer, batch, vectors, output, count)?;
-        step.encode(enc)?;
-        batch.active = count;
-        Ok(())
+        self.run(enc, layer, batch, vectors, output, count)
     }
 
     /// One always-on expert with a sigmoid gate, over the same row layout.
@@ -537,7 +623,7 @@ impl Step<'_> {
         for tier in 0..3 {
             self.first(enc, tier);
         }
-        for start in (0..self.layer.bank.hidden).step_by(p.stripe as usize) {
+        for start in (0..self.layer.hidden).step_by(p.stripe as usize) {
             for tier in 0..3 {
                 self.down(enc, tier, start);
             }
@@ -549,13 +635,13 @@ impl Step<'_> {
     fn tiles(&self) -> Tiles {
         match self.half {
             Some(_) => Tiles::half(self.p),
-            None => Tiles::full(self.p),
+            None => Tiles::full(self.p, if self.layer.gate.is_some() { 1 } else { 2 }),
         }
     }
 
     fn slots(&self) -> &Buffer {
-        let routed = self.layer.routed;
-        routed.map_or(&self.kernels.zero_slot, |layer| &layer.slots)
+        let table = self.layer.choice.table();
+        table.map_or(&self.kernels.zero_slot, |(_, slots)| slots)
     }
 
     fn scores(&self, enc: &ComputeCommandEncoderRef) -> Result<(), InferenceError> {
@@ -575,7 +661,7 @@ impl Step<'_> {
         for row in 0..u64::from(self.p.vectors) {
             let input = At {
                 buffer: self.vectors.input,
-                offset: row * u64::from(self.layer.bank.hidden) * 4,
+                offset: row * u64::from(self.layer.hidden) * 4,
             };
             let scores = At {
                 buffer: self.vectors.inner,
@@ -589,24 +675,21 @@ impl Step<'_> {
     }
 
     fn select(&self, enc: &ComputeCommandEncoderRef) {
-        let Some(layer) = self.layer.routed else {
-            enc.set_compute_pipeline_state(&self.kernels.gate);
-            bind(enc, 0, self.vectors.inner);
-            bind(enc, 1, &self.batch.routes);
-            enc.dispatch_thread_groups(
-                MTLSize::new(self.p.vectors.into(), 1, 1),
-                MTLSize::new(1, 1, 1),
-            );
-            return;
-        };
-        rank_rows(
-            enc,
-            &self.kernels.route,
-            layer,
-            self.vectors.inner,
-            &self.batch.routes,
-            self.p.vectors,
-        );
+        let (scores, routes, rows) = (self.vectors.inner, &self.batch.routes, self.p.vectors);
+        let route = &self.kernels.route;
+        match self.layer.choice {
+            Choice::Gate => {
+                enc.set_compute_pipeline_state(&self.kernels.gate);
+                bind(enc, 0, scores);
+                bind(enc, 1, routes);
+                enc.dispatch_thread_groups(MTLSize::new(rows.into(), 1, 1), MTLSize::new(1, 1, 1));
+            }
+            Choice::Softmax(layer) => rank_rows(enc, route, layer, scores, routes, rows),
+            Choice::Biased(layer) => {
+                let biased = &layer.bank.route;
+                biased.encode(enc, route, layer, [scores, routes], rows);
+            }
+        }
     }
 
     fn slice(&self, start: u32) -> Slice {
@@ -626,13 +709,13 @@ impl Step<'_> {
     }
 
     fn dispatch(&self, enc: &ComputeCommandEncoderRef, tier: usize, start: Option<u32>) {
-        let (bank, t) = (self.layer.bank, &self.batch.tables);
+        let (layer, t) = (self.layer, &self.batch.tables);
         let (stage, pipeline, input, matrix, dest) = if start.is_some() {
             (
                 3,
                 &self.kernels.down[tier],
                 self.vectors.inner,
-                &bank.down,
+                layer.down,
                 &self.batch.contributions,
             )
         } else {
@@ -640,14 +723,14 @@ impl Step<'_> {
                 0,
                 &self.kernels.first[tier],
                 self.vectors.input,
-                &bank.gate,
+                layer.gate.unwrap_or(layer.up),
                 self.vectors.inner,
             )
         };
         enc.set_compute_pipeline_state(pipeline);
         bind(enc, 0, input);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
-        enc.set_buffer(2, Some(&bank.up.buffer), bank.up.offset);
+        enc.set_buffer(2, Some(&layer.up.buffer), layer.up.offset);
         bind(enc, 3, self.slots());
         bind(enc, 4, &t.work);
         bind(enc, 5, &t.index);

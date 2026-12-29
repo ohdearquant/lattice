@@ -54,7 +54,7 @@ def studio_input(path: str) -> bool:
     if path.rpartition("/")[0] == "apps/macos/Tests/arms":
         return path.endswith(".tsv")
     if path.startswith("apps/macos/scripts/"):
-        return path.endswith((".sh", ".py"))
+        return path == "apps/macos/scripts/draw-pages.swift" or path.endswith((".sh", ".py"))
     return path in ("apps/macos/DESIGN.md", "apps/macos/INSTALL.md") or (
         path.startswith(("apps/macos/Sources/LatticeStudio/", "apps/macos/Tests/LatticeStudioTests/"))
         and path.endswith(".swift")

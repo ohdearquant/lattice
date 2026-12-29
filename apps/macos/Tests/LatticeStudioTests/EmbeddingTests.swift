@@ -6,6 +6,7 @@ final class EmbeddingTests: XCTestCase {
     private var batch: EmbedConfig {
         EmbedConfig(model: "embeddinggemma-2", texts: ["a", "b"], folder: folder)
     }
+    private var legacyArgs: [String] { ["--model", batch.model, "--text", "a", "--text", "b", "--json"] }
     private var result: LatticeEvent.EmbedDone {
         .init(model: batch.model, dims: 2, count: 2, cosine: [[1, -0.6], [-0.6, 1]], preview: [[1, 0], [-0.6, 0.8]], ms: 7,
               token_counts: [.init(before_truncation: 3, embedded: 3), .init(before_truncation: 3, embedded: 3)])
@@ -39,14 +40,14 @@ final class EmbeddingTests: XCTestCase {
         run.images = [folder]
         run.texts = ["a"]
         XCTAssertNotNil(run.inputError)
-        run.alignment = 32
+        run.imageEncoder = .qwen(32)
         XCTAssertNotNil(run.inputError)
     }
 
     func testImageModeUsesFolderPromptAndPoolAndChecksReceipt() throws {
         let dir = folder.deletingLastPathComponent().appendingPathComponent("Qwen 3.5")
         var run = EmbedConfig(model: "qwen 3.5", texts: [], folder: dir, images: [dir.appendingPathComponent("1.png")],
-                              alignment: 32, prompt: "A city")
+                              imageEncoder: .qwen(32), prompt: "A city")
         XCTAssertEqual(run.args, ["--vision-model-dir", dir.path, "--pooling", "mean_visual", "--prompt", "A city",
                                   "--image", run.images[0].path, "--json"])
         XCTAssertNil(run.inputError)
@@ -56,6 +57,8 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertFalse(run.accepts(event))
         event.images = 1
         XCTAssertTrue(run.accepts(event))
+        event.token_counts = [.init(before_truncation: 2, embedded: 1)]
+        XCTAssertFalse(run.accepts(event))
         event.token_counts = [.init(before_truncation: 1, embedded: 1)]
         XCTAssertFalse(run.accepts(event))
         event.token_counts = nil
@@ -68,19 +71,366 @@ final class EmbeddingTests: XCTestCase {
 
     func testMissingOrUnalignedImagesFailBeforeLaunch() throws {
         let png = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-        var request = EmbedConfig(model: "qwen", texts: [], folder: folder, images: [png], alignment: 32)
+        var request = EmbedConfig(model: "qwen", texts: [], folder: folder, images: [png], imageEncoder: .qwen(32))
         XCTAssertNotNil(request.imageError())
         let pixel = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
         try pixel.write(to: png)
         defer { try? FileManager.default.removeItem(at: png) }
         XCTAssertTrue(request.imageError()?.contains("1 × 1") == true)
-        request.alignment = 1
+        request.imageEncoder = .qwen(1)
         XCTAssertNil(request.imageError())
+        request.imageEncoder = .gemma
+        XCTAssertNil(request.imageError())
+        let handle = try FileHandle(forWritingTo: png)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 64 * 1024 * 1024 + 1)
+        XCTAssertTrue(request.imageError()?.contains("64 MiB") == true)
+    }
+
+    func testGemmaUsesItsOwnImageCommandAndRequiresUnavailableSpace() {
+        var run = EmbedConfig(model: "local copy", texts: [], folder: folder,
+                              images: ["a.png", "b.jpg"].map { folder.appendingPathComponent($0) },
+                              imageEncoder: .gemma, lastToken: true)
+        let command = ["--model", "embeddinggemma-2", "--vision-model-dir", folder.path,
+                       "--image", run.images[0].path, "--image", run.images[1].path]
+        XCTAssertEqual(run.args, command + ["--identity", "--json"])
+        run.prompt = "street scene"
+        XCTAssertEqual(run.args, command + ["--prompt", run.prompt, "--identity", "--json"])
+        XCTAssertEqual(run.environment["LATTICE_OFFLINE"], "1")
+        let json = #"@@lattice {"ev":"embed_done","model":"\#(folder.path)","dims":1,"count":2,"images":2,"# +
+            #""cosine":[[1,-1],[-1,1]],"preview":[[1],[-1]],"ms":7,"space":{"status":"unavailable"}}"#
+        guard case .embedDone(var event) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        XCTAssertTrue(run.accepts(event))
+        let invalid: [[String: String]?] = [nil, [:], ["status": "full"], ["status": "unavailable", "id": "other"]]
+        for value in invalid {
+            event.space = value
+            XCTAssertFalse(run.accepts(event))
+        }
+    }
+
+    func testSingleCutUsesTheItemSentenceWithoutAScore() {
+        let json = #"@@lattice {"ev":"embed_done","model":"all-minilm-l6-v2","dims":1,"count":1,"ms":2,"cosine":[[1]],"preview":[[1]],"token_counts":[{"before_truncation":257,"embedded":256}]}"#
+        guard case .embedDone(let parsed) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        let input = Array(repeating: "a", count: 255).joined(separator: " ")
+        let request = EmbedConfig(model: "all-minilm-l6-v2", texts: [input], folder: folder)
+        XCTAssertTrue(request.accepts(parsed))
+        XCTAssertEqual(parsed.cutNotice(), "Item 1 was cut to 256 tokens.")
+    }
+
+    func testSingleNoticeNeedsOneTruncatedRow() {
+        var one = LatticeEvent.EmbedDone(dims: 1, count: 1)
+        XCTAssertNil(one.cutNotice())
+        one.token_counts = [.init(before_truncation: 256, embedded: 256)]
+        XCTAssertNil(one.cutNotice())
+        var two = result
+        two.token_counts = Array(repeating: .init(before_truncation: 257, embedded: 256), count: 2)
+        XCTAssertNil(two.cutNotice())
+        one.token_counts = two.token_counts
+        XCTAssertNil(one.cutNotice())
+    }
+
+    func testNoticeTracksOnlyTheSelectedPair() {
+        var request = batch
+        request.texts += batch.texts
+        let fits = #"{"before_truncation":256,"embedded":256}"#
+        let cut = #"{"before_truncation":257,"embedded":256}"#
+        let json = #"@@lattice {"ev":"embed_done","model":"embeddinggemma-2","dims":1,"count":4,"ms":2,"# +
+            #""cosine":[[1,1,1,1],[1,1,1,1],[1,1,1,1],[1,1,1,1]],"preview":[[1],[1],[1],[1]],"# +
+            #""token_counts":[\#(fits),\#(cut),\#(fits),\#(cut)]}"#
+        guard case .embedDone(let parsed) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        XCTAssertTrue(request.accepts(parsed))
+        XCTAssertEqual(parsed.cutNotice(for: (0, 1)),
+                       "Item 2 was cut to 256 tokens. Text beyond that limit didn’t count toward this score.")
+        XCTAssertNil(parsed.cutNotice(for: (0, 2)))
+        XCTAssertEqual(parsed.cutNotice(for: (1, 2)), parsed.cutNotice(for: (0, 1)))
+        XCTAssertEqual(parsed.cutNotice(for: (1, 3)),
+                       "Item 2 was cut to 256 tokens. Item 4 was cut to 256 tokens. Text beyond those limits didn’t count toward this score.")
+    }
+
+    @MainActor
+    func testUnknownEngineStillPublishesTheScoreWithoutANotice() async throws {
+        let cargo = LaunchSpec(executable: folder.appendingPathComponent("cargo"), arguments: ["run", "--bin", "embed", "--"])
+        let build = try await batch.prepare(cargo)
+        XCTAssertEqual(build.arguments, cargo.arguments + legacyArgs)
+        let legacy = #"@@lattice {"ev":"embed_done","model":"embeddinggemma-2","dims":1,"count":2,"cosine":[[1,-1],[-1,1]],"preview":[[1],[-1]],"ms":2}"#
+        guard case .embedDone(let original) = LatticeEventParser.parse(line: legacy) else { return XCTFail(legacy) }
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .embed, modelName: batch.model)
+        run.embedConfig = batch
+        XCTAssertTrue(store.begin(run))
+        store.consume(.embedDone(original), into: run)
+        store.finish(run, code: 0)
+        XCTAssertEqual(run.status, .done)
+        XCTAssertNil(run.failureReason)
+        let published = try XCTUnwrap(run.embed)
+        XCTAssertNil(published.cutNotice(for: (0, 1)))
+        XCTAssertEqual(published.cosine?[0][1], -1)
+
+        let strict = LiveRun(kind: .embed, modelName: batch.model)
+        strict.embedConfig = batch
+        strict.expectsTokenCounts = true
+        XCTAssertTrue(store.begin(strict))
+        store.consume(.embedDone(original), into: strict)
+        store.finish(strict, code: 0)
+        XCTAssertEqual(strict.status, .failed)
+        XCTAssertNil(strict.embed)
+    }
+
+    private let samples = [
+        "Fresh bread from the oven.", "caf\u{e9}", "cafe\u{301}",
+        "D\u{e9}jà vu à Montr\u{e9}al", "Việt Nam", "Hà Nội có mưa", "São Paulo", "mañana",
+        "안녕하세요", "한국어 문장을 검색합니다", "내일 서울 날씨가 어때요?", "서울역에서 만나요.", "서울", "가격", "한글", "각",
+        "ちょっとだけ待ってください。", "がぎぐげご", "東京で電車に乗る", "こんにちは", "오늘은 맑음", "ฝนตกไหม", "دبي", "μικρό",
+        "\u{212b}", "Å", "\u{2126}", "Ω", "\u{212a}", "K", "\u{f900}", "豈",
+        "Vô cùng cảm ơn", "سؤال", "हिंदी", "قُرْآن", "حمد", "გთხოვთ", "Dzień dobry",
+        "カフェでコーヒーを飲む。",
+        "각각", "한글을 입력합니다.", "오늘 하루는 어땠나요?", "বাংলা", "עברית", "всё хорошо", "Україна",
+        "☕\u{fe0f} 🌊",
+    ]
+
+    private func tool(_ flags: [String], replacing prior: LaunchSpec? = nil, exit: Int = 0) throws -> LaunchSpec {
+        let fm = FileManager.default
+        let dir = prior?.cwd ?? fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        if prior == nil {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            addTeardownBlock { try? fm.removeItem(at: dir) }
+        }
+        let base = LaunchSpec(executable: dir.appendingPathComponent("embed"), arguments: [], cwd: dir)
+        let script = """
+        #!/bin/sh
+        [ "$LATTICE_OFFLINE" = 1 ] || exit 2
+        if [ "$1" = --help ]; then
+            [ "$#" = 1 ] || exit 3
+            echo probe >> probes
+            echo '  \(flags.joined(separator: "   option\n  "))   option' >&2
+            exit \(exit)
+        fi
+        exec /bin/cat
+        """
+        try Data(script.utf8).write(to: base.executable, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o700, .modificationDate: Date(timeIntervalSince1970: 1)],
+                             ofItemAtPath: base.executable.path)
+        return base
+    }
+
+    @MainActor
+    private func echo(_ spec: LaunchSpec, exit: Int32 = 0) async throws -> Data {
+        let handle = RunHandle()
+        let done = expectation(description: "child exited after EOF")
+        var reply = Data()
+        handle.onEvent = { if case .status(let line) = $0 { reply.append(contentsOf: line.utf8) } }
+        handle.onExit = { code in
+            XCTAssertEqual(code, exit)
+            done.fulfill()
+        }
+        try handle.start(spec, env: ["LATTICE_OFFLINE": "1"])
+        defer { handle.stop() }
+        await fulfillment(of: [done], timeout: 5)
+        return reply
+    }
+
+    private func probes(_ base: LaunchSpec) throws -> Int {
+        let file = try XCTUnwrap(base.cwd).appendingPathComponent("probes")
+        return try String(contentsOf: file, encoding: .utf8).split(separator: "\n").count
+    }
+
+    @MainActor
+    func testHelpSharedByImagesAndTextOncePerEngineRevision() async throws {
+        let base = try tool(["--token-counts", "--input-json-extra"])
+        let length = try Data(contentsOf: base.executable).count
+        var cargo = base
+        cargo.arguments = ["run", "--bin", "embed", "--"]
+        _ = try await batch.prepare(cargo)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(base.cwd).appendingPathComponent("probes").path))
+        var photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+        photos.prompt = "--input-json"
+        let image = try await photos.prepare(base)
+        XCTAssertEqual(image.arguments, photos.args)
+        XCTAssertNil(image.input)
+        for _ in 0..<2 {
+            let current = try await batch.prepare(base)
+            XCTAssertEqual(current.arguments, legacyArgs + ["--token-counts"])
+        }
+        XCTAssertEqual(try probes(base), 1)
+        _ = try tool(["--token-countx", "--input-json-extra"], replacing: base)
+        XCTAssertEqual(try Data(contentsOf: base.executable).count, length)
+        for _ in 0..<2 {
+            let old = try await batch.prepare(base)
+            XCTAssertEqual(old.arguments, legacyArgs)
+            XCTAssertNil(old.input)
+        }
+        XCTAssertEqual(try probes(base), 2)
+        _ = try tool(["--input-json"], replacing: base)
+        let json = try await batch.prepare(base)
+        XCTAssertEqual(json.arguments, ["--model", batch.model, "--input-json", "--json"])
+        photos.prompt = "A city"
+        let modern = try await photos.prepare(base)
+        XCTAssertFalse(modern.arguments.contains("--prompt"))
+        XCTAssertEqual(try probes(base), 3)
+        _ = try tool(["--token-counts", "--input-json"], replacing: base, exit: 1)
+        for _ in 0..<2 {
+            let failed = try await batch.prepare(base)
+            XCTAssertEqual(failed.arguments, legacyArgs)
+        }
+        XCTAssertEqual(try probes(base), 5)
+    }
+
+    @MainActor
+    func testKoreanKelvinSignAndCafeBytesReachChildInRowOrder() async throws {
+        let base = try tool(["--input-json", "--token-counts"])
+        XCTAssertEqual(samples.count, 48)
+        var request = batch
+        for start in stride(from: 0, to: samples.count, by: 8) {
+            request.texts = Array(samples[start..<(start + 8)])
+            let spec = try await request.prepare(base)
+            XCTAssertEqual(spec.arguments, ["--model", batch.model, "--input-json", "--json", "--token-counts"])
+            let data = try await echo(spec)
+            let rows = try JSONDecoder().decode([String].self, from: data)
+            XCTAssertEqual(rows.map { Array($0.utf8) }, request.texts.map { Array($0.utf8) })
+        }
+
+        let image = folder.appendingPathComponent("city 1.png")
+        var photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [image], imageEncoder: .qwen(32))
+        for prompt in ["", "서울\n\u{212a} caf\u{e9} \"--text\""] {
+            photos.prompt = prompt
+            let spec = try await photos.prepare(base)
+            XCTAssertEqual(spec.arguments, ["--vision-model-dir", folder.path, "--pooling", "mean_visual",
+                                            "--input-json", "--image", image.path, "--json"])
+            let data = try await echo(spec)
+            XCTAssertEqual(Array(try JSONDecoder().decode(String.self, from: data).utf8), Array(prompt.utf8))
+        }
+    }
+
+    @MainActor
+    func testFullBatchDrainsConcurrentlyAndEarlyExitFails() async throws {
+        let base = try tool(["--input-json"])
+        var request = batch
+        request.texts = Array(repeating: String(repeating: "\u{1}", count: 16_384), count: 8)
+        XCTAssertNil(request.inputError)
+        var spec = try await request.prepare(base)
+        let payload = try XCTUnwrap(spec.input)
+        XCTAssertEqual(payload.count, 786_457)
+        let data = try await echo(spec)
+        XCTAssertEqual(payload, data)
+        spec.executable = URL(fileURLWithPath: "/bin/sh")
+        spec.arguments = ["-c", "exec 0<&-; exit 0"]
+        _ = try await echo(spec, exit: 1)
+    }
+
+    @MainActor
+    func testGemmaPromptUsesTheSamePipeWithoutPooling() async throws {
+        let command = "embed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>"
+        let engine = try tool([command, "--identity", "--token-counts", "--input-json"])
+        let file = folder.appendingPathComponent("scene.png")
+        var request = EmbedConfig(model: batch.model, texts: [], folder: folder, images: [file], imageEncoder: .gemma)
+        for prompt in ["", "서울 \u{212a} cafe\u{301}"] {
+            request.prompt = prompt
+            let spec = try await request.prepare(engine)
+            XCTAssertEqual(spec.arguments, ["--model", batch.model, "--vision-model-dir", folder.path,
+                                            "--image", file.path, "--input-json", "--identity", "--json"])
+            let bytes = try await echo(spec)
+            XCTAssertEqual(Array(try JSONDecoder().decode(String.self, from: bytes).utf8), Array(prompt.utf8))
+        }
+        _ = try tool([command, "--identity"], replacing: engine)
+        do {
+            _ = try await request.prepare(engine)
+            XCTFail("Legacy Gemma prompt launched")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Update the embed tool to compare this text without changing it.")
+        }
+    }
+
+    @MainActor
+    func testLegacyOrUnknownEngineOnlyAcceptsASCII() async throws {
+        let old = try tool(["--token-counts"])
+        let cargo = LaunchSpec(executable: folder, arguments: ["run", "--bin", "embed", "--"])
+        var text = batch
+        var photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+        for sample in samples where sample.utf8.contains(where: { $0 >= 128 }) {
+            text.texts = ["a", sample]
+            photos.prompt = sample
+            for request in [text, photos] {
+                for engine in [old, cargo] {
+                    do {
+                        _ = try await request.prepare(engine)
+                        XCTFail("Legacy launch accepted non-ASCII input")
+                    } catch {
+                        XCTAssertEqual(error.localizedDescription, "Update the embed tool to compare this text without changing it.")
+                    }
+                }
+            }
+        }
+    }
+
+    func testChangingOnlySpellingOrOrderInvalidatesComparison() {
+        var first = batch
+        first.texts = ["caf\u{e9}", "\u{212a}"]
+        var edited = first
+        edited.texts.reverse()
+        XCTAssertNotEqual(first, edited)
+        for pair in [("caf\u{e9}", "cafe\u{301}"), ("\u{212a}", "K")] {
+            XCTAssertEqual(pair.0, pair.1)
+            first.texts = [pair.0]
+            edited.texts = [pair.1]
+            XCTAssertNotEqual(first, edited)
+            var image = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+            image.prompt = pair.0
+            var other = image
+            other.prompt = pair.1
+            XCTAssertNotEqual(image, other)
+        }
+    }
+
+    @MainActor
+    func testOnlyOfferAndLaunchGemmaImagesWithBothOptions() async throws {
+        let command = "embed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>"
+        let base = try tool([command, "--identity", "--token-counts"])
+        let gemma = ModelInfo(name: batch.model, path: folder, format: .embedding, dtype: "BF16",
+                              sizeBytes: 100, fileCount: 3, hasTokenizer: true, isEmbedding: true, imageEncoder: .gemma)
+        let store = AppStore(restoringSession: false)
+        store.embedImages = [folder.appendingPathComponent("1.png")]
+        store.embedText = "a\nb"
+        store.embedLastToken = true
+        await store.publishModels([gemma], adapters: [], embed: nil)
+        XCTAssertTrue(store.models[0].canEmbedText)
+        XCTAssertNil(store.models[0].imageEncoder)
+        let textRequest = batch
+        async let text = textRequest.prepare(base)
+        await store.publishModels([gemma], adapters: [], embed: base)
+        let prepared = try await text
+        XCTAssertTrue(prepared.arguments.contains("--token-counts"))
+        store.embedImageMode = true
+        store.selectSidebarModel(store.models[0])
+        XCTAssertEqual(store.embedRequest, batch)
+        store.embedImageMode = true
+        let pictures = try XCTUnwrap(store.embedRequest)
+        XCTAssertEqual(pictures.imageEncoder, .gemma)
+        XCTAssertFalse(pictures.lastToken)
+        let spec = try await pictures.prepare(base)
+        XCTAssertEqual(spec.arguments, pictures.args)
+        XCTAssertEqual(try probes(base), 1)
+
+        for old in [["--identity"], [command, "--identity-extra"], ["--model embeddinggemma-2", "--identity"]] {
+            _ = try tool(old, replacing: base)
+            do {
+                _ = try await pictures.prepare(base)
+                XCTFail("The selected tool no longer supports this comparison.")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("EmbeddingGemma 2")) }
+            await store.publishModels([gemma], adapters: [], embed: base)
+            XCTAssertTrue(store.embedModels.isEmpty)
+            store.embedImageMode = false
+            XCTAssertEqual(store.embedRequest, batch)
+            store.embedImageMode = true
+        }
+        XCTAssertEqual(try probes(base), 4)
     }
 
     func testRejectMalformedResults() {
         XCTAssertTrue(batch.accepts(result))
         let corrupt: [(inout LatticeEvent.EmbedDone) -> Void] = [
+            { $0.token_counts = [] },
+            { $0.token_counts = Array(repeating: .init(before_truncation: 1, embedded: 2), count: 2) },
+            { $0.token_counts = Array(repeating: .init(before_truncation: 1, embedded: 0), count: 2) },
             { $0.model = "elsewhere" }, { $0.images = 2 }, { $0.count = 3 }, { $0.ms = nil }, { $0.ms = -1 },
             { $0.preview = nil }, { $0.preview = [[0], [0]] }, { $0.preview?[0][0] = .infinity },
             { $0.cosine = nil }, { $0.cosine = [[1, 0]] }, { $0.cosine = [[1], [1, 1]] },
@@ -107,6 +457,12 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertEqual(run.truncationNotice(event([(400, 256), (5, 5), (300, 256)])), "Items 1 and 3 were cut to 256 tokens." + after)
         XCTAssertEqual(run.truncationNotice(event([(400, 256), (300, 255), (700, 256)])),
                        "Items 1, 2 and 3 were cut to the model's length limit." + after)
+        let matrix = event([(400, 256), (5, 5), (300, 256)])
+        XCTAssertEqual(run.truncationNotice(matrix, excluding: (0, 1)), "Item 3 was cut to 256 tokens." + after)
+        XCTAssertEqual(run.truncationNotice(matrix, excluding: (1, 2)), "Item 1 was cut to 256 tokens." + after)
+        XCTAssertNil(run.truncationNotice(matrix, excluding: (0, 2)))
+        XCTAssertEqual(run.truncationNotice(event([(5, 5), (5, 5), (300, 256)]), excluding: (0, 1)),
+                       "Item 3 was cut to 256 tokens." + after)
         XCTAssertNil(run.truncationNotice(event([(400, 256), (5, 5)])))
         let one = EmbedConfig(model: run.model, texts: ["a"], folder: folder)
         XCTAssertEqual(one.truncationNotice(event([(300, 256)])),
@@ -142,7 +498,7 @@ final class EmbeddingTests: XCTestCase {
         var image = text
         image.name = "qwen3.5-0.8b"
         image.path = folder.deletingLastPathComponent().appendingPathComponent(image.name)
-        image.imageAlignment = 32
+        image.imageEncoder = .qwen(32)
         image.isEmbedding = false
         image.format = .bf16
         store.models = [image, text]
@@ -164,6 +520,38 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertNil(store.embedRequest)
     }
 
+    func testGemmaImagesNeedVisionTokensAndLocalWeights() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        func write(_ file: String, _ text: String) throws {
+            try Data(text.utf8).write(to: dir.appendingPathComponent(file))
+        }
+        let config = #"{"model_type":"embedding_gemma2","text_config":{"model_type":"embedding_gemma2_text","vocab_size":10},"# +
+            #""vision_config":{"model_type":"gemma4_vision"},"image_token_id":1,"boi_token_id":2,"eoi_token_id":3}"#
+        func encoder() -> ImageEncoder? { LatticeBridge.inspectModelDir(dir)?.imageEncoder }
+        try write("config.json", config)
+        try write("model.safetensors", "fixture")
+        XCTAssertNil(encoder())
+        try write("tokenizer.json", "{}")
+        XCTAssertEqual(encoder(), .gemma)
+        for (key, value) in [("embedding_gemma2_text", "bert"), ("gemma4_vision", "other"), ("vision_config", "old"),
+                             ("boi_token_id", "old"), ("eoi_token_id", "old"), ("image_token_id", "old"),
+                             (":3}", ":10}"), (":3}", ":-1}"), (":3}", ":2.0}"), (":3}", ":true}")] {
+            try write("config.json", config.replacingOccurrences(of: key, with: value))
+            XCTAssertNil(encoder(), value)
+        }
+        try write("config.json", config)
+        try write("model.safetensors.index.json", #"{"weight_map":{"a":"part.safetensors"}}"#)
+        try write("part.safetensors", "fixture")
+        try fm.removeItem(at: dir.appendingPathComponent("model.safetensors"))
+        XCTAssertNil(encoder())
+        try write("model.safetensors", "fixture")
+        try write("quantize_index.json", "[]")
+        XCTAssertNil(encoder())
+    }
+
     func testOnlyOriginalSingleShardVisionModelsAreOffered() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -176,13 +564,13 @@ final class EmbeddingTests: XCTestCase {
         try write("model.safetensors", "fixture")
         try write("tokenizer.json", "{}")
         try write("config.json", #"{"model_type":"qwen3_5","image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3,"vision_config":{"patch_size":16,"spatial_merge_size":2}}"#)
-        XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.imageAlignment, 32)
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.imageEncoder, .qwen(32))
         try write("model.safetensors.index.json", #"{"weight_map":{"t":"model.safetensors","v":"b.safetensors"}}"#)
         try write("b.safetensors", "fixture")
-        XCTAssertNil(LatticeBridge.inspectModelDir(dir)?.imageAlignment)
+        XCTAssertNil(LatticeBridge.inspectModelDir(dir)?.imageEncoder)
         try write("model.safetensors.index.json", #"{"weight_map":{"v":"model.safetensors"}}"#)
-        XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.imageAlignment, 32)
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.imageEncoder, .qwen(32))
         try write("quantize_index.json", "[]")
-        XCTAssertNil(LatticeBridge.inspectModelDir(dir)?.imageAlignment)
+        XCTAssertNil(LatticeBridge.inspectModelDir(dir)?.imageEncoder)
     }
 }
