@@ -13,7 +13,8 @@ The following plan extends the shipped model sidebar and six tools. Each
 control requires support from the bundled engine. Preview features are labelled.
 
 Use actual Studio screens with isolated sample data for Xcode previews. Keep
-design studies in the historical record.
+design studies in the historical record. `scripts/draw-pages.sh` draws the
+screens to PNG files in light and dark without Xcode or an open window.
 
 1. **Models.** Keep the library visible from the sidebar. Search by name or use,
    see sizes, open local models, reveal them in Finder or copy a source link.
@@ -21,7 +22,10 @@ design studies in the historical record.
    --json` for all twelve catalog models. The CLI verifies seven encoder downloads
    and five pinned snapshots (Qwen3.5 0.8B and 2B, Qwen3 Embedding 0.6B and 4B,
    and EmbeddingGemma 2). Download starts on request. Keep folder import and the
-   model page available. Show a catalog model as installed only when its
+   model page available.
+   Send downloads to the folder shown in the library even when the engine
+   starts in another working directory.
+   Show a catalog model as installed only when its
    tokenizer is a regular file. The five snapshots and Multilingual E5 Base
    also require a regular config file. Follow links to regular files. Check
    the file type before opening a config. Local file discovery alone does
@@ -36,6 +40,10 @@ design studies in the historical record.
    A declared chat family requires tokenizer.json even in a folder named for a
    catalog encoder. When the family cannot determine the tokenizer file, use the
    catalog entry before folder hints.
+   Show the local model’s own name, task and format when the folder’s catalog
+   entry and the local model disagree about the task. Omit the catalog title,
+   description and source link in that case. Use the same rule for local search
+   and the Embed picker. Keep installed-name tracking and Open unchanged.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.
@@ -98,10 +106,26 @@ Score the training mean every step. Use up to three training and three held-out
 examples with a 64-token cap. Explain skipped examples and memorization. Restore
 defaults without losing the data folder. Only the Train button starts a run.
 
+When no folder is selected in Train, offer ‘Use sample data’ beside ‘Choose
+examples…’. Explain the task in plain language. The sample labels music X,
+gardening Q and baking Z. On selection, write the examples built into Studio
+to train.jsonl and valid.jsonl in Application Support/Lattice/DeskLabels.
+Reuse an intact pair. Leave changed files untouched and explain how to choose
+other examples. Selecting the sample leaves every setting alone. Applying
+the preset keeps the data. Only ‘Train adapter’ starts a run.
+A better score may just mean the model learned the answer format. Quality and
+training time aren’t guaranteed.
+
 Use the normal adapter library and save checks. Compare step zero with the
 final scored step of that run separately for training and held-out means. Keep
 the observed pairs in history. A lower training loss alone does not show
 improvement on a new example. This preset does not enable automatic routing.
+
+Start with empty history if its file is missing. If Studio cannot read a saved
+history file, leave it untouched and show which new records will last only
+until quit. A problem with run history must not stop perplexity measurements
+from being saved, or the reverse. Keep adapter saves and model refresh
+available.
 
 ### Using an adapter in Chat
 
@@ -131,6 +155,13 @@ Show the declared type for text weights when present and mark missing or
 contradictory fields as unknown. A configuration cannot verify the stored
 tensor types.
 
+For Q4, read the selected folder’s `quantize_index.json` off the UI thread.
+Let the user reload that record. Distinguish plain Q4, an unmeasured QuaRot
+copy and a missing or inconsistent record. Show both perplexities, the signed
+change and the strict upper limit only for a consistent saved comparison.
+The limit is exclusive. Keep the verdict specific to the recorded sample.
+Inspect does not load weights, run an evaluation or change the selected model.
+
 When `config.json` declares top-level `model_type` `inkling2_loop`, label a
 local model as Inkling 2 instead of assuming BF16. For a readable `text_config`,
 show a compact prelude, repeated core and coda using the declared boundaries,
@@ -146,18 +177,34 @@ other supported flows unchanged. No new downloads, client or architecture path.
 
 ### Comparing embeddings
 
-Open Embed with ⌘6 or from the command bar. Compare up to eight text examples
-or PNG and JPEG images per run. Keep the inputs when switching tools. The
-library advertises the capabilities of the bundled CLI. For images, show the
-required size alignment and offer a shared prompt and mean visual or last
-token pooling. The CPU CLI owns preprocessing, model execution and similarity.
-A score describes a pair in that batch. It gives no probability of a match.
+Open Embed with ⌘6 or from the command bar. Compare up to eight texts or PNG
+and JPEG images per run. Keep inputs when switching tools. Offer one optional
+prompt for all images. For Qwen3.5, show size alignment and offer mean visual
+or last token pooling. Keep EmbeddingGemma 2 text available. Show its image
+option only for a local vision checkpoint when the bundled `embed --help`
+advertises both the EmbeddingGemma 2 image command and `--identity`. Check
+once per executable revision. This check controls visibility only. Explain
+the 64 MiB limit per image and automatic resizing for EmbeddingGemma 2.
+The CPU engine handles preprocessing, inference and similarity. A score
+describes a pair in that batch. It gives no probability of a match.
 
-Run `embed --model ID --text … --json` or `embed --vision-model-dir DIR
---image … --prompt … --pooling … --json`. Pass the chosen local directory
-through the engine’s model overrides where needed. No automatic transfer on
-Compare. Display only a complete matching result after successful exit.
-Support cancellation and show an actionable reason when the run fails.
+Use `embed --model ID --text … --json` for text and the local model overrides
+where needed. For Qwen3.5 images, use `embed --vision-model-dir DIR --image …
+--prompt … --pooling … --json`. Verify EmbeddingGemma 2 support on the build
+Mac or a Mac mini by embedding a real image through Studio’s driver and the
+packaged `embed` binary. Pass `--model embeddinggemma-2 --vision-model-dir DIR`,
+one `--image PATH` per image, optional `--prompt TEXT` and `--identity --json`.
+Omit `--pooling` and `--metal`. For this command require `space.status` to be
+`unavailable` with no ID. Never retry as another family or download on Compare.
+Show only a complete matching result after successful exit. Support
+cancellation and explain how to recover from errors.
+
+Keep the exact UTF-8 bytes of each text and the shared image prompt. With
+`--input-json`, send one JSON document on standard input and close the pipe.
+Keep file paths in the command. On an older engine, use the original flags
+only if every text and the prompt is ASCII. Otherwise stop before launch and show
+“Update the embed tool to compare this text without changing it.”
+Match a result to the submitted text bytes, including the order of the rows.
 
 ### Trying local endpoints
 

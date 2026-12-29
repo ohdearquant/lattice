@@ -31,7 +31,7 @@ struct QuantizeTab: View {
                     ContentUnavailableView {
                         Label("Choose an original model", systemImage: "shippingbox")
                     } description: {
-                        Text("Select a BF16 model such as Qwen3.5. Embedding models and 4-bit copies can’t be converted here.")
+                        Text("Select a BF16 chat model such as Qwen3.5. Embedding models, Inkling 2 and 4-bit copies can’t be converted here.")
                     } actions: {
                         Button("Open model library") { store.getModelsPresented = true }
                     }

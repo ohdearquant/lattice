@@ -4,8 +4,8 @@ import SwiftUI
 //
 // The right two-thirds of the shell: a header naming the working model and its residency, a verb
 // tab bar (Chat · Serve · Quantize · Train · Inspect · Embed), and the active verb's surface beneath. The
-// working model is chosen in the sidebar; every tab here acts on that one model, so the header
-// stays put as the user moves between verbs.
+// working model is chosen in the sidebar. Chat and Embed keep a model they can run when that one
+// does not fit, so the header and the sidebar both follow `AppStore.shownModel`.
 
 struct MainColumn: View {
     @Bindable var store: AppStore
@@ -32,20 +32,12 @@ struct MainColumn: View {
 
     // MARK: Header — working model + residency
 
-    private var displayedModel: ModelInfo? {
-        switch store.selection {
-        case .embed: store.embedModel
-        case .chat: store.model(named: store.chatSelectedModelName) ?? store.targetModel
-        default: store.targetModel
-        }
-    }
-
     private var header: some View {
         HStack(alignment: .center, spacing: Theme.Space.md) {
             // Title + spec on one baseline (mockup), not stacked: the muted metadata sits inline
             // to the right of the model name.
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                Text(displayedModel?.name ?? "No model")
+                Text(store.shownModel?.name ?? "No model")
                     .font(Theme.Fonts.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
@@ -57,7 +49,7 @@ struct MainColumn: View {
                 }
             }
             Spacer(minLength: Theme.Space.md)
-            if store.selection != .embed { residency }
+            if store.selection != .embed, store.shownModel?.format != .inkling { residency }
             // New-chat + settings reveal on header hover so the resting corner matches the mockup's
             // clean "● Resident"; both stay reachable on hover (and via ⌘\ / the inspector).
             headerControls
@@ -72,10 +64,10 @@ struct MainColumn: View {
 
     @ViewBuilder
     private var residency: some View {
-        let resident = store.selection == .chat ? store.loadedForChat(displayedModel)
-            : store.residentModel?.id == displayedModel?.id && displayedModel != nil && !store.isChatModelLoading
+        let resident = store.selection == .chat ? store.loadedForChat(store.shownModel)
+            : store.residentModel?.id == store.shownModel?.id && store.shownModel != nil && !store.isChatModelLoading
         let loading = store.isChatModelLoading
-            && store.chatWarmModelName == displayedModel?.name
+            && store.chatWarmModelName == store.shownModel?.name
         HStack(spacing: 6) {
             Circle()
                 .fill(resident ? Theme.Palette.success
@@ -113,7 +105,7 @@ struct MainColumn: View {
     }
 
     private var metaLine: String? {
-        guard let model = displayedModel else { return nil }
+        guard let model = store.shownModel else { return nil }
         var parts: [String] = []
         if let params = model.params { parts.append(params) }
         parts.append(formatLabel(model.format))
@@ -123,11 +115,9 @@ struct MainColumn: View {
 
     private func formatLabel(_ f: ModelFormat) -> String {
         switch f {
-        case .bf16: return "BF16"
-        case .q4: return "Q4"
+        case .bf16, .inkling, .q4, .unknown: return f.rawValue
         case .quarot: return "Q4 rotated"
         case .embedding: return "Embedding"
-        case .unknown: return "—"
         }
     }
 
@@ -205,7 +195,7 @@ private func studioPreviewStore() -> AppStore {
     store.models = [
         ModelInfo(name: "qwen3.5-0.8b", path: root.appendingPathComponent("qwen3.5-0.8b", isDirectory: true),
                   format: .bf16, dtype: "BF16", sizeBytes: 1_743_512_576, fileCount: 4, hasTokenizer: true,
-                  layerSummary: "18 GDN · 6 GQA", hidden: 1024, vocab: 248320, contextLength: 262144, canTrain: true),
+                  layerSummary: "18 linear · 6 full attention", hidden: 1024, vocab: 248320, contextLength: 262144, canTrain: true),
         ModelInfo(name: "all-minilm-l6-v2", path: root.appendingPathComponent("all-minilm-l6-v2", isDirectory: true),
                   format: .embedding, dtype: "Unknown", sizeBytes: 90_871_712, fileCount: 3, hasTokenizer: true,
                   layerSummary: "6 layers", hidden: 384, isEmbedding: true)

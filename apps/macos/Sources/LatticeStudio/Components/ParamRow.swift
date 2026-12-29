@@ -360,7 +360,7 @@ struct ParamRowToggle: View {
 
     return VStack(spacing: 0) {
         ParamRow(label: "MODEL", value: "qwen3.5-0.8b")
-        ParamRow(label: "LAYERS", value: "18 GDN · 6 GQA")
+        ParamRow(label: "LAYERS", value: "18 linear · 6 full attention")
         ParamRowSlider(label: "RANK", value: $rank, range: 1...64, step: 1, format: "%.0f")
         ParamRowSlider(label: "LR", value: $lr, range: 1e-5...1e-2, format: "%.2e")
         ParamRowStepper(label: "STEPS", value: $steps, range: 1...500, step: 1, format: "%.0f",

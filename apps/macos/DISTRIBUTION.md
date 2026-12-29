@@ -35,6 +35,13 @@ Options:
 ./apps/macos/scripts/package-app.sh --out /path/to/out
 ```
 
+Use full Xcode when building with the macOS 27 SDK. On `2e221be6`, Swift
+6.4.0 with Command Line Tools and SDK 27.0 could not find
+`SwiftUIMacros.StateMacro`. That caused the later errors about assigning
+to immutable view state. The same Mac built the Swift executable with SDK
+26.5 in a separate scratch directory. The packaging script expects
+`apps/macos/.build/release/Lattice`. See [#3347](https://github.com/ohdearquant/lattice/issues/3347#issuecomment-7700264980).
+
 ## Installing
 
 Drag `Lattice.app` from the DMG to `/Applications`.
@@ -42,24 +49,8 @@ Drag `Lattice.app` from the DMG to `/Applications`.
 Requires macOS 14.0 (Sonoma) or later. The app is self-contained — no source
 checkout, no Cargo, no Rust toolchain needed on the recipient machine.
 
-## Gatekeeper caveat (ad-hoc signing)
-
-The app is ad-hoc signed, which means macOS Gatekeeper will quarantine it on
-first launch because it lacks a Developer ID certificate. Recipients must:
-
-**Option 1 — right-click → Open:**
-
-1. Right-click (or Ctrl-click) `Lattice.app` in Finder.
-2. Choose "Open" from the context menu.
-3. Click "Open" in the dialog. macOS remembers the exception.
-
-**Option 2 — remove the quarantine xattr:**
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Lattice.app
-```
-
-This is a one-time step. The app will open normally on subsequent launches.
+See [Install and open it](INSTALL.md#2-install-and-open-it) for the first launch
+and what to do if macOS displays an alert.
 
 ## Upgrading to Developer ID signing (for App Store or notarized distribution)
 
@@ -88,10 +79,6 @@ xcrun notarytool submit "$DMG" \
 # 4. Staple the notarization ticket to the DMG
 xcrun stapler staple "$DMG"
 ```
-
-After notarization, Gatekeeper accepts the app on any Mac without the
-right-click-Open workaround. Distribution via direct download or any store
-works without restrictions.
 
 An entitlements file (`LatticeStudio.entitlements`) must grant at minimum:
 

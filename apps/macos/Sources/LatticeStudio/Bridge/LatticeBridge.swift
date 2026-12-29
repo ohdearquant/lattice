@@ -56,6 +56,7 @@ struct LaunchSpec {
     var executable: URL
     var arguments: [String]
     var cwd: URL?
+    var input: Data?
 
     func command(samplePrompt: Bool = false) -> String? {
         var args = arguments
@@ -74,6 +75,82 @@ struct LaunchSpec {
         let launch = ([executable.path] + args).map(quote).joined(separator: " ")
         let line = cwd.map { "(cd -- " + quote($0.path) + " && " + launch + ")" } ?? launch
         return line.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil ? line : nil
+    }
+}
+
+enum Q4Quality: Equatable, Sendable {
+    case unavailable, plain, unmeasured
+    case measured(Comparison)
+
+    struct Comparison: Decodable, Equatable, Sendable {
+        let unrotatedPpl, quarotPpl, delta, deltaThreshold: Double
+
+        var passed: Bool { delta < deltaThreshold }
+
+        enum CodingKeys: String, CodingKey {
+            case unrotatedPpl = "unrotated_ppl", quarotPpl = "quarot_ppl"
+            case delta, deltaThreshold = "delta_threshold"
+        }
+    }
+
+    private struct Tensor: Decodable {
+        let name, file: String
+        let quantized: Bool
+        let shape: [UInt]
+        let numel: UInt
+
+        var consistent: Bool {
+            guard !name.isEmpty, !file.contains("/"), !file.contains("\0"),
+                  quantized ? file.hasSuffix(".q4") : file.hasSuffix(".f16") || file.hasSuffix(".f32") else { return false }
+            var remaining = numel
+            for size in shape {
+                guard size > 0, remaining.isMultiple(of: size) else { return false }
+                remaining /= size
+            }
+            return remaining == 1
+        }
+    }
+
+    private struct Index: Decodable {
+        let quarotSeed: UInt64
+        let tensors: [Tensor]
+        let promotion: Promotion?
+
+        enum CodingKeys: String, CodingKey {
+            case quarotSeed = "quarot_seed", tensors, promotion
+        }
+    }
+
+    private struct Promotion: Decodable {
+        let state, reason: String
+        let pplGate: Comparison?
+
+        enum CodingKeys: String, CodingKey {
+            case state, reason, pplGate = "ppl_gate"
+        }
+    }
+
+    static func read(in directory: URL) -> Self {
+        let index = directory.appendingPathComponent("quantize_index.json")
+        guard let data = LatticeBridge.readJSONData(index) else { return .unavailable }
+        func hasQ4(_ tensors: [Tensor]) -> Bool {
+            tensors.contains(where: \.quantized) && tensors.allSatisfy(\.consistent)
+        }
+        let decoder = JSONDecoder()
+        if let entries = try? decoder.decode([Tensor].self, from: data) {
+            return hasQ4(entries) ? .plain : .unavailable
+        }
+        guard let model = try? decoder.decode(Index.self, from: data), hasQ4(model.tensors) else { return .unavailable }
+        guard let record = model.promotion else { return .unmeasured }
+        guard !record.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .unavailable }
+        guard let gate = record.pplGate else {
+            return record.state == "unpromoted" ? .unmeasured : .unavailable
+        }
+        guard [gate.unrotatedPpl, gate.quarotPpl, gate.delta, gate.deltaThreshold].allSatisfy(\.isFinite),
+              gate.unrotatedPpl > 0, gate.quarotPpl > 0,
+              gate.delta == gate.quarotPpl - gate.unrotatedPpl,
+              record.state == (gate.passed ? "promoted" : "rejected") else { return .unavailable }
+        return .measured(gate)
     }
 }
 
@@ -126,13 +203,14 @@ enum LatticeBridge {
             .appendingPathComponent(".lattice/models", isDirectory: true)
     }
 
-    static func prebuiltBinary(_ bin: LatticeBinary) -> URL? {
+    static func prebuiltBinary(_ bin: LatticeBinary, bundledOnly: Bool = false) -> URL? {
         let fm = FileManager.default
         // (a) Bundled binary — preferred when running as a .app from /Applications.
         if let resourceURL = Bundle.main.resourceURL {
             let u = resourceURL.appendingPathComponent("bin/\(bin.binName)")
             if fm.isExecutableFile(atPath: u.path) { return u }
         }
+        if bundledOnly { return nil }
         // (b) Explicit LATTICE_BIN_DIR override — dev convenience.
         if let dir = ProcessInfo.processInfo.environment["LATTICE_BIN_DIR"] {
             let u = URL(fileURLWithPath: dir).appendingPathComponent(bin.binName)
@@ -169,6 +247,11 @@ enum LatticeBridge {
         return LaunchSpec(executable: cargo, arguments: cargoArgs, cwd: root)
     }
 
+    static func embedSpec(for encoder: ImageEncoder?) -> LaunchSpec? {
+        guard encoder == .gemma else { return launchSpec(.embed, args: []) }
+        return prebuiltBinary(.embed, bundledOnly: true).map { LaunchSpec(executable: $0, arguments: []) }
+    }
+
     // MARK: Model discovery — scan the cache into ModelInfo + indented adapters.
 
     static func importFolder(_ source: URL, into cache: URL) throws {
@@ -176,7 +259,7 @@ enum LatticeBridge {
         let resolvedFolder = source.resolvingSymlinksInPath().standardizedFileURL
         let root = cache.resolvingSymlinksInPath().standardizedFileURL
         let name = source.lastPathComponent
-        let slug = curatedCatalog.first { $0.id == name.lowercased() }?.id ?? name
+        let slug = curatedByID[name.lowercased()]?.id ?? name
         let dest = root.appendingPathComponent(slug, isDirectory: true)
         func invalid(_ message: String) -> NSError {
             NSError(domain: "Lattice.ModelImport", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -243,6 +326,11 @@ enum LatticeBridge {
         try fm.moveItem(at: copy, to: dest)
     }
 
+    static func fileSize(_ url: URL) -> Int? {
+        let file = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        return file?.isRegularFile == true ? file?.fileSize : nil
+    }
+
     static func weightBytes(in dir: URL, single: Bool = false) -> Int64? {
         let index = dir.appendingPathComponent("model.safetensors.index.json")
         var names: Set<String> = ["model.safetensors"]
@@ -254,9 +342,7 @@ enum LatticeBridge {
         var total: Int64 = 0
         for name in names {
             guard !name.contains("/"), name.hasSuffix(".safetensors"),
-                  let file = try? dir.appendingPathComponent(name).resolvingSymlinksInPath()
-                    .resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                  file.isRegularFile == true, let size = file.fileSize, size > 0,
+                  let size = fileSize(dir.appendingPathComponent(name)), size > 0,
                   size <= Int64.max - total else { return nil }
             total += Int64(size)
         }
@@ -277,6 +363,30 @@ enum LatticeBridge {
         return models.sorted { $0.name < $1.name }
     }
 
+    private static func hasGemmaVision(_ config: [String: Any]) -> Bool {
+        func integer(_ value: Any?) -> UInt32? {
+            guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), !CFNumberIsFloatType(n) else { return nil }
+            return UInt32(exactly: n)
+        }
+        guard config["model_type"] as? String == "embedding_gemma2",
+              let text = config["text_config"] as? [String: Any], text["model_type"] as? String == "embedding_gemma2_text",
+              let vision = config["vision_config"] as? [String: Any], vision["model_type"] as? String == "gemma4_vision",
+              let vocab = integer(text["vocab_size"]) else { return false }
+        return ["image_token_id", "boi_token_id", "eoi_token_id"].allSatisfy {
+            guard let token = integer(config[$0]) else { return false }
+            return token < vocab
+        }
+    }
+
+    static func isInkling(_ config: [String: Any]?) -> Bool {
+        config?["model_type"] as? String == "inkling2_loop"
+    }
+
+    static func isInkling(in directory: URL?) -> Bool {
+        guard let directory else { return false }
+        return isInkling(readConfig(directory.appendingPathComponent("config.json")))
+    }
+
     static func inspectModelDir(_ dir: URL) -> ModelInfo? {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
@@ -291,15 +401,18 @@ enum LatticeBridge {
 
         let name = dir.lastPathComponent
         let lower = name.lowercased()
-        let curated = curatedCatalog.first { $0.id == lower }
+        let curated = curatedByID[lower]
         let config = dir.appendingPathComponent("config.json")
         let rawCfg = readConfig(config)
+        let inkling = isInkling(rawCfg)
         // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
         // Prefer the nested dict when present; fall back to top-level.
-        let cfg = rawCfg?["text_config"] as? [String: Any] ?? rawCfg
+        let text = rawCfg?["text_config"] as? [String: Any]
+        let cfg = text ?? rawCfg
         let family = cfg?["model_type"] as? String ?? rawCfg?["model_type"] as? String
         let isEmbedding: Bool
-        switch family {
+        // A top-level Inkling declaration takes precedence over the nested text family.
+        switch inkling ? "inkling2_loop" : family {
         case "bert", "xlm-roberta", "roberta", "camembert", "embedding_gemma2", "embedding_gemma2_text":
             isEmbedding = true
         case "qwen3_5", "qwen3_5_text", "gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text":
@@ -317,9 +430,10 @@ enum LatticeBridge {
             if curated.requiresConfig && !isFile(config) { return nil }
             if !hasQ4 && weightBytes(in: dir) == nil { return nil }
         }
-        var format: ModelFormat = hasQ4 ? .q4 : .bf16
-        if hasQ4 && lower.contains("quarot") { format = .quarot }
-        if isEmbedding && !hasQ4 { format = .embedding }
+        let format: ModelFormat
+        if inkling { format = .inkling }
+        else if hasQ4 { format = lower.contains("quarot") ? .quarot : .q4 }
+        else { format = isEmbedding ? .embedding : .bf16 }
 
         var size: Int64 = 0
         for f in files {
@@ -328,7 +442,8 @@ enum LatticeBridge {
 
         var hidden: Int? = nil
         var vocab: Int? = nil
-        var layerSummary: String? = nil
+        var layerSummary: String?
+        var loop: ModelInfo.Loop?
         var contextLen: Int? = nil
         var attnHeads: Int? = nil
         var kvHeads: Int? = nil
@@ -337,7 +452,7 @@ enum LatticeBridge {
         var gdnValueHeads: Int? = nil
         var intermediateSize: Int? = nil
         var canTrain = false
-        var alignment: Int?
+        var imageEncoder: ImageEncoder?
         var dtype = "Unknown"
         if let rawCfg, let cfg {
             let type = (cfg["model_type"] ?? rawCfg["model_type"]) as? String
@@ -350,8 +465,13 @@ enum LatticeBridge {
                    rawCfg["image_token_id"] is Int, rawCfg["vision_start_token_id"] is Int,
                    rawCfg["vision_end_token_id"] is Int, !names.contains("quantize_index.json"),
                    weightBytes(in: dir, single: true) != nil {
-                    alignment = patch * merge
+                    imageEncoder = .qwen(patch * merge)
                 }
+            } else if format == .embedding, hasGemmaVision(rawCfg), !names.contains("quantize_index.json"),
+                      (fileSize(dir.appendingPathComponent("tokenizer.json")) ?? 0) > 0,
+                      (fileSize(dir.appendingPathComponent("model.safetensors")) ?? 0) > 0,
+                      weightBytes(in: dir, single: true) != nil {
+                imageEncoder = .gemma
             }
             hidden = cfg["hidden_size"] as? Int
             vocab = cfg["vocab_size"] as? Int
@@ -366,23 +486,25 @@ enum LatticeBridge {
             gdnKeyHeads = cfg["linear_num_key_heads"] as? Int
             gdnValueHeads = cfg["linear_num_value_heads"] as? Int
             intermediateSize = cfg["intermediate_size"] as? Int
-            // Derive layer summary from real `layer_types` array when available.
-            if let layerTypes = cfg["layer_types"] as? [String] {
+            if inkling {
+                loop = ModelInfo.Loop(text)
+            } else if let layerTypes = cfg["layer_types"] as? [String] {
+                // Derive layer summary from real `layer_types` array when available.
                 // Count each type and surface all non-zero counts.
-                var gdn = 0
-                var gqa = 0
+                var linear = 0
+                var full = 0
                 var other: [String: Int] = [:]
                 for t in layerTypes {
                     switch t {
-                    case "linear_attention": gdn += 1
-                    case "full_attention":   gqa += 1
+                    case "linear_attention": linear += 1
+                    case "full_attention":   full += 1
                     default:
                         other[t, default: 0] += 1
                     }
                 }
                 var parts: [String] = []
-                if gdn > 0 { parts.append("\(gdn) GDN") }
-                if gqa > 0 { parts.append("\(gqa) GQA") }
+                if linear > 0 { parts.append("\(linear) linear") }
+                if full > 0 { parts.append("\(full) full attention") }
                 for (typeName, count) in other.sorted(by: { $0.key < $1.key }) {
                     parts.append("\(count) \(typeName)")
                 }
@@ -404,7 +526,7 @@ enum LatticeBridge {
             if let first = declared.first, declared.allSatisfy({ $0 == first }) { dtype = first }
         }
 
-        let params = parseParamCount(from: name)
+        let params = inkling && curated != nil ? nil : parseParamCount(from: name)
         // Scan for adapters: loose .safetensors in the model dir (excluding model weight
         // shards), plus anything in an `adapters/` subdirectory.
         let looseAdapters = discoverAdapters(in: dir)
@@ -418,7 +540,8 @@ enum LatticeBridge {
             attnHeads: attnHeads, kvHeads: kvHeads, headDim: headDim,
             gdnKeyHeads: gdnKeyHeads, gdnValueHeads: gdnValueHeads,
             intermediateSize: intermediateSize,
-            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageAlignment: alignment
+            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageEncoder: imageEncoder,
+            loop: loop
         )
     }
 
@@ -429,22 +552,29 @@ enum LatticeBridge {
     static func readConfig(_ url: URL) -> [String: Any]? { readJSON(url) as? [String: Any] }
 
     /// Read the folder's config.json now, so a file replaced since the last scan counts.
-    static func generationRefusal(for dir: URL) -> String? {
+    static func generationRefusal(for dir: URL, includeTextTower: Bool = true) -> String? {
         guard let root = readConfig(dir.appendingPathComponent("config.json")) else { return nil }
-        let types = [root["model_type"], (root["text_config"] as? [String: Any])?["model_type"]]
-        guard types.contains(where: { ["inkling2_loop", "inkling2_loop_text"].contains($0 as? String ?? "") }) else {
-            return nil
+        if !isInkling(root) {
+            guard includeTextTower else { return nil }
+            let text = (root["text_config"] as? [String: Any])?["model_type"] as? String
+            guard root["model_type"] as? String == "inkling2_loop_text"
+                || text == "inkling2_loop" || text == "inkling2_loop_text" else { return nil }
         }
         return "\(dir.lastPathComponent) is an Inkling 2 model, which Chat and Serve can’t run yet. Choose a different model."
     }
 
     static func readJSON(_ url: URL) -> Any? {
+        guard let data = readJSONData(url) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    fileprivate static func readJSONData(_ url: URL) -> Data? {
         guard isFile(url) else { return nil }
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
         let limit = 8 * 1024 * 1024
         guard let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
-        return try? JSONSerialization.jsonObject(with: data)
+        return data
     }
 
     /// "qwen3.5-0.8b" -> "0.8B". Catches B/M suffix with optional decimal.
@@ -782,12 +912,80 @@ enum LatticeBridge {
     }
 }
 
+@MainActor
+struct EmbedHelp {
+    var tokenCounts = false
+    var inputJSON = false
+    private var identity = false
+    private var imageCommand = false
+    var gemmaImages: Bool { imageCommand && identity }
+
+    // An update can replace the binary at the same path, even with a preserved modification date.
+    private typealias Revision = (URL, dev_t, ino_t, off_t, Int, Int)
+    private static var last: (revision: Revision, read: Task<EmbedHelp, Never>)?
+
+    private static func revision(_ url: URL) async -> Revision? {
+        await Task.detached { () -> Revision? in
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return (url, info.st_dev, info.st_ino, info.st_size, info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
+        }.value
+    }
+
+    static func read(_ base: LaunchSpec) async -> EmbedHelp {
+        // A first cargo build has no engine binary to identify yet. Never cache cargo as an engine.
+        guard base.arguments.isEmpty, let key = await revision(base.executable) else { return EmbedHelp() }
+        if let last, last.revision == key { return await last.read.value }
+        let read = Task { () -> EmbedHelp in
+            guard let help = await probe(base), let current = await revision(base.executable), current == key else {
+                if let cached = last, cached.revision == key { last = nil }
+                return EmbedHelp()
+            }
+            return help
+        }
+        last = (key, read)
+        return await read.value
+    }
+
+    private static func probe(_ base: LaunchSpec) async -> EmbedHelp? {
+        var help = base
+        help.arguments = ["--help"]
+        return await withCheckedContinuation { reply in
+            let probe = RunHandle()
+            var advertised = EmbedHelp()
+            probe.onEvent = { event in
+                guard case .status(let line) = event else { return }
+                let words = line.split(whereSeparator: \.isWhitespace)
+                if words.first == "--token-counts" { advertised.tokenCounts = true }
+                if words.first == "--input-json" { advertised.inputJSON = true }
+                if words.first == "--identity" { advertised.identity = true }
+                if words.starts(with: ["embed", "--model", "embeddinggemma-2", "--vision-model-dir", "<DIR>", "--image", "<PATH>"]) {
+                    advertised.imageCommand = true
+                }
+            }
+            probe.onExit = { [weak probe] code in
+                probe?.onExit = nil
+                reply.resume(returning: code == 0 ? advertised : nil)
+            }
+            do {
+                try probe.start(help, env: ["LATTICE_OFFLINE": "1"])
+                probe.closeInput()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak probe] in
+                    probe?.stop()
+                    probe?.onExit?(-1)
+                }
+            } catch { probe.onExit?(-1) }
+        }
+    }
+}
+
 // MARK: - A single running lattice subprocess: streaming, pausable, killable.
 
 final class RunHandle {
     private let process = Process()
     private let outPipe = Pipe()
     private let inPipe = Pipe()
+    private var inputFailed = false
     private var buffer = Data()
     private let quant = QuantAccumulator()
     private(set) var isPaused = false
@@ -815,7 +1013,24 @@ final class RunHandle {
         process.standardError = outPipe
         process.standardInput = inPipe
 
+        let writer = inPipe.fileHandleForWriting
+        // The child can reject its flags before reading. Limit SIGPIPE handling to this pipe.
+        if spec.input != nil, fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         try process.run()
+        let sent = DispatchGroup()
+        if let data = spec.input {
+            DispatchQueue.global(qos: .userInitiated).async(group: sent) {
+                do {
+                    try writer.write(contentsOf: data)
+                    try writer.close()
+                } catch {
+                    self.inputFailed = true
+                    try? writer.close()
+                }
+            }
+        }
         if recordLaunch { command = spec.command() }
         // The child can exit before its last event is read. One reader orders
         // all callbacks through EOF, even for a line without a trailing LF.
@@ -829,7 +1044,12 @@ final class RunHandle {
             if !buffer.isEmpty { ingest(Data([0x0A])) }
             process.waitUntilExit()
             let code = process.terminationStatus
-            DispatchQueue.main.async { self.onExit?(code) }
+            sent.notify(queue: .main) {
+                if self.inputFailed && code == 0 {
+                    self.onEvent?(.status("The embed tool closed before receiving the comparison. Try again."))
+                    self.onExit?(1)
+                } else { self.onExit?(code) }
+            }
         }
     }
 

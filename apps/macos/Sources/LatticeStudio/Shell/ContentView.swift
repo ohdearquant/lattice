@@ -13,6 +13,14 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             SpanningRuntimeBar(store: store)
+            ForEach(store.historyNotices, id: \.self) { notice in
+                Label(notice, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(Theme.Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
+                    .background(Theme.Palette.amber.opacity(0.12))
+            }
             HStack(spacing: 0) {
                 ModelSidebar(store: store)
                 MainColumn(store: store)
@@ -44,24 +52,21 @@ struct ContentView: View {
     }
 
     // Route a ⌘K command to a verb tab / action. A leading model-name argument preselects the
-    // working model first, so `chat qwen3` opens Chat already pointed at that model.
-    private func handleCommand(_ cmd: String, _ args: [String]) {
+    // working model, so `chat qwen3` opens Chat already pointed at that model.
+    func handleCommand(_ cmd: String, _ args: [String]) {
         func retarget() {
             guard let arg = args.first(where: { !$0.isEmpty }) else { return }
             if let m = store.commandTarget(arg) {
                 store.selectSidebarModel(m)
             }
         }
-        switch cmd {
-        case "chat":       retarget(); store.selection = .chat
-        case "serve":      retarget(); store.selection = .serve
-        case "quantize":   retarget(); store.selection = .quantize
-        case "train":      retarget(); store.selection = .train
-        case "inspect":    retarget(); store.selection = .inspect
-        case "embed":      retarget(); store.selection = .embed
-        case "get models": store.getModelsPresented = true
-        case "stop":       store.stopRun()
-        default:           break
+        if let screen = Screen(rawValue: cmd) {
+            store.selection = screen
+            retarget()
+        } else if cmd == "get models" {
+            store.getModelsPresented = true
+        } else if cmd == "stop" {
+            store.stopRun()
         }
     }
 

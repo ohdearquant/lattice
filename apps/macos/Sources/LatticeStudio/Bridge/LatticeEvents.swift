@@ -122,6 +122,7 @@ enum LatticeEvent: Equatable {
     }
 
     struct EmbedDone: Codable, Equatable {
+        var space: [String: String]?
         /// Model identifier as reported by the binary (e.g. "bge-small-en-v1.5").
         var model: String?
         /// Output embedding dimensionality (required).

@@ -6,6 +6,7 @@ import Charts
 // The live training oscilloscope.
 //
 // Visual spec:
+//   - PointMark: one dot per individual training example score
 //   - LineMark: 1.5px Theme.Palette.signal stroke
 //   - AreaMark: Theme.Palette.signalGlow gradient beneath the line
 //   - RuleMark: 1px teal now-cursor at the latest step (or scrub position)
@@ -29,11 +30,19 @@ enum StripSeries {
         }
     }
 
-    func value(from point: TrainPoint) -> Double? {
+    enum Mark: Equatable {
+        case dot(sample: Int, value: Double)
+        case curve(Double)
+    }
+
+    func mark(for point: TrainPoint) -> Mark? {
         switch self {
-        case .loss: point.loss
-        case .valLoss: point.valLoss
-        case .gradNorm: point.gradNorm
+        case .loss:
+            guard let loss = point.loss else { return nil }
+            if let index = point.sample { return .dot(sample: index, value: loss) }
+            return .curve(loss)
+        case .valLoss: return point.valLoss.map(Mark.curve)
+        case .gradNorm: return point.gradNorm.map(Mark.curve)
         }
     }
 }
@@ -67,6 +76,7 @@ struct StripChart: View {
     @State private var isDragging = false
 
     var body: some View {
+        let hasDots = series == .loss && points.contains { $0.sample != nil && $0.loss != nil }
         Chart {
             // Ghost baseline (dashed inkDim) — e.g., base PPL on quantize screen
             if let baseline = ghostBaseline {
@@ -80,50 +90,7 @@ struct StripChart: View {
                     }
             }
 
-            // Area fill (signalGlow gradient beneath line)
-            ForEach(validPoints) { point in
-                if let yVal = series.value(from: point) {
-                    AreaMark(
-                        x: .value("Step", point.step),
-                        y: .value(series.label, yVal)
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Theme.Palette.signalGlow, .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                }
-            }
-
-            // Primary line (1.5px signal teal)
-            ForEach(validPoints) { point in
-                if let yVal = series.value(from: point) {
-                    LineMark(
-                        x: .value("Step", point.step),
-                        y: .value(series.label, yVal),
-                        series: .value("Metric", series.label)
-                    )
-                    .foregroundStyle(Theme.Palette.signal)
-                    .lineStyle(StrokeStyle(lineWidth: 1.5))
-                }
-            }
-
-            // Val loss overlay (dashed, inkDim) when primary is .loss
-            if series == .loss {
-                ForEach(points) { point in
-                    if let val = point.valLoss {
-                        LineMark(
-                            x: .value("Step", point.step),
-                            y: .value("VAL", val),
-                            series: .value("Metric", "Held-out")
-                        )
-                        .foregroundStyle(Theme.Palette.inkDim.opacity(0.7))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    }
-                }
-            }
+            ForEach(points) { point in marks(for: point) }
 
             // Now-cursor (1px teal RuleMark at current/scrub step)
             if let nowStep = nowCursorStep {
@@ -132,6 +99,7 @@ struct StripChart: View {
                     .lineStyle(StrokeStyle(lineWidth: 1))
             }
         }
+        .chartXScale(range: hasDots ? .plotDimension(padding: 6) : .plotDimension)
         // Axis styling: mono ticks, hairline grid, no legend
         .chartXAxis {
             AxisMarks(values: .automatic(desiredCount: 5)) { _ in
@@ -185,12 +153,39 @@ struct StripChart: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 1.0 / Theme.Motion.chartCommitHz), value: points.count)
     }
 
-    private var validPoints: [TrainPoint] {
-        points.filter { series.value(from: $0) != nil }
+    @ChartContentBuilder
+    private func marks(for point: TrainPoint) -> some ChartContent {
+        let x = PlottableValue.value("Step", point.step)
+        if let mark = series.mark(for: point) {
+            switch mark {
+            case let .dot(index, loss):
+                PointMark(x: x, y: .value("Sample NLL", loss))
+                    .symbolSize(36)
+                    .zIndex(1)
+                    .foregroundStyle(Theme.Palette.signal)
+                    .accessibilityLabel("Step \(point.step), sample \(index), before update")
+                    .accessibilityValue(Text("NLL \(loss, specifier: "%.4f")"))
+            case let .curve(value):
+                let y = PlottableValue.value(series.label, value)
+                AreaMark(x: x, y: y)
+                    .foregroundStyle(LinearGradient(
+                        colors: [Theme.Palette.signalGlow, .clear],
+                        startPoint: .top, endPoint: .bottom
+                    ))
+                LineMark(x: x, y: y, series: .value("Metric", series.label))
+                    .foregroundStyle(Theme.Palette.signal)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+            }
+        }
+        if series == .loss, let held = point.valLoss {
+            LineMark(x: x, y: .value("VAL", held), series: .value("Metric", "Held-out"))
+                .foregroundStyle(Theme.Palette.inkDim.opacity(0.7))
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+        }
     }
 
     private var nowCursorStep: Int? {
-        scrubStep ?? validPoints.last?.step
+        scrubStep ?? points.last { series.mark(for: $0) != nil }?.step
     }
 }
 

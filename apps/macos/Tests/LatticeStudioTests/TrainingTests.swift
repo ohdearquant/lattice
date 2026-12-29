@@ -186,6 +186,53 @@ final class TrainingTests: XCTestCase {
     }
 
     @MainActor
+    private static func syntheticSampleChart() throws -> TrainTab {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Fixtures/synthetic-sample-loss.txt")
+        let lines = try String(contentsOf: file, encoding: .utf8)
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "Synthetic · Qwen3.5 0.8B")
+        var config = TrainConfig(hasValidation: true).microLoRA
+        config.scoreAll = false
+        run.train = config
+        for line in lines.split(separator: "\n") {
+            store.consume(try XCTUnwrap(LatticeEventParser.parse(line: String(line))), into: run)
+        }
+        store.liveRun = run
+        store.lastTrain = run
+        return TrainTab(store: store)
+    }
+
+    @MainActor
+    func testSampleChartKeepsEachExampleSeparateFromTheHeldOutMean() throws {
+        let tab = try Self.syntheticSampleChart()
+        let points = try XCTUnwrap(tab.store.lastTrain).points
+        let marks: [StripSeries.Mark?] = [
+            nil, .dot(sample: 0, value: 4.375), .dot(sample: 1, value: 3.25),
+            .dot(sample: 2, value: 5.375), .dot(sample: 0, value: 3.25), .dot(sample: 1, value: 2.875)
+        ]
+        XCTAssertEqual(points.map(\.step), [0, 1, 2, 3, 4, 5])
+        XCTAssertEqual(points.map { StripSeries.loss.mark(for: $0) }, marks)
+        XCTAssertEqual(points.map(\.valLoss), [5.125, 4.625, 4.5, 4.875, 5, 5.625])
+        let selected = try XCTUnwrap(TrainTab.selection(4, in: points).point)
+        XCTAssertEqual(selected.step, 4)
+        XCTAssertEqual(selected.sample, 0)
+        XCTAssertEqual(TrainTab.selection(nil, in: points).point?.sample, 1)
+    }
+
+    func testSampleIndexOnlyAffectsTrainingLoss() {
+        let sample = TrainPoint(step: 1, loss: 4, sample: 0, valLoss: 3, gradNorm: 2)
+        XCTAssertEqual(StripSeries.valLoss.mark(for: sample), .curve(3))
+        XCTAssertEqual(StripSeries.gradNorm.mark(for: sample), .curve(2))
+        for held in [nil, 3.0] as [Double?] {
+            let mean = TrainPoint(step: 1, loss: 4, valLoss: held)
+            XCTAssertEqual(StripSeries.loss.mark(for: mean), .curve(4))
+        }
+        XCTAssertEqual(StripSeries.loss.mark(for: TrainPoint(step: 1, loss: 4, sample: 0)), .dot(sample: 0, value: 4))
+        XCTAssertNil(StripSeries.loss.mark(for: TrainPoint(step: 0, sample: 0)))
+    }
+
+    @MainActor
     func testSampleScoringPreservesMissingMeansAndLatestStep() throws {
         let store = AppStore(restoringSession: false)
         let run = LiveRun(kind: .train, modelName: "fixture")
@@ -205,6 +252,77 @@ final class TrainingTests: XCTestCase {
         XCTAssertEqual(LatticeEventParser.parse(line: "@@lattice " + missing), .unknown(missing))
         for invalid in ["step 2 train NLL: 1.0bad", "step 1 train NLL: NaN", "step 2 sample 3 NLL: 2.1 held-out NLL: inf"] {
             XCTAssertEqual(LatticeEventParser.parse(line: invalid), .status(invalid))
+        }
+    }
+
+    func testDeskLabelsPreservesExistingFilesAndKeepsManualSelectionAvailable() throws {
+        let (root, _, initial) = try fixture()
+        let folder = root.appendingPathComponent("DeskLabels", isDirectory: true)
+        let train = folder.appendingPathComponent("train.jsonl")
+        let valid = folder.appendingPathComponent("valid.jsonl")
+        let mine = Data("my data".utf8)
+        XCTAssertNil(TrainConfig.examples(nil, support: nil))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try mine.write(to: train)
+        XCTAssertNil(TrainConfig.examples(nil, support: root))
+        XCTAssertFalse(fm.fileExists(atPath: valid.path))
+        try mine.write(to: valid)
+        XCTAssertNil(TrainConfig.examples(nil, support: root))
+        XCTAssertEqual(try Data(contentsOf: train), mine)
+        XCTAssertEqual(try Data(contentsOf: valid), mine)
+        let manual = try XCTUnwrap(TrainConfig.examples(initial.dataDir, support: nil))
+        XCTAssertFalse(manual.sample || manual.validation)
+        XCTAssertEqual(manual.folder, initial.dataDir)
+    }
+
+    func testSelectingExamplesOnlyChangesTheDataAndRechecksBothFiles() throws {
+        let (root, model, _) = try fixture()
+        let folder = root.appendingPathComponent("DeskLabels", isDirectory: true)
+        var config = TrainConfig(steps: 15, rank: 4, maxValid: "0", scoreAll: false)
+        let original = config
+        config.useExamples(try XCTUnwrap(TrainConfig.examples(nil, support: root)))
+        var expected = original
+        expected.dataDir = folder
+        expected.hasValidation = true
+        expected.usingSample = true
+        XCTAssertEqual(config, expected)
+        XCTAssertEqual(config.microLoRA.dataDir, folder)
+        XCTAssertTrue(config.microLoRA.usingSample && config.microLoRA.defaults.usingSample)
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("Adapters").path))
+        let launch = try config.prepare(model: model, support: root)
+        XCTAssertTrue(launch.args.contains(folder.path))
+        XCTAssertFalse(launch.file.path.hasPrefix(folder.path + "/"))
+        let valid = folder.appendingPathComponent("valid.jsonl")
+        let saved = try Data(contentsOf: valid)
+        try (saved + Data([10])).write(to: valid)
+        XCTAssertThrowsError(try config.prepare(model: model, support: root))
+        XCTAssertNil(TrainConfig.examples(nil, support: root))
+        XCTAssertEqual(try Data(contentsOf: valid), saved + Data([10]))
+        try saved.write(to: valid)
+        try fm.removeItem(at: folder.appendingPathComponent("train.jsonl"))
+        XCTAssertThrowsError(try config.prepare(model: model, support: root))
+        config.useExamples(nil)
+        XCTAssertEqual(config, original)
+    }
+
+    func testDeskLabelsHasDistinctTrainingAndHeldOutPrompts() throws {
+        let (root, _, _) = try fixture()
+        let folder = try XCTUnwrap(TrainConfig.examples(nil, support: root)).folder
+        XCTAssertEqual(TrainConfig.examples(nil, support: root)?.folder, folder)
+        var prompts = Set<String>()
+        for (file, count) in [("train.jsonl", 15), ("valid.jsonl", 6)] {
+            let text = try String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
+            let lines = text.split(separator: "\n")
+            XCTAssertEqual(lines.count, count)
+            var labels: [String] = []
+            for line in lines {
+                let row = try JSONDecoder().decode([String: String].self, from: Data(line.utf8))
+                XCTAssertEqual(row.count, 2)
+                XCTAssertTrue(prompts.insert(try XCTUnwrap(row["prompt"])).inserted)
+                labels.append(try XCTUnwrap(row["completion"]))
+            }
+            XCTAssertEqual(Set(labels.prefix(3)), [" X", " Q", " Z"])
+            for label in [" X", " Q", " Z"] { XCTAssertEqual(labels.filter { $0 == label }.count, count / 3) }
         }
     }
 
@@ -309,6 +427,23 @@ final class TrainingTests: XCTestCase {
     }
 
     @MainActor
+    func testScrubFollowsLatestOnceTheSelectedStepLeavesTheChart() {
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "fixture")
+        var scrub: Int? = nil
+        for step in 0...523 {
+            store.consume(.trainStep(.init(step: step, loss: Double(step))), into: run)
+            if step == 12 { scrub = 10 }
+            let selection = TrainTab.selection(scrub, in: run.points)
+            scrub = selection.scrub
+            if step >= 521 {
+                XCTAssertEqual(scrub, step == 521 ? 10 : nil)
+                XCTAssertEqual(selection.point?.step, step == 521 ? 10 : step)
+            }
+        }
+    }
+
+    @MainActor
     func testLongRunRetainsBaselineBeyondChartWindowAndReadsLegacyRecords() throws {
         let legacy = #"{"id":"id","kind":"LoRA","model":"Qwen","status":"done","startedAt":0,"lastLoss":1.25,"bestVal":1.75}"#
         let record = try JSONDecoder().decode(RunRecord.self, from: Data(legacy.utf8))
@@ -326,5 +461,112 @@ final class TrainingTests: XCTestCase {
         XCTAssertEqual(run.points.count, 512)
         XCTAssertNil(run.trainingChange)
         XCTAssertEqual(run.heldOutChange?.delta, -1)
+    }
+
+    private func historyDirectory() throws -> URL {
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    @MainActor
+    func testMissingHistoryStartsEmptyAndReopensWithISODates() throws {
+        let root = try historyDirectory()
+        for folder in [root, root.appendingPathComponent("new")] {
+            let store = AppStore(historyFolder: folder)
+            XCTAssertTrue(store.runs.isEmpty && store.measuredPPL.isEmpty && store.historyNotices.isEmpty)
+            let run = LiveRun(kind: .train, modelName: "new")
+            run.startedAt = Date(timeIntervalSince1970: 0)
+            store.finish(run, code: 0)
+            store.measuredPPL["new"] = MeasuredPPL(modelID: "new", bf16: 1.5)
+            store.persistPPLArchive()
+            let json = try String(contentsOf: folder.appendingPathComponent("runs.json"), encoding: .utf8)
+            XCTAssertTrue(json.contains("1970-01-01T00:00:00Z"))
+            let restored = AppStore(historyFolder: folder)
+            XCTAssertEqual(restored.runs, store.runs)
+            XCTAssertEqual(restored.measuredPPL, store.measuredPPL)
+            XCTAssertTrue(restored.historyNotices.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testOneUnreadableRecordBlocksOnlyRunWritesUntilQuit() throws {
+        let folder = try historyDirectory()
+        let url = folder.appendingPathComponent("runs.json")
+        let first = #"{"id":"a","kind":"LoRA","model":"old","status":"done","startedAt":"2026-01-01T12:00:00Z"}"#
+        let data = Data("[\(first),{\"id\":\"incomplete\"}]".utf8)
+        try data.write(to: url)
+        let store = AppStore(historyFolder: folder)
+        XCTAssertTrue(store.runs.isEmpty)
+        XCTAssertEqual(store.historyNotices.count, 1)
+        let notice = try XCTUnwrap(store.historyNotices.first)
+        XCTAssertTrue(notice.contains("runs.json") && notice.contains("New run records") && notice.contains("quit"))
+        for name in ["one", "two"] {
+            store.finish(LiveRun(kind: .embed, modelName: name), code: 1)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+        }
+        XCTAssertEqual(store.runs.map(\.model), ["two", "one"])
+        store.measuredPPL["one"] = MeasuredPPL(modelID: "one", quant: 1.75)
+        store.persistPPLArchive()
+        let reopened = AppStore(historyFolder: folder)
+        XCTAssertEqual(reopened.measuredPPL, store.measuredPPL)
+        XCTAssertEqual(reopened.historyNotices, [notice])
+    }
+
+    @MainActor
+    func testBrokenPerplexityFileLeavesRunComparisonsWritable() throws {
+        let folder = try historyDirectory()
+        let bad = folder.appendingPathComponent("ppl.json")
+        let original = Data("invalid".utf8)
+        try original.write(to: bad)
+        let records = #"[{"id":"a","kind":"LoRA","model":"old","status":"done","startedAt":"2026-01-01T12:00:00Z","trainingChange":{"before":2,"after":1}}]"#
+        try Data(records.utf8).write(to: folder.appendingPathComponent("runs.json"))
+        let store = AppStore(historyFolder: folder)
+        XCTAssertEqual(store.historyNotices.count, 1)
+        XCTAssertTrue(try XCTUnwrap(store.historyNotices.first).contains("New perplexity measurements"))
+        store.measuredPPL["old"] = MeasuredPPL(modelID: "old")
+        store.persistPPLArchive()
+        store.finish(LiveRun(kind: .train, modelName: "next"), code: 0)
+        let reopened = AppStore(historyFolder: folder)
+        XCTAssertEqual(reopened.runs.map(\.model), ["next", "old"])
+        XCTAssertEqual(reopened.runs.last?.trainingChange?.delta, -1)
+        XCTAssertEqual(try Data(contentsOf: bad), original)
+    }
+
+    @MainActor
+    func testUnreadableHistoryPathsStayInPlace() throws {
+        let folder = try historyDirectory()
+        let link = folder.appendingPathComponent("runs.json")
+        let directory = folder.appendingPathComponent("ppl.json")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "missing")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        let store = AppStore(historyFolder: folder)
+        XCTAssertEqual(store.historyNotices.count, 2)
+        store.finish(LiveRun(kind: .train, modelName: "local"), code: 0)
+        store.persistPPLArchive()
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), "missing")
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: directory.path).isEmpty)
+        XCTAssertEqual(AppStore(historyFolder: nil).historyNotices.count, 2)
+    }
+
+    @MainActor
+    func testWriteAndEncodingFailuresKeepNewHistoryInMemory() throws {
+        let folder = try historyDirectory()
+        let preview = AppStore(historyFolder: folder, saveSession: false)
+        preview.finish(LiveRun(kind: .train, modelName: "preview"), code: 0)
+        preview.persistPPLArchive()
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: folder.path).isEmpty)
+        XCTAssertTrue(preview.historyNotices.isEmpty)
+
+        let store = AppStore(historyFolder: folder)
+        try fm.createDirectory(at: folder.appendingPathComponent("runs.json"), withIntermediateDirectories: false)
+        store.finish(LiveRun(kind: .train, modelName: "local"), code: 0)
+        XCTAssertEqual(store.runs.first?.status, .done)
+        XCTAssertTrue(try XCTUnwrap(store.historyNotices.first).contains("save runs.json"))
+        store.measuredPPL["local"] = MeasuredPPL(modelID: "local", quant: .nan)
+        store.persistPPLArchive()
+        XCTAssertEqual(store.historyNotices.count, 2)
+        XCTAssertFalse(fm.fileExists(atPath: folder.appendingPathComponent("ppl.json").path))
     }
 }

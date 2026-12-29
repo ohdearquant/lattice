@@ -17,19 +17,22 @@ struct ServeLogEntry: Identifiable, Equatable {
 
     /// The TOKENS column: output tokens for a reply, input tokens for a successful embeddings
     /// request, and nothing for any other row.
-    private var shownCount: (value: Int, unit: String)? {
-        if route == ServeRoute.embed.rawValue {
-            guard (200..<300).contains(status), let count = promptTokens else { return nil }
-            return (count, "input")
-        }
-        return tokens.map { ($0, "output") }
+    private var shownCount: (text: String, label: String, input: Bool)? {
+        guard method == "POST", (200..<300).contains(status),
+              let route = ServeRoute(rawValue: self.route) else { return nil }
+        let input = route == .embed
+        guard input || route == .chat || route == .messages,
+              let count = input ? promptTokens : tokens, count >= 0 else { return nil }
+        let unit = count == 1 ? "token" : "tokens"
+        return (String(count), "\(count) \(input ? "input" : "output") \(unit)", input)
     }
 
-    var tokenText: String { shownCount.map { String($0.value) } ?? "\u{2014}" }
+    var tokenText: String { shownCount?.text ?? "—" }
+    var tokenAccessibilityLabel: String { shownCount?.label ?? "No token count" }
 
-    var tokenAccessibilityLabel: String {
-        guard let shown = shownCount else { return "No token count" }
-        return "\(shown.value) \(shown.unit) \(shown.value == 1 ? "token" : "tokens")"
+    var tokenDisplay: (text: String, label: String) {
+        guard let count = shownCount else { return ("—", "Token count unavailable") }
+        return (count.text, count.input ? count.label + " for the batch" : count.label)
     }
 }
 
@@ -48,6 +51,18 @@ final class ServeController {
     // Tracked (not @ObservationIgnored): `isRunning` reads `handle`, so reassigning it on
     // start/stop drives SwiftUI re-renders of the serve chip and the Serve surface.
     private var handle: RunHandle?
+    private var closing: RunHandle?
+    private struct Launch {
+        let handle: RunHandle
+        let spec: LaunchSpec
+        let model: ModelInfo
+        let embedding: ModelInfo?
+        let args: [String]
+        let folders: [ModelInfo]
+    }
+    private var restart: Launch?
+    var isClosing: Bool { closing != nil }
+    var restartPending: Bool { restart != nil }
     let port = ServeRoute.port
 
     /// Fired on any state transition (started, stopped, or the child exited on its own) so the
@@ -111,7 +126,7 @@ final class ServeController {
     }
 
     func send(_ route: ServeRoute, text: String = "", models: [ModelInfo] = [],
-              adapterID: String? = nil, residentID: UInt32? = nil) {
+              adapterID: String? = nil, residentID: UInt32? = nil, yesNo: Bool = false) {
         guard pending == nil, let child = handle, child.isRunning, isReady, let model = servingModelPath else { return }
         response = nil
         if route == .chat, let issue = chatOptions(in: models).issue {
@@ -130,7 +145,7 @@ final class ServeController {
                 guard current() else { return }
                 let request = try await Task.detached {
                     try route.request(model: model, encoder: encoder, text: text,
-                                      models: models, adapterID: adapterID, resident: resident)
+                                      models: models, adapterID: adapterID, resident: resident, yesNo: yesNo)
                 }.value
                 guard current() else { return }
                 if route == .load || route == .unload || route == .adapters { self.residents = nil }
@@ -175,32 +190,100 @@ final class ServeController {
 
     var launchCommand: String? { handle?.liveCommand }
     var isRunning: Bool { handle?.isRunning == true }
+    var runningPID: Int32? { isRunning ? handle?.pid : nil }
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
     /// Launch the daemon for `model`. Invalid model choices leave an existing server running.
     /// Report an unsuitable choice, missing binary or launch failure in `lastError`.
     @discardableResult
     func start(model: ModelInfo, embedding: ModelInfo? = nil) -> Bool {
-        guard model.canServe, embedding?.canServeEmbeddings != false else {
-            lastError = "Select a chat model and an optional local BERT encoder."
-            onChange?()
-            return false
-        }
-        if let refusal = LatticeBridge.generationRefusal(for: model.path) {
-            lastError = refusal
+        guard !restartPending else { return false }
+        guard let next = prepare(model, embedding) else {
             onChange?()
             return false
         }
         stop()
+        servingModelName = model.name
+        servingModelPath = model.path
+        servingEncoderPath = embedding?.path
+        requestLog.removeAll(keepingCapacity: true)
+        lastError = nil
+        guard isClosing else { return start(next.handle, next.spec) }
+        restart = next
+        onChange?()
+        return true
+    }
+
+    private func prepare(_ model: ModelInfo, _ embedding: ModelInfo?) -> Launch? {
+        if let reason = refusal(model, embedding) {
+            lastError = reason
+            return nil
+        }
         let args = arguments(for: model, embedding: embedding)
         guard let (h, spec) = launch(args) else {
             lastError = "lattice_serve binary not found (build it or package the app)"
-            onChange?()
-            return false
+            return nil
         }
+        let folders = [model, embedding].compactMap { $0 }.filter {
+            spec.arguments.contains($0.path.path) || FileManager.default.fileExists(atPath: $0.path.path)
+        }
+        let next = Launch(handle: h, spec: spec, model: model, embedding: embedding, args: args, folders: folders)
+        if let reason = unavailable(next, checkFolders: handle != nil || isClosing) {
+            lastError = reason
+            return nil
+        }
+        return next
+    }
+
+    private func completeStop() {
+        closing = nil
+        guard let next = restart else {
+            onChange?()
+            return
+        }
+        restart = nil
+        if let reason = refusal(next.model, next.embedding) ?? unavailable(next, checkFolders: true) {
+            lastError = reason
+            stop()
+        } else {
+            _ = start(next.handle, next.spec)
+        }
+    }
+
+    private func refusal(_ model: ModelInfo, _ embedding: ModelInfo?) -> String? {
+        if let reason = LatticeBridge.generationRefusal(for: model.path) { return reason }
+        if LatticeBridge.isInkling(in: embedding?.path) {
+            return "Studio can only inspect Inkling 2. Refresh the model library."
+        }
+        guard model.canServe, embedding?.canServeEmbeddings != false else {
+            return "Select a chat model and an optional local BERT encoder."
+        }
+        return nil
+    }
+
+    private func unavailable(_ next: Launch, checkFolders: Bool) -> String? {
+        let exe = next.spec.executable
+        guard exe.isFileURL, LatticeBridge.isFile(exe), FileManager.default.isExecutableFile(atPath: exe.path) else {
+            return "Couldn’t find lattice_serve. Restore the executable and try again."
+        }
+        guard checkFolders else { return nil }
+        let changed = "The model or encoder changed. Refresh the library and try again."
+        for model in next.folders {
+            guard let current = LatticeBridge.inspectModelDir(model.path),
+                  current.format == model.format, current.hasTokenizer == model.hasTokenizer,
+                  current.canServe == model.canServe, current.canServeEmbeddings == model.canServeEmbeddings
+            else { return changed }
+        }
+        return arguments(for: next.model, embedding: next.embedding) == next.args ? nil : changed
+    }
+
+    private func start(_ h: RunHandle, _ spec: LaunchSpec) -> Bool {
         h.onExit = { [weak self, weak h] code in
             // RunHandle already hops to main for onExit; clear state and refresh the menu.
-            guard let self, let h, self.handle === h else { return }
+            guard let self, let h else { return }
+            if self.closing === h { return self.completeStop() }
+            guard self.handle === h else { return }
+            self.handle = nil
             if code != 0 || !self.isReady {
                 let detail = self.diagnostic.map { " \($0)" } ?? ""
                 self.lastError = "Server stopped (exit \(code)). Check the models and local port.\(detail)"
@@ -241,21 +324,21 @@ final class ServeController {
         do {
             try h.start(spec, recordLaunch: true)
             handle = h
-            servingModelName = model.name
-            servingModelPath = model.path
-            servingEncoderPath = embedding?.path
-            requestLog.removeAll(keepingCapacity: true)
-            lastError = nil
             onChange?()
             return true
         } catch {
             lastError = error.localizedDescription
-            onChange?()
+            stop()
             return false
         }
     }
 
+    func cancelRestart() {
+        if restartPending { stop() }
+    }
+
     func stop() {
+        restart = nil
         cancelRequest()
         response = nil
         requestError = nil
@@ -263,9 +346,11 @@ final class ServeController {
         chatAdapter = nil
         servingEncoderPath = nil
         diagnostic = nil
-        let prior = handle
-        handle = nil
-        if prior?.isRunning == true { prior?.stop() }
+        if let prior = handle {
+            closing = prior
+            handle = nil
+            prior.stop()
+        }
         servingModelName = nil
         servingModelPath = nil
         isReady = false
@@ -298,7 +383,7 @@ enum ServeRoute: String, CaseIterable {
     var help: String {
         switch self {
         case .health: "Check that the local server answers."
-        case .models: "See the running chat model’s ID. This list omits the encoder."
+        case .models: "See the running chat model's ID. This list omits the encoder."
         case .metrics: "Inspect the server’s Prometheus counters and timings."
         case .adapters: "List adapters in memory and see which ones are applied."
         case .chat: "Get one OpenAI reply. Compare the same prompt with the base model or an adapter loaded at /v1/lora/load."
@@ -324,6 +409,44 @@ enum ServeRoute: String, CaseIterable {
         static let scale: UInt32 = 1
         var label: String { "#\(id) · scale \(Self.scale) · \(name)" }
     }
+
+    enum Decision: Equatable {
+        case yes, no, unconfirmed
+
+        static let format: [String: Any] = [
+            "type": "json_schema",
+            "json_schema": [
+                "name": "result", "strict": true,
+                "schema": ["type": "object", "properties": ["ok": ["type": "boolean"]],
+                           "required": ["ok"], "additionalProperties": false]
+            ]
+        ]
+
+        static func read(request: Data?, response: Data) -> Self? {
+            guard let request,
+                  let body = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any],
+                  let format = body["response_format"] else { return nil }
+
+            struct Completion: Decodable {
+                struct Choice: Decodable { let message: [String: String] }
+                let constraint_applied: Bool
+                let choices: [Choice]
+            }
+            // NSDictionary equality can equate a numeric 1 with true.
+            let decoder = JSONDecoder()
+            guard let submitted = format as? [String: Any],
+                  let actual = try? JSONSerialization.data(withJSONObject: submitted, options: .sortedKeys),
+                  let expected = try? JSONSerialization.data(withJSONObject: Self.format, options: .sortedKeys),
+                  actual == expected,
+                  let result = try? decoder.decode(Completion.self, from: response),
+                  result.constraint_applied, result.choices.count == 1,
+                  let content = result.choices.first?.message["content"],
+                  let answer = try? decoder.decode([String: Bool].self, from: Data(content.utf8)),
+                  answer.count == 1, let ok = answer["ok"] else { return .unconfirmed }
+            return ok ? .yes : .no
+        }
+    }
+
     struct Reply {
         let route: ServeRoute
         let status: Int
@@ -332,12 +455,14 @@ enum ServeRoute: String, CaseIterable {
         let preview: String
         let payload: String?
         var chatWeights: String?
+        var decision: Decision?
         var adapters: [Adapter]?
         var acknowledged = false
         var confirmed: Bool {
             switch route {
             case .load, .unload: acknowledged
             case .adapters: adapters != nil
+            case .chat: success && decision != .unconfirmed
             default: success
             }
         }
@@ -351,7 +476,8 @@ enum ServeRoute: String, CaseIterable {
     }
 
     func request(model: URL, encoder: String?, text: String = "",
-                 models: [ModelInfo] = [], adapterID: String? = nil, resident: UInt32? = nil) throws -> URLRequest {
+                 models: [ModelInfo] = [], adapterID: String? = nil, resident: UInt32? = nil,
+                 yesNo: Bool = false) throws -> URLRequest {
         guard let url = URL(string: destination) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -363,6 +489,7 @@ enum ServeRoute: String, CaseIterable {
                     "messages": [["role": "user", "content": text]]]
             if self == .messages { body["thinking"] = ["type": "disabled"] }
             else { body["lora"] = resident.map { [["id": $0, "scale": Adapter.scale]] } ?? [] }
+            if self == .chat && yesNo { body["response_format"] = Decision.format }
         case .embed:
             guard let encoder else { throw Refusal("Restart with an embedding model selected.") }
             body = ["model": encoder, "input": text]
@@ -436,6 +563,8 @@ enum ServeRoute: String, CaseIterable {
                           payload: request.httpBody.map { String(decoding: $0, as: UTF8.self) })
         guard reply.success else { return reply }
         switch self {
+        case .chat:
+            reply.decision = Decision.read(request: request.httpBody, response: data)
         case .adapters:
             struct Index: Decodable { let adapters: [Adapter] }
             if let list = try? JSONDecoder().decode(Index.self, from: data).adapters,

@@ -17,6 +17,7 @@ struct TrainConfig: Equatable {
     /// Directory containing `train.jsonl` and optionally `valid.jsonl`.
     var dataDir: URL?
     var hasValidation = false
+    var usingSample = false
     /// First materialised (trained) layer index. Default 19 (last 5 of 24 for Qwen3.5-0.8B).
     var firstLayer = 19
     /// Adam optimizer steps. Default 25.
@@ -37,12 +38,12 @@ struct TrainConfig: Equatable {
     var logEvery = "5"
     var scoreAll = true
 
-    var defaults: Self { Self(dataDir: dataDir, hasValidation: hasValidation) }
+    var defaults: Self { Self(dataDir: dataDir, hasValidation: hasValidation, usingSample: usingSample) }
 
     var microLoRA: Self {
-        Self(dataDir: dataDir, hasValidation: hasValidation, firstLayer: 22, steps: 5,
-             lr: 0.001, rank: 2, alpha: 4, seqLen: 64, maxTrain: "3", maxValid: "3",
-             logEvery: "1", scoreAll: true)
+        Self(dataDir: dataDir, hasValidation: hasValidation, usingSample: usingSample,
+             firstLayer: 22, steps: 5, lr: 0.001, rank: 2, alpha: 4, seqLen: 64,
+             maxTrain: "3", maxValid: "3", logEvery: "1", scoreAll: true)
     }
 
     var settingsError: String? {
@@ -60,6 +61,81 @@ struct TrainConfig: Equatable {
         NSError(domain: "Lattice.Train", code: 1, userInfo: [NSLocalizedDescriptionKey: description])
     }
 
+    static let sampleError = "Couldn’t use DeskLabels. Check Application Support/Lattice/DeskLabels or choose your own examples."
+    static let folderError = "Choose a folder with a readable, nonempty train.jsonl file."
+    typealias Examples = (folder: URL, validation: Bool, sample: Bool)
+
+    private static let deskLabels = [
+        ("train.jsonl", Data((#"""
+        {"prompt":"Answer X, Q or Z. Tune the piano.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Water the roses.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Bake a loaf.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Repot the fern.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Preheat the oven.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Play the drums.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Sift some flour.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Practice a duet.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Trim the hedge.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Rehearse the chorus.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Add the yeast.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Sow tomato seeds.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Plant tulip bulbs.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Strum a chord.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Knead the dough.\nLabel","completion":" Z"}
+        """# + "\n").utf8)),
+        ("valid.jsonl", Data((#"""
+        {"prompt":"Answer X, Q or Z. Mix the cake batter.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Weed the flower bed.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Polish the trumpet.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Read the sheet music.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Grease a muffin tin.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Prune the apple tree.\nLabel","completion":" Q"}
+        """# + "\n").utf8))
+    ]
+
+    private static func intactSample(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        func type(_ url: URL) -> FileAttributeType? {
+            (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        }
+        guard type(folder) == .typeDirectory else { return false }
+        return deskLabels.allSatisfy { name, bytes in
+            let file = folder.appendingPathComponent(name)
+            guard type(file) == .typeRegular, let reader = try? FileHandle(forReadingFrom: file) else { return false }
+            defer { try? reader.close() }
+            return (try? reader.read(upToCount: bytes.count + 1)) == bytes
+        }
+    }
+
+    static func examples(_ selected: URL?, support: URL?) -> Examples? {
+        if let selected {
+            guard hasData(selected, "train.jsonl") else { return nil }
+            return (selected, hasData(selected, "valid.jsonl"), false)
+        }
+        guard let support else { return nil }
+        let folder = support.appendingPathComponent("DeskLabels", isDirectory: true)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: folder.path) {
+            // Publish the pair together without replacing a user's edits.
+            let staging = support.appendingPathComponent(".DeskLabels-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+                defer { try? fm.removeItem(at: staging) }
+                for (name, bytes) in deskLabels {
+                    try bytes.write(to: staging.appendingPathComponent(name), options: .withoutOverwriting)
+                }
+                try fm.moveItem(at: staging, to: folder)
+            } catch { return nil }
+        }
+        return intactSample(folder) ? (folder, true, true) : nil
+    }
+
+    mutating func useExamples(_ files: Examples?) {
+        dataDir = files?.folder
+        hasValidation = files?.validation ?? false
+        usingSample = files?.sample ?? false
+    }
+
     static func hasData(_ folder: URL, _ name: String) -> Bool {
         let path = folder.appendingPathComponent(name)
         guard let file = try? path.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]) else { return false }
@@ -68,11 +144,11 @@ struct TrainConfig: Equatable {
 
     /// - Parameter model: Full path to the BF16 model directory (must contain `model.safetensors` / index).
     func prepare(model: URL, support: URL?) throws -> (file: URL, args: [String]) {
-        guard let dataDir, Self.hasData(dataDir, "train.jsonl") else {
-            throw invalid("Choose a folder with a readable, nonempty train.jsonl file.")
+        guard let dataDir, usingSample ? Self.intactSample(dataDir) : Self.hasData(dataDir, "train.jsonl") else {
+            throw invalid(usingSample ? Self.sampleError : Self.folderError)
         }
         if let settingsError { throw invalid(settingsError) }
-        if hasValidation && Int(maxValid) != 0 && !Self.hasData(dataDir, "valid.jsonl") {
+        if !usingSample && hasValidation && Int(maxValid) != 0 && !Self.hasData(dataDir, "valid.jsonl") {
             throw invalid("The validation file changed. Choose the folder again or set held-out examples to zero.")
         }
         guard let support, LatticeBridge.inspectModelDir(model)?.canTrain == true,
@@ -155,10 +231,11 @@ struct QuantConfig {
     }
 
     func prepare() throws -> Int64 {
-        guard LatticeBridge.readConfig(modelDir.appendingPathComponent("config.json")) != nil,
+        guard let config = LatticeBridge.readConfig(modelDir.appendingPathComponent("config.json")),
               let bytes = LatticeBridge.weightBytes(in: modelDir) else {
             throw invalid("The source needs config.json and all safetensors weights. Check the model folder.")
         }
+        guard !LatticeBridge.isInkling(config) else { throw invalid("Studio can only inspect Inkling 2.") }
         if !dryRun {
             var info = stat()
             guard lstat(outputDir.path, &info) != 0, errno == ENOENT else {
@@ -277,10 +354,16 @@ struct GenConfig {
     var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
 
     func launchError(in models: [ModelInfo]) -> String? {
-        modelDir.flatMap(LatticeBridge.generationRefusal(for:)) ?? adapterError(in: models)
+        adapterError(in: models, includeTextTower: true)
     }
 
-    func adapterError(in models: [ModelInfo]) -> String? {
+    func adapterError(in models: [ModelInfo], includeTextTower: Bool = false) -> String? {
+        if let dir = modelDir {
+            if let refusal = LatticeBridge.generationRefusal(for: dir, includeTextTower: includeTextTower) { return refusal }
+            if models.contains(where: { $0.format == .inkling && $0.id == dir.path }) {
+                return "Studio can only inspect Inkling 2. For safetensors, use lattice serve on CPU."
+            }
+        }
         guard let adapter else { return nil }
         let name = adapter.weightFile?.lastPathComponent ?? adapter.name
         guard let base = models.first(where: { $0.path == modelDir }),
@@ -294,6 +377,19 @@ struct GenConfig {
         if adapter.path != file {
             let declared = LatticeBridge.readMlxAdapterConfig(dir: adapter.path)?.baseModel
             guard declared == adapter.baseModel else { return "Check the base model declared for \(name)." }
+        }
+        return nil
+    }
+
+    var cpuModelError: String? {
+        guard let dir = modelDir else { return nil }
+        let single = dir.appendingPathComponent("model.safetensors")
+        // Like the CPU loader, prefer the single file even if an index is present.
+        let hasWeights = FileManager.default.fileExists(atPath: single.path)
+            ? (LatticeBridge.fileSize(single) ?? 0) > 0 : LatticeBridge.weightBytes(in: dir) != nil
+        guard hasWeights, LatticeBridge.isFile(dir.appendingPathComponent("config.json")),
+              LatticeBridge.isFile(dir.appendingPathComponent("tokenizer.json")) else {
+            return "Check the configuration, tokenizer and weights for \(dir.lastPathComponent)."
         }
         return nil
     }
@@ -385,27 +481,25 @@ struct EvalConfig {
 
 /// Configuration for `embed` (batch text or image embedding with cosine similarity report).
 ///
-/// The binary accepts a model identifier and one or more `--text` values.
-/// `--json` is always appended to emit the structured `@@lattice embed_done` event. Text runs also pass
-/// `--token-counts`, so the result says which texts were cut to the model's length limit.
+/// `--json` is always appended to emit the structured `@@lattice embed_done` event.
+/// Text runs request token counts when the engine advertises support.
 ///
-/// Image mode takes the original model directory instead of a model identifier.
+/// Image mode takes the original model directory. Gemma also requires its model identifier.
 struct EmbedConfig: Equatable {
     /// Model identifier — a short name resolvable by the embed binary (e.g. "bge-small-en-v1.5").
     var model: String
-    /// Texts to embed. Each becomes one `--text <value>` flag pair.
     var texts: [String]
     var folder: URL
     var images: [URL] = []
-    var alignment: Int?
+    var imageEncoder: ImageEncoder?
     var prompt = ""
     var lastToken = false
 
-    var labels: [String] { alignment == nil ? texts : images.map(\.lastPathComponent) }
+    var labels: [String] { imageEncoder == nil ? texts : images.map(\.lastPathComponent) }
     var inputError: String? {
-        guard !labels.isEmpty else { return alignment == nil ? "Add text to get started." : "Choose at least one image." }
+        guard !labels.isEmpty else { return imageEncoder == nil ? "Add text to get started." : "Choose at least one image." }
         guard labels.count <= 8 else { return "Compare up to eight items at once." }
-        guard (alignment == nil ? images.isEmpty : texts.isEmpty) else { return "Compare one kind of input at a time." }
+        guard (imageEncoder == nil ? images.isEmpty : texts.isEmpty) else { return "Compare one kind of input at a time." }
         guard (texts + [prompt]).allSatisfy({ !$0.utf8.contains(0) && $0.utf8.count <= 16_384 }) else {
             return "Use up to 16 KB of plain text per entry, without null characters."
         }
@@ -419,53 +513,112 @@ struct EmbedConfig: Equatable {
         return env
     }
 
-    /// The exact argument array passed to the subprocess.
-    var args: [String] {
-        if alignment != nil {
-            return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
-                    "--prompt", prompt] + images.flatMap { ["--image", $0.path] } + ["--json"]
+    // Swift equality considers canonically equivalent spellings equal. Tokenizers may not.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model == rhs.model && lhs.folder == rhs.folder && lhs.images == rhs.images
+            && lhs.imageEncoder == rhs.imageEncoder && lhs.lastToken == rhs.lastToken
+            && lhs.prompt.utf8.elementsEqual(rhs.prompt.utf8)
+            && lhs.texts.elementsEqual(rhs.texts) { $0.utf8.elementsEqual($1.utf8) }
+    }
+
+    private struct InputError: LocalizedError {
+        let errorDescription: String?
+    }
+
+    @MainActor
+    func prepare(_ base: LaunchSpec?) async throws -> LaunchSpec {
+        guard let base else {
+            throw InputError(errorDescription: "The embed tool is missing. Install the complete Lattice Studio app.")
         }
-        return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json", "--token-counts"]
+        let help = await EmbedHelp.read(base)
+        if imageEncoder == .gemma && !help.gemmaImages {
+            throw InputError(errorDescription: "Update Lattice Studio to compare images with EmbeddingGemma 2.")
+        }
+        var spec = base
+        if help.inputJSON {
+            spec.input = try await Task.detached {
+                let encoder = JSONEncoder()
+                let data = try (imageEncoder == nil ? encoder.encode(texts) : encoder.encode(prompt))
+                guard data.count <= 1_048_576 else {
+                    throw InputError(errorDescription: "Use up to 1 MiB of JSON input.")
+                }
+                return data
+            }.value
+        } else if !(texts + [prompt]).allSatisfy({ $0.utf8.allSatisfy { $0 < 128 } }) {
+            throw InputError(errorDescription: "Update the embed tool to compare this text without changing it.")
+        }
+        spec.arguments += arguments(useJSON: help.inputJSON, tokenCounts: help.tokenCounts)
+        return spec
+    }
+
+    var args: [String] { arguments(useJSON: false, tokenCounts: true) }
+
+    private func arguments(useJSON: Bool, tokenCounts: Bool) -> [String] {
+        guard let imageEncoder else {
+            let input = useJSON ? ["--input-json"] : texts.flatMap { ["--text", $0] }
+            let output = tokenCounts ? ["--json", "--token-counts"] : ["--json"]
+            return ["--model", model] + input + output
+        }
+        let files = images.flatMap { ["--image", $0.path] }
+        let dir = ["--vision-model-dir", folder.path]
+        let input = useJSON ? ["--input-json"] : ["--prompt", prompt]
+        switch imageEncoder {
+        case .gemma:
+            let shared = useJSON || !prompt.isEmpty ? input : []
+            return ["--model", "embeddinggemma-2"] + dir + files + shared + ["--identity", "--json"]
+        case .qwen:
+            return dir + ["--pooling", lastToken ? "last_token" : "mean_visual"] + input + files + ["--json"]
+        }
     }
 
     func imageError() -> String? {
-        guard let alignment else { return nil }
+        guard let imageEncoder else { return nil }
         for url in images {
+            if imageEncoder == .gemma {
+                guard let size = LatticeBridge.fileSize(url), size > 0 else { return "Can’t read \(url.lastPathComponent). Choose a PNG or JPEG." }
+                if size > 64 * 1024 * 1024 { return "\(url.lastPathComponent) exceeds 64 MiB. Choose a smaller PNG or JPEG." }
+            }
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let type = CGImageSourceGetType(source) as String?,
+                  imageEncoder != .gemma || type == "public.png" || type == "public.jpeg",
                   let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let w = meta[kCGImagePropertyPixelWidth] as? Int,
                   let h = meta[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else {
                 return "Can’t read \(url.lastPathComponent). Choose a PNG or JPEG."
             }
-            guard alignment > 0, w.isMultiple(of: alignment), h.isMultiple(of: alignment) else {
+            if case .qwen(let alignment) = imageEncoder,
+               alignment <= 0 || !w.isMultiple(of: alignment) || !h.isMultiple(of: alignment) {
                 return "\(url.lastPathComponent) is \(w) × \(h). Choose a copy with both sides divisible by \(alignment)."
             }
         }
         return nil
     }
 
-    func accepts(_ result: LatticeEvent.EmbedDone) -> Bool {
+    func accepts(_ result: LatticeEvent.EmbedDone, requiringTokenCounts: Bool = true) -> Bool {
         let count = labels.count
         guard inputError == nil, result.count == count, result.dims > 0,
-              result.model == (alignment == nil ? model : folder.path),
-              result.images == (alignment == nil ? nil : count),
+              imageEncoder != .gemma || result.space == ["status": "unavailable"],
+              result.model == (imageEncoder == nil ? model : folder.path),
+              result.images == (imageEncoder == nil ? nil : count),
               let ms = result.ms, ms.isFinite, ms >= 0,
               let matrix = result.cosine, matrix.count == count,
               let preview = result.preview, preview.count == count else { return false }
-        if alignment == nil {
-            guard let counts = result.token_counts, counts.count == count,
-                  counts.allSatisfy({ 0 <= $0.embedded && $0.embedded <= $0.before_truncation }) else { return false }
-        } else if result.token_counts != nil {
+        if let counts = result.token_counts {
+            guard imageEncoder == nil, counts.count == count,
+                  counts.allSatisfy({ $0.embedded > 0 && $0.embedded <= $0.before_truncation }) else { return false }
+        } else if imageEncoder == nil && requiringTokenCounts {
             return false
         }
         return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
             && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
     }
 
-    /// Names the texts the engine cut to the model's length limit, or nil when every text was embedded whole.
-    func truncationNotice(_ result: LatticeEvent.EmbedDone) -> String? {
-        guard alignment == nil, let counts = result.token_counts, counts.count == labels.count else { return nil }
-        let cut = counts.indices.filter { counts[$0].embedded < counts[$0].before_truncation }
+    /// The selected pair already has a warning beside its score.
+    func truncationNotice(_ result: LatticeEvent.EmbedDone, excluding pair: (Int, Int)? = nil) -> String? {
+        guard imageEncoder == nil, let counts = result.token_counts, counts.count == labels.count else { return nil }
+        let cut = counts.indices.filter {
+            $0 != pair?.0 && $0 != pair?.1 && counts[$0].embedded < counts[$0].before_truncation
+        }
         guard !cut.isEmpty else { return nil }
         let limits = Set(cut.map { counts[$0].embedded })
         if labels.count == 1 {
@@ -607,8 +760,18 @@ extension AppStore {
             } else if let error = await Task.detached(operation: { config.imageError() }).value {
                 run.failureReason = error
             } else if !run.cancelled {
-                launch(.embed, args: config.args, kind: .embed, model: config.model, prepared: run)
-                if run.status != .failed { return }
+                let base = await Task.detached { LatticeBridge.embedSpec(for: config.imageEncoder) }.value
+                do {
+                    guard !run.cancelled else { throw CancellationError() }
+                    let spec = try await config.prepare(base)
+                    if !run.cancelled {
+                        // Only the negotiated flag can follow --json. Text arguments may themselves look like flags.
+                        run.expectsTokenCounts = spec.arguments.last == "--token-counts"
+                        launch(.embed, args: spec.arguments, kind: .embed,
+                               model: config.model, prepared: run, resolved: spec)
+                        if run.status != .failed { return }
+                    }
+                } catch { run.failureReason = error.localizedDescription }
             }
             finish(run, code: 1)
         }
@@ -617,12 +780,13 @@ extension AppStore {
 
     /// A dedicated handle keeps each download independent of active runs.
     @MainActor
-    func downloadModel(_ entry: CuratedModel) {
+    func downloadModel(_ entry: CuratedModel,
+                       launch: (LatticeBinary, [String]) -> LaunchSpec? = LatticeBridge.launchSpec) {
         let id = entry.id
         guard downloads[id] == nil, model(named: id) == nil else { return }
         downloadErrors[id] = nil
         let config = DownloadConfig(canonicalName: id)
-        guard let spec = LatticeBridge.launchSpec(.embed, args: config.args) else {
+        guard let spec = launch(.embed, config.args) else {
             downloadErrors[id] = "The embed tool is missing. Install the complete app or build the engine."
             return
         }
@@ -668,7 +832,7 @@ extension AppStore {
     /// the turn bubble AT SEND TIME — this method never inspects or fabricates that label.
     @discardableResult
     @MainActor
-    func runGenerate(_ config: GenConfig) -> LiveRun {
+    func runGenerate(_ config: GenConfig, resolved: LaunchSpec? = nil) -> LiveRun {
         let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
         let modelName = config.modelDir?.lastPathComponent ?? config.model ?? binary.binName
         if let error = config.launchError(in: models) {
@@ -677,6 +841,7 @@ extension AppStore {
             run.failureReason = error
             return run
         }
-        return launch(binary, args: config.args, kind: .chat, model: modelName)
+        if let waiting = deferCPUChat(config, model: modelName, resolved: resolved) { return waiting }
+        return launch(binary, args: config.args, kind: .chat, model: modelName, resolved: resolved)
     }
 }
