@@ -1,0 +1,8 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	        screen == .chat || !hasNoModels || jobsRunning > 0 || serveDisplayRunning	        true	ModelLibraryTests/testOtherPagesOpenWithTheFirstModel
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	searchedForModels && models.isEmpty	models.isEmpty	ModelLibraryTests/testOtherPagesOpenWithTheFirstModel
+apps/macos/Sources/LatticeStudio/Shell/ContentView.swift	if let screen = Screen(rawValue: cmd), store.canOpen(screen) {	if let screen = Screen(rawValue: cmd) {	ModelLibraryTests/testOtherPagesOpenWithTheFirstModel
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	if !chatUseGPU, model.supportsChat(useGPU: false) { return .perMessage }		ChatAdapterTests/testUnloadIdleChatPreservesTrainingAndConversation
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	if !chatUseGPU, model.supportsChat(useGPU: false) { return .perMessage }	if !chatUseGPU { return .perMessage }	ChatAdapterTests/testOnlyQ4CopyHasAGPUChoiceUntilRemoved
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	guard format.isQuantized, folder.hasSuffix(suffix),	guard folder.hasSuffix(suffix),	ModelLibraryTests/testSavedCopiesAreNamedAfterTheirModel
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	entry.libraryTask == libraryTask else { return name }	true else { return name }	ModelLibraryTests/testSavedCopiesAreNamedAfterTheirModel

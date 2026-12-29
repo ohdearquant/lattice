@@ -13,4 +13,5 @@ trap 'rm -rf "$work"' EXIT
 find Sources/LatticeStudio -name '*.swift' ! -name LatticeStudioApp.swift -print0 |
     xargs -0 swiftc -swift-version 5 -parse-as-library -module-name Lattice -target "$(uname -m)-apple-macos14.0" \
         -module-cache-path "$work/modules" -o "$work/draw-pages" scripts/draw-pages.swift
-"$work/draw-pages" "$out" "$work/models"
+# The sample models lie in a home folder of their own, so a drawn path reads as it does on a user's machine.
+CFFIXED_USER_HOME="$work" "$work/draw-pages" "$out" "$work/.lattice/models"

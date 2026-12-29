@@ -5,7 +5,7 @@ import SwiftUI
 // Graphite Signal Lab design laws:
 //   - Dark graphite surfaces (#121820 panel, #080B0F wellSink).
 //   - 10pt continuous-radius cards — panels are CARDED, not ruled (0px era is over).
-//   - White-opacity hairlines: borderStandard = white 8%, no static drop shadows.
+//   - Thin borders (Theme.Palette.borderStandard), no static drop shadows.
 //   - One cyan accent (#48D8C4) for signal / CTA — never decorative.
 //   - Numbers never touch glass — wells stay opaque.
 //
@@ -51,7 +51,7 @@ struct InstrumentPanelModifier: ViewModifier {
 }
 
 extension View {
-    /// Applies the opaque instrument-panel surface: Theme.Palette.panel fill + 1px white-opacity border.
+    /// Applies the opaque instrument-panel surface: Theme.Palette.panel fill + 1px border.
     /// Corner radius = Theme.Radius.panel (10pt continuous). No glass permitted on this surface.
     func instrumentPanel() -> some View {
         modifier(InstrumentPanelModifier())
@@ -62,7 +62,7 @@ extension View {
 //
 // Recessed machined-in surface used inside readout wells.
 // Fill: Theme.Palette.wellSink (#080B0F dark / #E8EDF2 light)
-// Border: 1px white-opacity hairline (borderStandard)
+// Border: 1px hairline (borderStandard)
 // Corner radius: Theme.Radius.well (8pt continuous)
 // Inner top-shadow: 2px so it reads machined-in, not raised.
 

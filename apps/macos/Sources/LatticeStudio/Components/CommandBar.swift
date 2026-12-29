@@ -362,7 +362,7 @@ extension CommandSpec {
     static let latticeDefaults: [CommandSpec] = [
         CommandSpec(title: "chat", args: ["<model>"], description: "Open chat"),
         CommandSpec(title: "serve", args: ["<model>"], description: "Serve over an OpenAI-compatible API"),
-        CommandSpec(title: "quantize", args: ["<model>"], description: "Quantize a model to Q4"),
+        CommandSpec(title: "quantize", args: ["<model>"], description: "Save a 4-bit copy of a model"),
         CommandSpec(title: "train", args: ["<model>"], description: "Fine-tune with LoRA"),
         CommandSpec(title: "inspect", args: ["<model>"], description: "Inspect model architecture"),
         CommandSpec(title: "embed", args: ["<model>"], description: "Compare text or image embeddings"),
