@@ -6,7 +6,7 @@
 //! See `docs/registry.md` for identity, versioning, metadata, and lifecycle details.
 
 use crate::train::TrainingMetrics;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 #[cfg(feature = "serde")]
@@ -181,10 +181,12 @@ pub struct RegisteredModel {
     pub metadata: ModelMetadata,
 
     /// When the model was registered
-    pub registered_at: DateTime<Utc>,
+    #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+    pub registered_at: SystemTime,
 
     /// When the model was last updated
-    pub updated_at: DateTime<Utc>,
+    #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+    pub updated_at: SystemTime,
 
     /// User/system that registered the model
     pub registered_by: Option<String>,
@@ -211,7 +213,7 @@ pub struct RegisteredModel {
 impl RegisteredModel {
     /// Create a new registered model
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = SystemTime::now();
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
@@ -240,21 +242,21 @@ impl RegisteredModel {
     /// Set metadata
     pub fn with_metadata(mut self, metadata: ModelMetadata) -> Self {
         self.metadata = metadata;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
         self
     }
 
     /// Set status
     pub fn with_status(mut self, status: ModelStatus) -> Self {
         self.status = status;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
         self
     }
 
     /// Set description
     pub fn with_description(mut self, desc: impl Into<String>) -> Self {
         self.description = Some(desc.into());
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
         self
     }
 
@@ -267,7 +269,7 @@ impl RegisteredModel {
     /// Set parent model
     pub fn with_parent(mut self, parent_id: Uuid) -> Self {
         self.parent_id = Some(parent_id);
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
         self
     }
 
@@ -281,7 +283,7 @@ impl RegisteredModel {
         self.weights_path = Some(path.into());
         self.weights_size = Some(size);
         self.weights_hash = Some(hash.into());
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
         self
     }
 
@@ -324,31 +326,31 @@ impl RegisteredModel {
     /// Mark as validated
     pub fn mark_validated(&mut self) {
         self.status = ModelStatus::Validated;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
     }
 
     /// Mark as staged
     pub fn mark_staged(&mut self) {
         self.status = ModelStatus::Staged;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
     }
 
     /// Mark as production
     pub fn mark_production(&mut self) {
         self.status = ModelStatus::Production;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
     }
 
     /// Mark as archived
     pub fn mark_archived(&mut self) {
         self.status = ModelStatus::Archived;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
     }
 
     /// Mark as deprecated
     pub fn mark_deprecated(&mut self) {
         self.status = ModelStatus::Deprecated;
-        self.updated_at = Utc::now();
+        self.updated_at = SystemTime::now();
     }
 
     /// Check if model is deployable (validated or staged)

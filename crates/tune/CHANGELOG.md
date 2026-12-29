@@ -12,6 +12,16 @@ workspace version; the workspace release notes are in
 
 ### Changed
 
+- **Breaking:** the crate no longer depends on `chrono` or `parking_lot`. Its timestamps are
+  `std::time::SystemTime` where they were `chrono::DateTime<Utc>`: `ExampleMetadata::timestamp`
+  and `labeled_at` and the builder methods of the same names, `RegisteredModel::registered_at`
+  and `updated_at`, `RollbackRecord::timestamp`, the `started_at`, `completed_at` and
+  `cancelled_at` fields of `ShadowState`, and `Checkpoint::created_at`. With the `serde` feature
+  they serialize as the same RFC 3339 UTC text ending in `Z`, and reading accepts any offset, so
+  records written before read back unchanged. The SQLite store keeps whole microseconds since
+  the Unix epoch. Rust callers that pass or read these fields as chrono values convert at the
+  boundary: `SystemTime::from(datetime)` going in and `DateTime::<Utc>::from(system_time)`
+  coming out.
 - **Breaking:** `AdamState::step` with `decoupled = false` applies `weight_decay` as L2
   regularization: the gradient becomes `g + weight_decay * param` before the moments are
   updated. It used to ignore `weight_decay` in that mode. A caller that passed a non-zero

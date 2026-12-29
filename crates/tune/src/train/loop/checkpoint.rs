@@ -5,7 +5,7 @@
 //! resume limitations.
 
 use super::metrics::TrainingMetrics;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 #[cfg(feature = "serde")]
@@ -30,8 +30,9 @@ pub struct Checkpoint {
     /// Training metrics up to this point
     pub metrics: TrainingMetrics,
 
-    /// Timestamp (UTC)
-    pub created_at: DateTime<Utc>,
+    /// When the checkpoint was created
+    #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+    pub created_at: SystemTime,
 
     /// Model weights (serialized as little-endian f32 bytes)
     pub weights: Vec<u8>,
@@ -48,7 +49,7 @@ impl Checkpoint {
             epoch,
             global_step,
             metrics,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             weights: Vec::new(),
             optimizer_state: Vec::new(),
         }

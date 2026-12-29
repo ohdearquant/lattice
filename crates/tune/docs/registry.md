@@ -161,7 +161,7 @@ described below.
 
 `promote_to_production(id)` finds the selected record's name, changes every
 production record with that name to `Staged`, changes the requested record to
-`Production`, timestamps all changed records with the same `Utc::now()`, and
+`Production`, timestamps all changed records with the same instant, and
 publishes one new model map. Models with other names are unaffected. This
 creates one production status per name in the published registry snapshot, but
 does not update a `LiveModel`, validate weights, or persist status changes
