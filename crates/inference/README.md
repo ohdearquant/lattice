@@ -341,10 +341,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 129   | 8988  | 2616    | 958   | 101   | 433         | 1        |
-| `tests/`    | 124   | 42069 | 2615    | 2444  | 599   | 74          | 18       |
-| `benches/`  | 29    | 11930 | 1470    | 1148  | 0     | 1           | 28       |
-| `examples/` | 44    | 12455 | 1355    | 1155  | 35    | 0           | 32       |
-| total       | 326   | 75442 | 8056    | 5705  | 735   | 508         | 79       |
+| `tests/`    | 124   | 42196 | 2643    | 2454  | 599   | 74          | 18       |
+| `benches/`  | 29    | 11934 | 1472    | 1148  | 0     | 1           | 28       |
+| `examples/` | 44    | 12514 | 1358    | 1157  | 35    | 0           | 32       |
+| total       | 326   | 75632 | 8089    | 5717  | 735   | 508         | 79       |
 
 Other tracked files (the README excluded):
 
@@ -354,10 +354,10 @@ Other tracked files (the README excluded):
 | `.f32`    | 6     | 72.0 KiB  |
 | `.jinja`  | 2     | 19.6 KiB  |
 | `.json`   | 49    | 81.7 MiB  |
-| `.md`     | 4     | 93.3 KiB  |
+| `.md`     | 4     | 93.8 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
-| `.toml`   | 2     | 20.9 KiB  |
+| `.toml`   | 2     | 21.1 KiB  |
 | `.txt`    | 2     | 452.9 KiB |
 
 <!-- generated:stats:end -->
@@ -379,6 +379,7 @@ Other tracked files (the README excluded):
 
 Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`, `paddleocr-vl`, `qwen3`, `qwen35`, `std`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
+- `aarch64-gemm`: Enables `lattice-compute/aarch64-gemm`, `lattice-model-bert?/aarch64-gemm`, `lattice-model-qwen3-embedding?/aarch64-gemm`, `lattice-model-gemma4?/aarch64-gemm`, `lattice-model-ernie45?/aarch64-gemm`.
 - `backfill`: Enables `dep:rusqlite`, `f16`.
 - `backward-dispatch-observer`: Enables only the backward benchmark's opt-in matmul observation/fallback probes. Enables `lattice-compute/test-utils`.
 - `bench-internals`: Enables `lattice-compute/bench-internals`, `lattice-grammar/bench-internals`, `lattice-model-qwen35?/bench-internals`.
@@ -404,7 +405,7 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 - `test-utils`: Exposes test-only fixtures and probes as `pub` library API, gated so they never ship in a normal build. Enables `lattice-backward?/test-utils`, `lattice-model-bert?/test-utils`, `lattice-model-gemma4?/test-utils`, `lattice-model-qwen35?/test-utils`, `lattice-model-qwen3-embedding?/test-utils`.
 - `train-backward`: Enables `dep:lattice-backward`, `lattice-model-qwen35?/train-backward`.
 - `wgpu-gpu`: WGPU benchmark arms take the shared GPU measurement lock on macOS. Enables `dep:lattice-metal-runtime`, `lattice-metal-runtime/measurement`, `lattice-compute/wgpu-gpu`, `dep:lattice-model-qwen3-embedding`, `lattice-model-qwen3-embedding/wgpu-gpu`.
-- `x86-gemm`: Stock `gemm` for multi-row `matmul_bt` on Linux x86_64 (ADR-099 F1, step 1). Enables `lattice-compute/x86-gemm`, `lattice-model-bert?/x86-gemm`, `lattice-model-qwen3-embedding?/x86-gemm`, `lattice-model-gemma4?/x86-gemm`, `lattice-model-ernie45?/x86-gemm`.
+- `x86-gemm`: Opt in per architecture to stock `gemm` for multi-row `matmul_bt` outside macOS (ADR-099). Enables `lattice-compute/x86-gemm`, `lattice-model-bert?/x86-gemm`, `lattice-model-qwen3-embedding?/x86-gemm`, `lattice-model-gemma4?/x86-gemm`, `lattice-model-ernie45?/x86-gemm`.
 
 <!-- generated:features:end -->
 
@@ -423,7 +424,7 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `crates/inference/`:
 
 <details>
 <summary>81 ADRs</summary>
@@ -438,7 +439,6 @@ ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
 - [ADR-008: LoRA Injection via Trait Hook](../../docs/adr/ADR-008-lora-injection.md)
 - [ADR-009: Model Architecture Support (BERT and Qwen3)](../../docs/adr/ADR-009-model-architectures.md)
 - [ADR-010: Attention Mechanisms](../../docs/adr/ADR-010-attention-mechanisms.md)
-- [ADR-011: Sampling Strategies](../../docs/adr/ADR-011-sampling-strategies.md)
 - [ADR-013: lattice-embed as SIMD Foundation Layer](../../docs/adr/ADR-013-simd-foundation.md)
 - [ADR-017: NativeEmbeddingService Orchestration](../../docs/adr/ADR-017-native-embedding-service.md)
 - [ADR-031: LoRA Adapter Management](../../docs/adr/ADR-031-lora-adapter-management.md)
@@ -509,6 +509,7 @@ ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
 - [Architecture Decision Records](../../docs/adr/INDEX.md)
 - [R00 rollout and measurement ledger](../../docs/adr/R00-ROLLOUT.md)
+- [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
 
 </details>
 
@@ -520,37 +521,37 @@ ADRs under `docs/adr/` that name `lattice-inference` or `crates/inference/`:
 
 The newest Criterion point estimates `bench-update.yml` stored on the `perf-baselines` branch, from the `elementwise_cpu_bench` target. They come from GitHub-hosted runners and serve as trend data between commits, not as a performance claim; a claim needs a paired A/B (`make bench-compare`).
 
-- `aarch64-linux`: commit `481be15423f0`, recorded 2026-12-28T23:27:01+00:00
-- `x86_64-linux`: commit `481be15423f0`, recorded 2026-12-28T23:26:50+00:00
+- `aarch64-linux`: commit `87ceed4e7fa4`, recorded 2026-12-29T13:24:36+00:00
+- `x86_64-linux`: commit `87ceed4e7fa4`, recorded 2026-12-29T13:26:54+00:00
 
 <details>
 <summary>23 benchmarks</summary>
 
 | Benchmark                                          | `aarch64-linux` | `x86_64-linux` |
 | -------------------------------------------------- | --------------- | -------------- |
-| `add_bias_gelu/4096`                               | 6.36 µs         | 1.92 µs        |
-| `add_bias_gelu/896`                                | 1.40 µs         | 439.3 ns       |
-| `elementwise_mul/4096`                             | 378.1 ns        | 157.4 ns       |
-| `gelu/4096`                                        | 6.13 µs         | 2.32 µs        |
-| `gelu/896`                                         | 1.34 µs         | 406.3 ns       |
-| `l2_normalize/dispatched/1024`                     | 140.9 ns        | 102.3 ns       |
-| `l2_normalize/dispatched/384`                      | 62.5 ns         | 41.4 ns        |
-| `l2_normalize/dispatched/4096`                     | 529.2 ns        | 423.6 ns       |
-| `l2_normalize/ordered_f64_v1/1024`                 | 2.19 µs         | 1.07 µs        |
-| `l2_normalize/ordered_f64_v1/384`                  | 825.2 ns        | 403.0 ns       |
-| `l2_normalize/ordered_f64_v1/4096`                 | 8.73 µs         | 4.27 µs        |
-| `layer_norm/4096`                                  | 2.05 µs         | 719.3 ns       |
-| `layer_norm/896`                                   | 464.2 ns        | 170.1 ns       |
-| `residual_add_layer_norm/fused/hidden384_seq128`   | 27.57 µs        | 13.99 µs       |
-| `residual_add_layer_norm/fused/hidden768_seq128`   | 54.81 µs        | 24.95 µs       |
-| `residual_add_layer_norm/unfused/hidden384_seq128` | 68.43 µs        | 39.24 µs       |
-| `residual_add_layer_norm/unfused/hidden768_seq128` | 135.16 µs       | 75.61 µs       |
-| `rms_norm/4096`                                    | 573.9 ns        | 31.47 µs       |
-| `rms_norm/896`                                     | 136.7 ns        | 7.46 µs        |
-| `silu_inplace/4096`                                | 4.91 µs         | 8.46 µs        |
-| `silu_inplace/896`                                 | 1.08 µs         | 1.79 µs        |
-| `softmax_attention/128`                            | 19.46 µs        | 7.70 µs        |
-| `softmax_attention/512`                            | 306.46 µs       | 122.02 µs      |
+| `add_bias_gelu/4096`                               | 6.85 µs         | 2.36 µs        |
+| `add_bias_gelu/896`                                | 1.50 µs         | 540.0 ns       |
+| `elementwise_mul/4096`                             | 329.1 ns        | 204.2 ns       |
+| `gelu/4096`                                        | 6.52 µs         | 3.10 µs        |
+| `gelu/896`                                         | 1.43 µs         | 522.6 ns       |
+| `l2_normalize/dispatched/1024`                     | 126.0 ns        | 125.8 ns       |
+| `l2_normalize/dispatched/384`                      | 54.2 ns         | 53.0 ns        |
+| `l2_normalize/dispatched/4096`                     | 470.7 ns        | 519.8 ns       |
+| `l2_normalize/ordered_f64_v1/1024`                 | 984.9 ns        | 1.36 µs        |
+| `l2_normalize/ordered_f64_v1/384`                  | 368.8 ns        | 508.6 ns       |
+| `l2_normalize/ordered_f64_v1/4096`                 | 4.06 µs         | 5.44 µs        |
+| `layer_norm/4096`                                  | 2.20 µs         | 905.3 ns       |
+| `layer_norm/896`                                   | 488.8 ns        | 219.5 ns       |
+| `residual_add_layer_norm/fused/hidden384_seq128`   | 29.87 µs        | 17.94 µs       |
+| `residual_add_layer_norm/fused/hidden768_seq128`   | 58.15 µs        | 32.75 µs       |
+| `residual_add_layer_norm/unfused/hidden384_seq128` | 62.44 µs        | 50.94 µs       |
+| `residual_add_layer_norm/unfused/hidden768_seq128` | 122.71 µs       | 96.58 µs       |
+| `rms_norm/4096`                                    | 654.3 ns        | 39.13 µs       |
+| `rms_norm/896`                                     | 152.2 ns        | 9.59 µs        |
+| `silu_inplace/4096`                                | 5.30 µs         | 10.79 µs       |
+| `silu_inplace/896`                                 | 1.16 µs         | 2.31 µs        |
+| `softmax_attention/128`                            | 20.23 µs        | 9.80 µs        |
+| `softmax_attention/512`                            | 317.36 µs       | 152.46 µs      |
 
 </details>
 
