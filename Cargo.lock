@@ -1121,7 +1121,6 @@ dependencies = [
  "paste",
  "pulp",
  "raw-cpuid",
- "rayon",
  "seq-macro",
  "sysctl",
 ]
@@ -1140,7 +1139,6 @@ dependencies = [
  "num-traits",
  "paste",
  "raw-cpuid",
- "rayon",
  "seq-macro",
 ]
 
@@ -1842,6 +1840,7 @@ dependencies = [
  "lattice-model-io",
  "lattice-tokenizer",
  "lattice-weights",
+ "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",

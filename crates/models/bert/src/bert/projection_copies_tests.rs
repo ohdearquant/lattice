@@ -6,7 +6,7 @@ const MAX_POSITIONS: usize = 512;
 
 /// A checkpoint with real encoder widths and random weights, so every projection runs at the
 /// shape a released model uses.
-fn checkpoint(
+pub(super) fn checkpoint(
     layers: usize,
     hidden: usize,
     heads: usize,
@@ -108,7 +108,7 @@ fn ids(len: usize, offset: usize) -> Vec<u32> {
         .collect()
 }
 
-fn single(model: &BertModel, rows: usize) -> Vec<f32> {
+pub(super) fn single(model: &BertModel, rows: usize, hook: &dyn LoraHook) -> Vec<f32> {
     let config = model.config();
     let mut buffers = AttentionBuffers::new(
         rows,
@@ -121,12 +121,12 @@ fn single(model: &BertModel, rows: usize) -> Vec<f32> {
         &vec![1; rows],
         &vec![0; rows],
         &mut buffers,
-        &NoopLoraHook,
+        hook,
     )
 }
 
 /// Packs sequences whose lengths sum to `rows`, so the batched kernels multiply `rows` rows.
-fn packed(model: &BertModel, rows: usize) -> Vec<f32> {
+pub(super) fn packed(model: &BertModel, rows: usize, hook: &dyn LoraHook) -> Vec<f32> {
     let lengths: Vec<usize> = if rows >= 4 {
         vec![1, rows / 4, rows - 1 - rows / 4]
     } else {
@@ -139,10 +139,10 @@ fn packed(model: &BertModel, rows: usize) -> Vec<f32> {
         cu_seqlens.push(input_ids.len());
     }
     assert_eq!(input_ids.len(), rows);
-    model.forward_batch(&input_ids, &vec![0; rows], &cu_seqlens, &NoopLoraHook)
+    model.forward_batch(&input_ids, &vec![0; rows], &cu_seqlens, hook)
 }
 
-fn assert_same_bits(case: &str, want: &[f32], got: &[f32]) {
+pub(super) fn assert_same_bits(case: &str, want: &[f32], got: &[f32]) {
     assert_eq!(want.len(), got.len(), "{case}");
     let mismatches = want
         .iter()
@@ -176,13 +176,13 @@ fn assert_owned_copies_match_mapped(
     for rows in [2usize, 16, 128, 512] {
         assert_same_bits(
             &format!("{hidden}-wide single sequence, {rows} rows"),
-            &single(&mapped, rows),
-            &single(&owned, rows),
+            &single(&mapped, rows, &NoopLoraHook),
+            &single(&owned, rows, &NoopLoraHook),
         );
         assert_same_bits(
             &format!("{hidden}-wide packed batch, {rows} rows"),
-            &packed(&mapped, rows),
-            &packed(&owned, rows),
+            &packed(&mapped, rows, &NoopLoraHook),
+            &packed(&owned, rows, &NoopLoraHook),
         );
     }
 }

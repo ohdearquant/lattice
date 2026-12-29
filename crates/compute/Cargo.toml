@@ -19,9 +19,11 @@ qwen2-audio-stem = ["dep:libm"]
 # Bench-only entry point for the packed-batch standard attention path (`attention::standard::bench_support`).
 bench-internals = []
 x86-gemm = ["dep:gemm"]
+aarch64-gemm = ["dep:gemm"]
 wgpu-gpu = ["dep:wgpu", "dep:pollster", "dep:tracing"]
-# Counts `matmul_into` calls for downstream crates' tests (`forward::cpu::observe_matmul_calls`). Off by default,
-# so ordinary builds compile no counter.
+# Counts `matmul_into` calls and `matmul_bt` row splits for downstream crates' tests and measurements
+# (`forward::cpu::observe_matmul_calls`, `forward::cpu::matmul_bt_row_splits`). Off by default, so ordinary builds
+# compile no counter.
 test-utils = []
 
 [dependencies]
@@ -30,7 +32,8 @@ libm = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
-gemm = { version = "=0.18.2", optional = true }
+# Only the f32 product is used. The default `f16` part does not compile for aarch64 targets without `fp16`.
+gemm = { version = "=0.18.2", default-features = false, features = ["std"], optional = true }
 lattice-inference-core = { version = "0.21.0", path = "../inference-core" }
 lattice-arch = { version = "0.21.0", path = "../arch" }
 lattice-tokenizer = { version = "0.21.0", path = "../tokenizer" }

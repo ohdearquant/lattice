@@ -68,6 +68,11 @@ if ! in_scope lattice-inference; then
     cargo test -p lattice-inference $(python3 scripts/affected_packages.py --contract-tests)
 fi
 
+if in_scope lattice-compute && [ "$(uname -s)" = Linux ]; then
+    echo "=== gemm Allocation Counts ==="
+    cargo test --locked -p lattice-inference --features x86-gemm,aarch64-gemm --test x86_gemm_allocations -- --nocapture
+fi
+
 if in_scope lattice-model-bert; then
     cargo test -p lattice-model-bert --example embedding_pair_producer
 fi

@@ -154,6 +154,7 @@ successor below and in its old file.
 | [124](ADR-124-shared-metal-parts.md)                          | Shared Metal parts for five model families                                                                   | Proposed (2026-12-26) | ADR-052, ADR-053, ADR-081, ADR-102, ADR-103, ADR-106, ADR-123                  |
 | [125](ADR-125-nemotron-h-metal.md)                            | Running Nemotron-Labs-Cascade-3-30B-A3B on Metal                                                             | Proposed (2026-12-26) | ADR-052, ADR-103, ADR-118, ADR-124                                             |
 | [126](ADR-126-muse-glimmer-metal.md)                          | Running Muse-Glimmer-1.5-30B on Metal                                                                        | Proposed (2026-12-26) | ADR-081, ADR-103, ADR-124                                                      |
+| [127](ADR-127-q8-projections-for-bert-encoders.md)            | 8-bit projections for BERT encoders on aarch64                                                               | Proposed (2026-12-27) | ADR-099, ADR-104                                                               |
 
 ### Model families on Metal
 

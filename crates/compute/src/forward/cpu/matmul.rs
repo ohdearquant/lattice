@@ -1,6 +1,9 @@
 //! General matmul helpers, preallocated matmul, transposed-B matmul, scalar fallbacks, and m=1 specialization.
 use super::gemm_validate::{validate_gemm_bt, validate_gemm_nn};
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use super::simd::simd_config;
 
 #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
@@ -272,63 +275,67 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
         accelerate_matmul_bt(a, b, c, m, n, k);
     }
 
-    // x86_64 fallback: hand-written SIMD with tiling for large matrices, rows split across
-    // the rayon pool for prefill-sized problems, and a single row's columns split across it
-    // for large decode-step products.
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
-        // ADR-099 F1 step 1: stock `gemm` for every multi-row product. Single rows (decode
-        // steps) keep the existing kernels and their column split.
-        #[cfg(feature = "x86-gemm")]
+        // ADR-099 F1: with the target's own feature, every multi-row product goes to stock gemm.
+        #[cfg(any(
+            all(target_arch = "aarch64", feature = "aarch64-gemm"),
+            all(target_arch = "x86_64", feature = "x86-gemm")
+        ))]
         {
             if m > 1 {
                 matmul_bt_gemm(a, b, c, m, k, n);
                 return;
             }
         }
-        matmul_bt_x86(a, b, c, m, k, n, ROW_THREAD_MIN_WORK, COL_THREAD_MIN_WORK);
-    }
-
-    // Other non-macOS targets: hand-written SIMD with tiling for large matrices.
-    #[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64")))]
-    {
-        // Use cache-blocked (tiled) path for large matrices where blocking pays off.
-        // Two conditions must be met:
-        //   1. Total work m*n*k >= 1024*1024 (below this, overhead dominates).
-        //   2. K >= 128 (the shared dimension must be large enough that B-rows don't fit
-        //      in L1 cache naturally). When K is small (e.g. 32), each B-row is only
-        //      128 bytes and fits in L1 without tiling. Tiling would only change the
-        //      accumulation order and introduce unnecessary numerical differences.
-        // All m rows go to the tiled kernel without a row split: on aarch64 its NEON edge
-        // branch vectorises partial TILE_I row tiles along K, so small m is not forced
-        // scalar there.
-        let total_work = (m as u64) * (n as u64) * (k as u64);
-        if total_work >= 1024 * 1024 && k >= super::tiled::TILE_K {
-            matmul_bt_tiled(a, b, c, m, k, n);
-            return;
-        }
-
-        let config = simd_config();
-
+        #[cfg(target_arch = "x86_64")]
+        let threshold = Some(if m == 1 {
+            COL_THREAD_MIN_WORK
+        } else {
+            ROW_THREAD_MIN_WORK
+        });
         #[cfg(target_arch = "aarch64")]
-        {
-            if config.neon_enabled {
-                // SAFETY: NEON is available on aarch64 and the runtime gate ensures this path.
-                unsafe {
-                    matmul_neon(a, b, c, m, k, n);
-                    return;
-                }
-            }
-        }
-
-        matmul_bt_scalar(a, b, c, m, k, n);
+        let threshold = arm_split_threshold(m);
+        matmul_bt_split(a, b, c, m, k, n, threshold);
     }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    matmul_bt_rows(a, b, c, m, k, n, tiled_applies(m, k, n));
 }
 
-/// `matmul_bt` through stock `gemm` 0.18.2 (ADR-099 F1). It allocates its packing storage
-/// inside the call, the one allocation per call that ADR-099 admits. It runs on the calling
-/// thread: `gemm`'s parallel path allocates once per worker, which that exception does not admit.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64", feature = "x86-gemm"))]
+// ADR-099 F4: leave both splits off until independent Linux AArch64 measurements.
+// A disabled limit must stay off even when the work estimate saturates.
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+const ARM_ROW_MIN_WORK: Option<u64> = None;
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+const ARM_COL_MIN_WORK: Option<u64> = None;
+
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+fn arm_split_threshold(m: usize) -> Option<u64> {
+    let threshold = if m == 1 {
+        ARM_COL_MIN_WORK
+    } else {
+        ARM_ROW_MIN_WORK
+    };
+    threshold.filter(|_| rayon::current_thread_index().is_none())
+}
+
+/// `matmul_bt` through stock `gemm` 0.18.2 (ADR-099 F1). Inside the call it makes at most one packing
+/// buffer and one small table, and each thread keeps one buffer, which ADR-099 admits. It runs on the calling thread: `gemm`'s
+/// parallel path allocates once more per worker, which it does not.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(
+        all(target_arch = "aarch64", feature = "aarch64-gemm"),
+        all(target_arch = "x86_64", feature = "x86-gemm")
+    )
+))]
 fn matmul_bt_gemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     if m == 0 || n == 0 {
         return;
@@ -337,6 +344,8 @@ fn matmul_bt_gemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
         c[..m * n].fill(0.0);
         return;
     }
+    #[cfg(test)]
+    tests::GEMM_CALLS.set(tests::GEMM_CALLS.get() + 1);
     // SAFETY: `matmul_bt` validated that a holds m*k, b holds n*k and c holds m*n elements,
     // with no overflow. C is m x n row-major (column stride 1, row stride n), A is m x k
     // row-major, and B^T is read from the n x k row-major B (row stride 1, column stride k).
@@ -368,12 +377,18 @@ fn matmul_bt_gemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
 
 /// Multiply-add count (m*n*k) at and above which `matmul_bt` splits its rows across the
 /// rayon pool on x86_64: twice the smallest shape measured to gain from the split
-/// (16 x 1024 x 3584). Only rows are split, and only on x86_64; other targets are unmeasured.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+/// (16 x 1024 x 3584). Used on AArch64 only as a test input.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", all(target_arch = "aarch64", test))
+))]
 const ROW_THREAD_MIN_WORK: u64 = 117_440_512;
 
-/// Smallest row chunk worth handing to another thread; shorter chunks lose to the split's cost.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+/// The measured x86 row floor also sets the granularity in the AArch64 trials.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const ROW_THREAD_MIN_CHUNK: usize = 16;
 
 /// Rows per chunk when `matmul_bt` should split across `threads`, else `None`.
@@ -381,8 +396,11 @@ const ROW_THREAD_MIN_CHUNK: usize = 16;
 /// `None` for fewer than two threads, fewer than 32 rows, an empty shared or output
 /// dimension, work (m*n*k) below `min_work`, or when the chunk would cover every row. A chunk
 /// is a multiple of TILE_I rows, so every row stays on the kernel the unsplit call picks
-/// for it (the tiled kernel takes whole TILE_I row tiles, the direct kernel the remainder).
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+/// for it, including the platform-specific handling of a partial final tile.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn row_chunk_len(m: usize, k: usize, n: usize, threads: usize, min_work: u64) -> Option<usize> {
     if threads < 2 || m < 32 || k == 0 || n == 0 {
         return None;
@@ -399,13 +417,18 @@ fn row_chunk_len(m: usize, k: usize, n: usize, threads: usize, min_work: u64) ->
 /// Multiply-add count (n*k) at and above which a single-row `matmul_bt` splits its output
 /// columns across the rayon pool on x86_64: twice the smallest shape measured to gain from the
 /// split at 2, 4 and 8 threads (1 x 1024 x 256, split/serial 0.89 / 0.77 / 0.73 with B read
-/// from DRAM, 8-vCPU AMD EPYC Zen 4; 1 x 1024 x 128 lost at every width). Only x86_64 splits.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+/// from DRAM, 8-vCPU AMD EPYC Zen 4; 1 x 1024 x 128 lost at every width).
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", all(target_arch = "aarch64", test))
+))]
 const COL_THREAD_MIN_WORK: u64 = 524_288;
 
-/// Column chunks are whole multiples of this many outputs, one 64-byte cache line of f32, so
-/// no two threads write the same line of C.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+/// A 16-column step keeps adjacent chunks on separate 64-byte lines when C is aligned.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const COL_THREAD_MIN_CHUNK: usize = 16;
 
 /// Columns per chunk when a single-row `matmul_bt` should split its output columns across
@@ -417,7 +440,10 @@ const COL_THREAD_MIN_CHUNK: usize = 16;
 /// tasks on the pool than it has threads; this includes a call made inside
 /// `ThreadPool::install`), for fewer than two threads, an empty shared or output dimension,
 /// work (n*k) below `min_work`, or when the chunk would cover every column.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn col_chunk_len(
     m: usize,
     k: usize,
@@ -441,7 +467,7 @@ fn col_chunk_len(
 ///
 /// Decided once for the whole product: a row chunk that recomputed this from its own,
 /// smaller, m would send rows to the direct kernel that the unsplit call gives to the tiled one.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(not(target_os = "macos"))]
 fn tiled_applies(m: usize, k: usize, n: usize) -> bool {
     // Use cache-blocked (tiled) path for large matrices where blocking pays off.
     // Two conditions must be met:
@@ -454,8 +480,11 @@ fn tiled_applies(m: usize, k: usize, n: usize) -> bool {
     total_work >= 1024 * 1024 && k >= super::tiled::TILE_K
 }
 
-/// How `matmul_bt_x86` ran a product.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+/// How `matmul_bt_split` ran a product.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Split {
     Serial,
@@ -465,52 +494,84 @@ enum Split {
     Columns(usize),
 }
 
-/// x86_64 `matmul_bt`: the serial kernels over the whole product, over row chunks run in
-/// parallel when `row_chunk_len` says the product is large enough, or, for a single row, over
-/// column chunks run in parallel when `col_chunk_len` says so. Each output row is computed
-/// from its own A row and B alone, and row chunks start on TILE_I boundaries, so a row split
-/// is bit-identical to the serial call; see `matmul_bt_x86_columns` for the column split.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
-#[allow(clippy::too_many_arguments)]
-fn matmul_bt_x86(
+/// Products `matmul_bt` has run as parallel row chunks since the process started, by whether
+/// the caller was itself a task on a Rayon pool.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowSplitCounts {
+    pub outside: usize,
+    pub in_worker: usize,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+static ROW_SPLITS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// Counts for the whole process, because the caller of a split is often a pool thread. Zero on
+/// macOS, where `matmul_bt` never splits.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn matmul_bt_row_splits() -> RowSplitCounts {
+    let read = |slot: usize| ROW_SPLITS[slot].load(std::sync::atomic::Ordering::Relaxed);
+    RowSplitCounts {
+        outside: read(0),
+        in_worker: read(1),
+    }
+}
+
+/// Only split output dimensions. Each row group starts on a TILE_I boundary and
+/// inherits the whole product's kernel, preserving every dot product's reduction order.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn matmul_bt_split(
     a: &[f32],
     b: &[f32],
     c: &mut [f32],
     m: usize,
     k: usize,
     n: usize,
-    min_work: u64,
-    col_min_work: u64,
+    threshold: Option<u64>,
 ) -> Split {
     use rayon::prelude::*;
 
     let tiled = tiled_applies(m, k, n);
+    let Some(min_work) = threshold else {
+        matmul_bt_rows(a, b, c, m, k, n, tiled);
+        return Split::Serial;
+    };
     let threads = rayon::current_num_threads();
+    let in_worker = rayon::current_thread_index().is_some();
     if let Some(rows) = row_chunk_len(m, k, n, threads, min_work) {
+        #[cfg(any(test, feature = "test-utils"))]
+        ROW_SPLITS[usize::from(in_worker)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         c[..m * n]
             .par_chunks_mut(rows * n)
             .zip(a[..m * k].par_chunks(rows * k))
             .for_each(|(c_chunk, a_chunk)| {
-                matmul_bt_x86_rows(a_chunk, b, c_chunk, c_chunk.len() / n, k, n, tiled);
+                matmul_bt_rows(a_chunk, b, c_chunk, c_chunk.len() / n, k, n, tiled);
             });
         return Split::Rows(rows);
     }
-    let in_worker = rayon::current_thread_index().is_some();
-    if let Some(cols) = col_chunk_len(m, k, n, threads, in_worker, col_min_work) {
-        matmul_bt_x86_columns(a, b, c, k, n, cols, tiled);
+    if let Some(cols) = col_chunk_len(m, k, n, threads, in_worker, min_work) {
+        matmul_bt_columns(a, b, c, k, n, cols, tiled);
         return Split::Columns(cols);
     }
-    matmul_bt_x86_rows(a, b, c, m, k, n, tiled);
+    matmul_bt_rows(a, b, c, m, k, n, tiled);
     Split::Serial
 }
 
 /// A single row's `matmul_bt` over column chunks of `cols` outputs, run across the rayon pool.
 ///
-/// Each output column is computed from the A row and its own B row alone, and a single row is
-/// never a whole TILE_I tile, so every chunk runs the same direct kernel the unsplit call runs
-/// on the same columns: the result is bit-identical to the serial call.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
-fn matmul_bt_x86_columns(
+/// Each column reads its own B row. Preserve the full product's kernel choice:
+/// on AArch64 even one row can take the tiled path.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn matmul_bt_columns(
     a: &[f32],
     b: &[f32],
     c: &mut [f32],
@@ -525,21 +586,30 @@ fn matmul_bt_x86_columns(
         .par_chunks_mut(cols)
         .zip(b[..n * k].par_chunks(cols * k))
         .for_each(|(c_chunk, b_chunk)| {
-            matmul_bt_x86_rows(&a[..k], b_chunk, c_chunk, 1, k, c_chunk.len(), tiled);
+            matmul_bt_rows(&a[..k], b_chunk, c_chunk, 1, k, c_chunk.len(), tiled);
         });
+}
+
+// AArch64 vectorizes partial tiles too. Splitting off the last one as direct
+// rows would change the order of accumulation on those rows.
+#[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64")))]
+fn matmul_bt_rows(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, tiled: bool) {
+    if tiled {
+        matmul_bt_tiled(a, b, c, m, k, n);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd_config().neon_enabled {
+        // SAFETY: NEON was detected and the validated row and column slices cover this product.
+        unsafe { matmul_neon(a, b, c, m, k, n) };
+        return;
+    }
+    matmul_bt_scalar(a, b, c, m, k, n);
 }
 
 /// Serial x86_64 `matmul_bt` over `m` rows; `tiled` is `tiled_applies` for the whole product.
 #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
-fn matmul_bt_x86_rows(
-    a: &[f32],
-    b: &[f32],
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    tiled: bool,
-) {
+fn matmul_bt_rows(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, tiled: bool) {
     // The tiled AVX2 kernel computes a full TILE_I x TILE_J tile with SIMD only when
     // its K-tile has at least 16 elements; every other tile, including every partial
     // TILE_I row tile, runs a scalar loop (the whole tiled call is scalar when
@@ -683,6 +753,36 @@ fn matmul_bt_scalar_m1(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) 
 mod tests {
     use super::*;
 
+    std::thread_local! {
+        pub(super) static GEMM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn gemm_only_for_enabled_nonempty_multi_row_products() {
+        let enabled = cfg!(all(
+            not(target_os = "macos"),
+            any(
+                all(target_arch = "aarch64", feature = "aarch64-gemm"),
+                all(target_arch = "x86_64", feature = "x86-gemm")
+            )
+        ));
+        for (m, k, n) in [
+            (0, 3, 2),
+            (2, 3, 0),
+            (2, 0, 3),
+            (1, 37, 19),
+            (2, 37, 19),
+            (32, 128, 256),
+        ] {
+            let mut c = vec![f32::NAN; m * n + 1];
+            GEMM_CALLS.set(0);
+            matmul_bt(&vec![1.0; m * k], &vec![1.0; n * k], &mut c, m, k, n);
+            let expected = usize::from(enabled && m > 1 && k > 0 && n > 0);
+            assert_eq!(GEMM_CALLS.get(), expected, "m={m} k={k} n={n}");
+            assert!(c[..m * n].iter().all(|&x| x == k as f32));
+        }
+    }
+
     // --- release-active bounds guards (#368) ---
 
     /// A too-short `b` must panic in both debug AND release builds (release-active assert).
@@ -808,6 +908,39 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_arch = "x86_64", target_arch = "aarch64"))]
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("rayon pool")
+            .install(f)
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn serial(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+        let mut c = vec![0.0f32; m * n];
+        #[cfg(target_arch = "aarch64")]
+        if tiled_applies(m, k, n) {
+            // Compare even the partial tiles directly with the original unsplit kernel.
+            matmul_bt_tiled(a, b, &mut c, m, k, n);
+            return c;
+        }
+        matmul_bt_rows(a, b, &mut c, m, k, n, tiled_applies(m, k, n));
+        c
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn lcg_vec(len: usize, seed: u32) -> Vec<f32> {
         let mut state = seed;
@@ -849,10 +982,6 @@ mod tests {
                     ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
                 })
                 .collect()
-        }
-
-        fn bits(v: &[f32]) -> Vec<u32> {
-            v.iter().map(|x| x.to_bits()).collect()
         }
 
         #[test]
@@ -951,10 +1080,6 @@ mod tests {
     mod small_m_dispatch {
         use super::*;
 
-        fn bits(v: &[f32]) -> Vec<u32> {
-            v.iter().map(|x| x.to_bits()).collect()
-        }
-
         /// m=1 with n*k >= 1M: the whole call must equal column chunks that are each below
         /// the tiled threshold (direct kernel). The direct kernels compute every output
         /// column from its own A row and B row only, so the two are bit-identical.
@@ -1031,29 +1156,22 @@ mod tests {
         }
     }
 
-    // --- x86_64: row-split dispatch ---
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    #[test]
+    fn arm_splits_wait_for_linux_measurements() {
+        assert_eq!(rayon::current_thread_index(), None);
+        assert_eq!(arm_split_threshold(1), None);
+        assert_eq!(arm_split_threshold(32), None);
+    }
 
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    // --- row-split dispatch ---
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     mod row_threads {
         use super::*;
-
-        fn bits(v: &[f32]) -> Vec<u32> {
-            v.iter().map(|x| x.to_bits()).collect()
-        }
-
-        fn serial(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-            let mut c = vec![0.0f32; m * n];
-            matmul_bt_x86_rows(a, b, &mut c, m, k, n, tiled_applies(m, k, n));
-            c
-        }
-
-        fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .expect("rayon pool")
-                .install(f)
-        }
 
         /// The split result and how the dispatcher reports having run it.
         fn threaded(
@@ -1066,7 +1184,7 @@ mod tests {
         ) -> (Vec<f32>, Split) {
             in_pool(4, || {
                 let mut c = vec![0.0f32; m * n];
-                let used = matmul_bt_x86(a, b, &mut c, m, k, n, min_work, COL_THREAD_MIN_WORK);
+                let used = matmul_bt_split(a, b, &mut c, m, k, n, Some(min_work));
                 (c, used)
             })
         }
@@ -1153,6 +1271,7 @@ mod tests {
         fn threaded_matches_serial_bit_for_bit_when_tiled_kernel_applies() {
             for (m, k, n) in [
                 (33usize, 512usize, 64usize),
+                (35, 263, 129),
                 (36, 256, 128),
                 (37, 256, 128),
                 (64, 256, 64),
@@ -1195,11 +1314,34 @@ mod tests {
 
             let (got, used) = in_pool(1, || {
                 let mut c = vec![0.0f32; m * n];
-                let used = matmul_bt_x86(&a, &b, &mut c, m, k, n, 0, COL_THREAD_MIN_WORK);
+                let used = matmul_bt_split(&a, &b, &mut c, m, k, n, Some(0));
                 (c, used)
             });
             assert_eq!(used, Split::Serial, "one thread");
             assert_eq!(bits(&got), bits(&want));
+        }
+
+        /// Other tests split at the same time, so the counts can only be bounded from below.
+        #[test]
+        fn row_splits_are_counted_by_where_the_caller_runs() {
+            let (m, k, n) = (64usize, 64usize, 8usize);
+            let a = lcg_vec(m * k, 0x3A11);
+            let b = lcg_vec(n * k, 0x3B22);
+
+            let before = matmul_bt_row_splits();
+            let (_, used) = threaded(&a, &b, m, k, n, 0);
+            assert_eq!(used, Split::Rows(16));
+            let inside = matmul_bt_row_splits();
+            assert!(inside.in_worker > before.in_worker);
+
+            // The global pool, called from a thread that is not one of its workers.
+            assert_eq!(rayon::current_thread_index(), None);
+            if rayon::current_num_threads() > 1 {
+                let mut c = vec![0.0f32; m * n];
+                let used = matmul_bt_split(&a, &b, &mut c, m, k, n, Some(0));
+                assert!(matches!(used, Split::Rows(_)));
+                assert!(matmul_bt_row_splits().outside > inside.outside);
+            }
         }
 
         #[test]
@@ -1217,30 +1359,15 @@ mod tests {
         }
     }
 
-    // --- x86_64: single-row column-split dispatch ---
+    // --- single-row column-split dispatch ---
 
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     mod column_threads {
         use super::*;
         use rayon::prelude::*;
-
-        fn bits(v: &[f32]) -> Vec<u32> {
-            v.iter().map(|x| x.to_bits()).collect()
-        }
-
-        fn serial(a: &[f32], b: &[f32], k: usize, n: usize) -> Vec<f32> {
-            let mut c = vec![0.0f32; n];
-            matmul_bt_x86_rows(a, b, &mut c, 1, k, n, tiled_applies(1, k, n));
-            c
-        }
-
-        fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .expect("rayon pool")
-                .install(f)
-        }
 
         /// The dispatcher called on this test thread, which is not a rayon worker, so the
         /// global pool's width decides the split.
@@ -1253,7 +1380,7 @@ mod tests {
         ) -> (Vec<f32>, Split) {
             assert_eq!(rayon::current_thread_index(), None);
             let mut c = vec![0.0f32; n];
-            let used = matmul_bt_x86(a, b, &mut c, 1, k, n, ROW_THREAD_MIN_WORK, col_min_work);
+            let used = matmul_bt_split(a, b, &mut c, 1, k, n, Some(col_min_work));
             (c, used)
         }
 
@@ -1316,6 +1443,7 @@ mod tests {
                 (256, 1003, 16),
                 (1031, 333, 48),
                 (1024, 2049, 528),
+                (1027, 1025, 256),
             ];
             assert!(
                 cases
@@ -1328,12 +1456,12 @@ mod tests {
                 let b = lcg_vec(n * k, 0x3B22 + n as u32);
                 let got = in_pool(4, || {
                     let mut c = vec![0.0f32; n];
-                    matmul_bt_x86_columns(&a, &b, &mut c, k, n, cols, tiled_applies(1, k, n));
+                    matmul_bt_columns(&a, &b, &mut c, k, n, cols, tiled_applies(1, k, n));
                     c
                 });
                 assert_eq!(
                     bits(&got),
-                    bits(&serial(&a, &b, k, n)),
+                    bits(&serial(&a, &b, 1, k, n)),
                     "k={k} n={n} cols={cols}"
                 );
             }
@@ -1346,7 +1474,7 @@ mod tests {
             let b = lcg_vec(n * k, 0x3D44);
             let got = in_pool(4, || {
                 let mut c = vec![0.0f32; n];
-                matmul_bt_x86_columns(&a, &b, &mut c, k, n, 16, tiled_applies(1, k, n));
+                matmul_bt_columns(&a, &b, &mut c, k, n, 16, tiled_applies(1, k, n));
                 c
             });
             let mut want = vec![0.0f32; n];
@@ -1371,7 +1499,7 @@ mod tests {
                 if rayon::current_num_threads() >= 2 {
                     assert!(matches!(used, Split::Columns(_)), "k={k} n={n}: {used:?}");
                 }
-                assert_eq!(bits(&got), bits(&serial(&a, &b, k, n)), "k={k} n={n}");
+                assert_eq!(bits(&got), bits(&serial(&a, &b, 1, k, n)), "k={k} n={n}");
             }
         }
 
@@ -1384,7 +1512,7 @@ mod tests {
                 let b = lcg_vec(n * k, 0x4B22 + n as u32);
                 let (got, used) = dispatch(&a, &b, k, n, COL_THREAD_MIN_WORK);
                 assert_eq!(used, Split::Serial, "k={k} n={n}");
-                assert_eq!(bits(&got), bits(&serial(&a, &b, k, n)), "k={k} n={n}");
+                assert_eq!(bits(&got), bits(&serial(&a, &b, 1, k, n)), "k={k} n={n}");
             }
         }
 
@@ -1395,11 +1523,11 @@ mod tests {
             let (k, n) = (256usize, 1003usize);
             let a = lcg_vec(k, 0x4C33);
             let b = lcg_vec(n * k, 0x4D44);
-            let want = bits(&serial(&a, &b, k, n));
+            let want = bits(&serial(&a, &b, 1, k, n));
 
             let (got, used) = in_pool(4, || {
                 let mut c = vec![0.0f32; n];
-                let used = matmul_bt_x86(&a, &b, &mut c, 1, k, n, ROW_THREAD_MIN_WORK, 0);
+                let used = matmul_bt_split(&a, &b, &mut c, 1, k, n, Some(0));
                 (c, used)
             });
             assert_eq!(used, Split::Serial, "under install");
@@ -1410,7 +1538,7 @@ mod tests {
                     .into_par_iter()
                     .map(|_| {
                         let mut c = vec![0.0f32; n];
-                        let used = matmul_bt_x86(&a, &b, &mut c, 1, k, n, ROW_THREAD_MIN_WORK, 0);
+                        let used = matmul_bt_split(&a, &b, &mut c, 1, k, n, Some(0));
                         (c, used)
                     })
                     .collect()
