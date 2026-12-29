@@ -173,7 +173,7 @@ impl MetalQwen35State {
         let history_only = output == ChunkOutput::Prefix
             && capture.is_none()
             && chunked_enabled
-            && super::prefix_cache::capture::compatible(self)
+            && super::prefix_cache::capture::prefix_compatible(self)
             && n == lattice_arch::qwen35_config::GDN_MAX_PREFILL
             && cfg.num_hidden_layers == 24
             && cfg.vocab_size == 248_320

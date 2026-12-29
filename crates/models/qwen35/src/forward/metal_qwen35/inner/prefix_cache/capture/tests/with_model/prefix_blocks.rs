@@ -67,7 +67,8 @@ fn begin(s: &mut MetalQwen35State, tok: &BpeTokenizer, ids: &[u32], start: usize
         prime(s, tok, ids, true, start);
         restore(s, tok, ids, start);
     }
-    assert!(compatible(s));
+    assert!(prefix_compatible(s));
+    assert_eq!(compatible(s), s.engine.quant_format == QuantFormat::Q4_0);
     s.reset_path_proof_counters();
 }
 
@@ -75,7 +76,7 @@ fn begin(s: &mut MetalQwen35State, tok: &BpeTokenizer, ids: &[u32], start: usize
 // overwrite a bad row or hide it in the final output.
 fn blocks(s: &mut MetalQwen35State, tok: &BpeTokenizer, start: usize, count: usize) {
     let ids = prompt(tok, count * 512 + 3, 0, start);
-    let mut other = s.engine.new_session(WINDOW).unwrap();
+    let mut other = s.engine.new_session(s.max_context()).unwrap();
     begin(s, tok, &ids, start);
     swap(&mut s.session, &mut other);
     begin(s, tok, &ids, start);
@@ -112,7 +113,7 @@ fn segment(
 ) {
     let ids = prompt(tok, left, right, start);
     let at = start + left;
-    let mut reference = s.engine.new_session(WINDOW).unwrap();
+    let mut reference = s.engine.new_session(s.max_context()).unwrap();
     begin(s, tok, &ids, start);
     // Same block boundaries and kernels as before the change, including a
     // singleton final block, which is not a one-token forward_step.
@@ -125,12 +126,14 @@ fn segment(
             .unwrap();
     }
     let cut = s.snapshot_gdn_states_checked().unwrap();
-    if right > 0 {
+    for (i, chunk) in ids[at..].chunks(512).enumerate() {
+        let pos = at + i * 512;
+        let last = pos + chunk.len() == ids.len();
         expected = s
-            .forward_prefill_batched_chunk(&ids[at..], at, false, true, false)
+            .forward_prefill_batched_chunk(chunk, pos, false, last, false)
             .unwrap();
     }
-    let chunks = left.div_ceil(512) as u64 + u64::from(right > 0);
+    let chunks = (left.div_ceil(512) + right.div_ceil(512)) as u64;
     counts(s, chunks, 0);
     swap(&mut s.session, &mut reference);
     begin(s, tok, &ids, start);
@@ -139,6 +142,9 @@ fn segment(
         .unwrap();
     counts(s, chunks, skips);
     assert_eq!(saved.len, at);
+    if s.engine.quant_format == QuantFormat::Q8_0 {
+        assert!(matches!(&saved.snapshot, Snapshot::Host(_)));
+    }
     compare_snapshot(&cut, &saved.snapshot);
     assert_state(s, &reference, ids.len());
     logits(&expected, &actual);
@@ -199,6 +205,9 @@ fn controls(s: &mut MetalQwen35State, ids: &[u32]) {
     counts(s, 2, 0);
 
     s.reset_state();
+    if !s.has_mtp() {
+        return;
+    }
     s.session.mtp_active = true;
     let raw = s.try_forward_prefill(ids).unwrap();
     let rows = std::mem::take(&mut s.session.mtp_prefill_hidden);
@@ -287,6 +296,39 @@ fn failures(s: &mut MetalQwen35State, tok: &BpeTokenizer, site: &'static str) {
     eprintln!("PREFIX_FAILURE site={site} recovered=2");
 }
 
+fn kv_f16() -> bool {
+    match std::env::var("LATTICE_KV_F16").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => panic!("set LATTICE_KV_F16=0 or 1"),
+    }
+}
+
+fn check_blocks(s: &mut MetalQwen35State, tok: &BpeTokenizer, f16: bool) {
+    assert_eq!(s.use_kv_f16, f16);
+    assert_eq!(s.session.max_prefill, 512);
+    s.path_proof_enabled = true;
+    eprintln!("PREFIX_ENV f16={f16} matrix={}", s.engine.prefill_matrix);
+    blocks(s, tok, 0, 19);
+    blocks(s, tok, START, 2);
+    for (left, skips) in [
+        (64, 0),
+        (74, 0),
+        (511, 0),
+        (512, 0),
+        (513, 1),
+        (1023, 1),
+        (1024, 1),
+        (1025, 2),
+        (10_000, 19),
+    ] {
+        segment(s, tok, 0, left, 0, skips);
+    }
+    segment(s, tok, 0, 9996, 4, 19);
+    segment(s, tok, START, 1025, 4, 2);
+    controls(s, &prompt(tok, 513, 0, 0));
+}
+
 #[test]
 #[ignore = "0.8B Q4 with MTP weights and Metal"]
 fn only_nonterminal_prefix_blocks_can_end_after_kv() {
@@ -301,34 +343,10 @@ fn only_nonterminal_prefix_blocks_can_end_after_kv() {
         .with_max_seq_len(WINDOW);
     let mut cfg = Qwen35Config::from_model_dir(&dir).unwrap();
     let mut s = MetalQwen35State::from_q4_dir(&dir, &path, &cfg, WINDOW).unwrap();
-    let f16 = match std::env::var("LATTICE_KV_F16").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => panic!("set LATTICE_KV_F16=0 or 1"),
-    };
-    assert_eq!(s.use_kv_f16, f16);
+    assert_eq!(s.engine.quant_format, QuantFormat::Q4_0);
     assert!(s.has_mtp());
-    assert_eq!(s.session.max_prefill, 512);
-    s.path_proof_enabled = true;
-    eprintln!("PREFIX_ENV f16={f16} matrix={}", s.engine.prefill_matrix);
-    blocks(&mut s, &tok, 0, 19);
-    blocks(&mut s, &tok, START, 2);
-    for (left, skips) in [
-        (64, 0),
-        (74, 0),
-        (511, 0),
-        (512, 0),
-        (513, 1),
-        (1023, 1),
-        (1024, 1),
-        (1025, 2),
-        (10_000, 19),
-    ] {
-        segment(&mut s, &tok, 0, left, 0, skips);
-    }
-    segment(&mut s, &tok, 0, 9996, 4, 19);
-    segment(&mut s, &tok, START, 1025, 4, 2);
-    controls(&mut s, &prompt(&tok, 513, 0, 0));
+    let f16 = kv_f16();
+    check_blocks(&mut s, &tok, f16);
     failures(&mut s, &tok, "prefill.mtp");
     drop(s);
 
@@ -338,5 +356,29 @@ fn only_nonterminal_prefix_blocks_can_end_after_kv() {
     assert_eq!(s.use_kv_f16, f16);
     s.path_proof_enabled = true;
     segment(&mut s, &tok, START, 1024, 4, 1);
+    failures(&mut s, &tok, "prefill.intermediate");
+}
+
+#[test]
+#[ignore = "original 0.8B checkpoint and Metal"]
+fn q8_prefix_blocks_end_after_kv_and_restored_turns_stay_split() {
+    use crate::model::qwen35::Qwen35Model;
+
+    const CAPACITY: usize = 16_384;
+    let _gpu = gpu_test_lock();
+    let dir = std::path::PathBuf::from(std::env::var_os("LATTICE_MODEL_DIR").unwrap());
+    let tok = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
+        .unwrap()
+        .with_max_seq_len(CAPACITY);
+    let mut checkpoint = Qwen35Model::stage_for_metal(&dir, None).unwrap();
+    let mut s = MetalQwen35State::from_staged_model(&mut checkpoint, CAPACITY).unwrap();
+    assert_eq!(s.engine.quant_format, QuantFormat::Q8_0);
+    assert!(!s.has_mtp());
+    check_blocks(&mut s, &tok, kv_f16());
+    segment(&mut s, &tok, 0, 10_082, 0, 19);
+    segment(&mut s, &tok, START, 1024, 4, 1);
+    segment(&mut s, &tok, START, 70, 4, 0);
+    segment(&mut s, &tok, START, 512, 513, 1);
+    segment(&mut s, &tok, START, 513, 513, 2);
     failures(&mut s, &tok, "prefill.intermediate");
 }
