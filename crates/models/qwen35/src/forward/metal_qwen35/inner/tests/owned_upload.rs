@@ -661,3 +661,56 @@ fn check_gdn_views(
         assert!(new.in_proj_z.gdn_q8_views(offset, [q, z], k).is_err());
     }
 }
+
+#[test]
+fn staged_f32_head_uses_original_values_before_lookup_rounding() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    }
+    let (config, mut weights) = option_scoring_fixture();
+    let table = weights.embed_tokens.as_f32_mut().unwrap();
+    table[..32].fill(0.0);
+    table[..3].copy_from_slice(&[1.0, 0.003_938, -0.003_938]);
+    let q8 = quantize_row_q8_0(table).unwrap();
+    let q4 = quantize_row_q4_0(table).unwrap();
+    let rounded = table[..32]
+        .iter()
+        .map(|&v| f16_to_f32(f32_to_f16(v)))
+        .collect::<Vec<_>>();
+    assert_eq!(&q8[3..5], &[1, 255]);
+    assert_eq!(&quantize_row_q8_0(&rounded).unwrap()[3..5], &[0, 0]);
+
+    let (mut checkpoint, reads) = held(config, weights);
+    checkpoint.store = CpuWeightStore::F32;
+    let state = MetalQwen35State::from_staged_model(&mut checkpoint, 32).unwrap();
+    let report = checkpoint.weight_load_report();
+    assert_eq!(report.store(), CpuWeightStore::F32);
+    assert_eq!(report.held_as(CpuWeightStore::F32), reads.borrow().len());
+    assert_eq!(read_order(&reads), ["0", "1", "2", "3", "weight"]);
+    assert!(state.engine.embed_tokens.owned_words().is_none());
+    let expected = match state.engine.quant_format {
+        QuantFormat::Q8_0 => q8,
+        QuantFormat::Q4_0 => q4,
+    };
+    assert!(snapshot_shared_bytes(&state.engine.embed_tokens_q8.buffer) == expected);
+    drop(state);
+
+    let (config, mut weights) = option_scoring_fixture();
+    *weights
+        .embed_tokens
+        .as_f32_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap() = f32::NAN;
+    let (mut invalid, _) = held(config, weights);
+    invalid.store = CpuWeightStore::F32;
+    let err = MetalQwen35State::from_staged_model(&mut invalid, 32)
+        .err()
+        .expect("non-finite output weight");
+    assert!(
+        err.starts_with("embed_tokens.q") && err.contains("non-finite"),
+        "{err}"
+    );
+}

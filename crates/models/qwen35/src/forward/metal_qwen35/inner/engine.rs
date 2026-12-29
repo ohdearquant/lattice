@@ -736,31 +736,7 @@ impl MetalQwen35Engine {
                     )
                 }
                 EmbeddingSource::Borrowed(matrix) => {
-                    let lookup = match matrix {
-                        WeightView::F32(values) => {
-                            make_buffer_f16(&device, values, "embed_tokens.f16")
-                        }
-                        WeightView::Bf16(words) => {
-                            let (blocks, tail) = words.as_chunks::<QK8_0>();
-                            if tail.is_empty() {
-                                buffers::bf16_lookup(&device, blocks)?
-                            } else {
-                                // An untied lookup need not fill the output head's quantization blocks.
-                                let halves = words.iter().map(|&v| {
-                                    Ok(buffers::f32_to_f16(
-                                        lattice_weights::half_bits::bf16_bits_to_f32(v),
-                                    )
-                                    .to_ne_bytes())
-                                });
-                                lattice_metal_runtime::upload_bytes(
-                                    &device,
-                                    std::mem::size_of_val(words),
-                                    "embed_tokens.f16",
-                                    halves,
-                                )?
-                            }
-                        }
-                    };
+                    let lookup = buffers::f16_lookup(&device, matrix)?;
                     let embed_tokens =
                         EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?;
                     let head = match own_head {

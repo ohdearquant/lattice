@@ -545,18 +545,40 @@ fn pack_q8_block(b: usize, block: &[f32; QK8_0]) -> Result<[u8; Q8_0_BLOCK_SIZE]
     Ok(bytes)
 }
 
-pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
-    let bytes = std::mem::size_of_val(blocks);
-    let chunks = blocks.iter().map(|block| {
-        let mut out = [0u8; 2 * QK8_0];
-        for (dest, &word) in out.chunks_exact_mut(2).zip(block) {
-            dest.copy_from_slice(
-                &f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(word)).to_ne_bytes(),
-            );
+pub(super) fn f16_lookup(device: &Device, matrix: WeightView<'_>) -> Result<Buffer, String> {
+    fn upload<T: Copy>(
+        device: &Device,
+        values: &[T],
+        widen: impl Fn(T) -> f32,
+    ) -> Result<Buffer, String> {
+        use lattice_metal_runtime::upload_bytes;
+        let bytes = values.len().checked_mul(2).ok_or("lookup size overflow")?;
+        let label = "embed_tokens.f16";
+        let half = |v| f32_to_f16(widen(v)).to_ne_bytes();
+        let (blocks, tail) = values.as_chunks::<QK8_0>();
+        if !tail.is_empty() {
+            // An untied lookup need not fill the head's quantization blocks.
+            return upload_bytes(device, bytes, label, values.iter().map(|&v| Ok(half(v))));
         }
-        Ok(out)
-    });
-    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.f16", chunks)
+        let chunks = blocks.iter().map(|block| {
+            let mut out = [0u8; 2 * QK8_0];
+            for (dest, &v) in out.chunks_exact_mut(2).zip(block) {
+                dest.copy_from_slice(&half(v));
+            }
+            Ok(out)
+        });
+        upload_bytes(device, bytes, label, chunks)
+    }
+    match matrix {
+        WeightView::F32(values) => upload(device, values, std::convert::identity),
+        WeightView::Bf16(words) => {
+            upload(device, words, lattice_weights::half_bits::bf16_bits_to_f32)
+        }
+    }
+}
+
+pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
+    f16_lookup(device, WeightView::Bf16(blocks.as_flattened()))
 }
 
 fn bf16_blocks(
