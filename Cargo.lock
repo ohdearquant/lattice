@@ -1612,7 +1612,6 @@ dependencies = [
  "sha2",
  "simsimd",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "wasm-bindgen",
@@ -2016,7 +2015,6 @@ name = "lattice-simd"
 version = "0.22.0"
 dependencies = [
  "proptest",
- "thiserror 2.0.21",
 ]
 
 [[package]]
