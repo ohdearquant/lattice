@@ -6,12 +6,10 @@
 # and have no actionable remediation today. Never add a vulnerability-severity
 # advisory here — those must be fixed by an upgrade, not silenced.
 #
-# Companion note: `deny.toml` already runs `cargo deny check advisories` as
-# an INFORMATIONAL step inside the existing `cargo-deny` CI job (continue-on-
-# error, so it cannot block merges). This file is for the separate, blocking
-# `cargo-audit` gate — the two run different tools against the same
-# advisory-db and are deliberately independent (cargo-deny stays soft/broad,
-# cargo-audit is the hard vulnerability gate).
+# Companion note: the same workflow runs `cargo deny check advisories`, which
+# also fails on unmaintained and unsound crates and on yanked versions. Its
+# accepted entries are in `deny.toml`, each with a date by which it is read
+# again. `scripts/check-accepted-advisories.py` keeps the two lists equal.
 
 [advisories]
 ignore = [

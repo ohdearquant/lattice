@@ -2,4 +2,3 @@ node_modules/
 target/
 *.node
 native.d.ts
-Cargo.lock
