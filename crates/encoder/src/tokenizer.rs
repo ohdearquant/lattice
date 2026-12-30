@@ -106,7 +106,32 @@ impl Pieces {
     }
 }
 
+pub(super) const TRIE: &str = "the piece trie is not in order or deeper than 255 bytes";
+// For a packed trie, the top 11 bits of a start and 10 of a terminal store one child.
+// The low 21 bits hold the original value, with MASK standing for no piece.
+pub(super) const BITS: u32 = 21;
+pub(super) const CHILD_LOW: u32 = u32::BITS - BITS;
+pub(super) const MASK: u32 = (1 << BITS) - 1;
+
 impl Tokenizer<'_> {
+    fn mask(&self) -> u32 {
+        if self.edge_child.is_empty() && !self.edge_byte.is_empty() {
+            MASK
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn child(&self, i: usize) -> Option<usize> {
+        if self.edge_child.is_empty() {
+            let low = *self.child_start.get(i)? >> BITS;
+            let high = *self.terminal.get(i)? >> BITS;
+            Some((low | (high << CHILD_LOW)) as usize)
+        } else {
+            Some(*self.edge_child.get(i)? as usize)
+        }
+    }
+
     /// Refuses tables that could make a text grow without a limit or a walk run without an end.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if self.pool.split('\0').any(|text| text.len() > MOST_PUT_IN) {
@@ -121,7 +146,7 @@ impl Tokenizer<'_> {
             next = last + 1;
         }
         if !self.trie_is_in_order() {
-            return Err("the piece trie is not in order or deeper than 255 bytes");
+            return Err(TRIE);
         }
         Ok(())
     }
@@ -129,18 +154,23 @@ impl Tokenizer<'_> {
     /// Whether the edges of each node are in the order of their bytes and lead to later nodes, and
     /// no node is more than 255 edges away from the first.
     fn trie_is_in_order(&self) -> bool {
-        let starts = self.child_start;
-        let end = starts.last().map(|&end| end as usize);
-        if !starts.is_sorted() || starts.first() != Some(&0) || end != Some(self.edge_child.len()) {
+        let mask = self.mask();
+        let starts = || self.child_start.iter().map(|v| (v & mask) as usize);
+        if starts().next() != Some(0)
+            || starts().next_back() != Some(self.edge_byte.len())
+            || !starts().is_sorted()
+        {
             return false;
         }
         let mut depths = vec![0_u8; self.terminal.len()];
-        starts.windows(2).enumerate().all(|(node, ends)| {
-            let edges = ends[0] as usize..ends[1] as usize;
+        self.child_start.windows(2).enumerate().all(|(node, ends)| {
+            let mut edges = (ends[0] & mask) as usize..(ends[1] & mask) as usize;
             let below = depths[node].checked_add(1);
             self.edge_byte[edges.clone()].is_sorted_by(|a, b| a < b)
-                && self.edge_child[edges].iter().all(|&child| {
-                    let child = child as usize;
+                && edges.all(|i| {
+                    let Some(child) = self.child(i) else {
+                        return false;
+                    };
                     match (below, depths.get_mut(child)) {
                         (Some(below), Some(depth)) if child > node => {
                             *depth = below.max(*depth);
@@ -242,18 +272,19 @@ impl Tokenizer<'_> {
     }
 
     fn matches(&self, bytes: &[u8]) -> impl Iterator<Item = (usize, u32)> {
+        let mask = self.mask();
         let mut node = 0_usize;
         bytes
             .iter()
             .enumerate()
             .map_while(move |(i, b)| {
-                let lo = *self.child_start.get(node)? as usize;
-                let hi = *self.child_start.get(node + 1)? as usize;
+                let lo = (*self.child_start.get(node)? & mask) as usize;
+                let hi = (*self.child_start.get(node + 1)? & mask) as usize;
                 let at = lo + self.edge_byte.get(lo..hi)?.binary_search(b).ok()?;
-                node = *self.edge_child.get(at)? as usize;
-                Some((i + 1, *self.terminal.get(node)?))
+                node = self.child(at)?;
+                Some((i + 1, *self.terminal.get(node)? & mask))
             })
-            .filter(|&(_, id)| id != u32::MAX)
+            .filter(move |&(_, id)| id != mask)
     }
 
     fn piece(&self, bytes: &[u8]) -> u32 {

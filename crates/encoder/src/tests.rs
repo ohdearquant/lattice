@@ -238,6 +238,85 @@ fn only_the_lanes_allow_the_unsafe_lint() {
 }
 
 #[test]
+fn a_piece_crosses_two_blocks_of_children() {
+    const BLOCK: usize = 1 << 14;
+    let bytes = write_small_model(|parts| {
+        // The path for abb uses edges 0, BLOCK-1 and BLOCK, in that order.
+        let mut starts: Vec<_> = (0..=BLOCK as u32 + 1).collect();
+        starts.extend([BLOCK as u32 + 1; 2]);
+        let mut labels = vec![b'b'; BLOCK + 1];
+        labels[0] = b'a';
+        let mut children = vec![BLOCK as u32 + 1; BLOCK + 1];
+        children[0] = BLOCK as u32 - 1;
+        children[BLOCK - 1] = BLOCK as u32;
+        children[BLOCK] = BLOCK as u32 + 2;
+        let mut terminal = vec![u32::MAX; BLOCK + 3];
+        terminal[BLOCK - 1] = 5;
+        terminal[BLOCK] = 6;
+        terminal[BLOCK + 2] = 7;
+        let t = &mut parts.tokenizer;
+        t.child_start = starts.leak();
+        t.edge_byte = labels.leak();
+        t.edge_child = children.leak();
+        t.terminal = terminal.leak();
+    })
+    .unwrap();
+    let encoder = Encoder::open(file(&bytes)).unwrap();
+    assert_eq!(encoder.edge_child.capacity(), 0);
+    assert_eq!(
+        encoder.tokenizer().tokenize("abb", 10).unwrap().ids,
+        [0, 3, 7, 2]
+    );
+}
+
+#[test]
+fn a_shared_child_can_require_separate_storage() {
+    let bytes = write_small_model(|parts| {
+        let t = &mut parts.tokenizer;
+        t.child_start = &[0, 3, 3];
+        t.edge_byte = b"abc";
+        t.edge_child = &[1, 1, 1];
+        t.terminal = &[u32::MAX, 5];
+    })
+    .unwrap();
+    let open = Encoder::open(file(&bytes));
+    assert!(open.is_ok());
+    let encoder = open.unwrap();
+    assert_eq!(encoder.edge_child, [1, 1, 1]);
+    assert_eq!(
+        encoder.tokenizer().tokenize("cab", 10).unwrap().ids,
+        [0, 3, 5, 5, 5, 2]
+    );
+}
+
+#[test]
+fn bad_indices_stop_in_their_own_block() {
+    let good = small_model();
+    let size = |i: usize| u32::from_le_bytes(good[8 + 4 * i..][..4].try_into().unwrap());
+    let (edges, nodes, pieces) = (size(7), size(10), size(11));
+    let starts = 80 + (size(5) + size(6) + edges + 4 * size(8) + 12 * size(9)) as usize;
+    let children = starts + 4 * (nodes as usize + 1);
+    let ids = children + 4 * edges as usize;
+    let after = ids + 4 * nodes as usize;
+    let missing = "a piece has no word row";
+    for (at, bad, stop, reason) in [
+        (starts, edges + 1, children, TRIE),
+        (children, nodes, ids, TRIE),
+        (ids, pieces, after, missing),
+        (starts, 1 << 21, children, TRIE),
+        (children, (1 << 21) | 1, ids, TRIE),
+        (ids, (1 << 21) | 5, after, missing),
+    ] {
+        let mut bytes = good.clone();
+        bytes[at..at + 4].copy_from_slice(&bad.to_le_bytes());
+        let mut read = 0;
+        let result = Encoder::read_file(file(&bytes), None, |chunk| read += chunk.len());
+        assert!(matches!(result, Err(Error::File(what)) if what == reason));
+        assert_eq!(read, stop, "at {at}");
+    }
+}
+
+#[test]
 fn a_model_file_has_the_recorded_bytes() {
     // Recorded once. Every machine has to write these bytes.
     let bytes = small_model().into_iter().map(u32::from);
