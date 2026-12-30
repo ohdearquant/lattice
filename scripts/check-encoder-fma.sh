@@ -15,16 +15,18 @@ for units in 1 16; do
     rustc --edition 2024 --target x86_64-unknown-linux-gnu --crate-name lattice_encoder \
         --crate-type rlib -C opt-level=3 -C codegen-units=$units --emit asm \
         --out-dir "$tmp/$units" "$source"
-    cat "$tmp/$units"/*.s | awk -v units="$units" '
-        /^_(ZN|R)/ { name = $1 }
+    awk -v units="$units" '
+        # A symbol owns the lines from its label to its .size line.
+        FNR == 1 || $1 == ".size" { name = "" }
+        /^[A-Za-z_$][^ \t:]*:/ { name = $1; sub(/:.*/, "", name); sub(/\.llvm\.[0-9]+$/, "", name) }
         /fmaf/ {
-            if (name ~ /5lanes7forward(17h[0-9a-f]+E)?(\.llvm\.[0-9]+)?:$/) other++
-            else { print "C library fused multiply-add in " name; bad = 1 }
+            if (name ~ /^_[RZ]N.*15lattice_encoder5lanes7forward(17h[0-9a-f]+E)?$/) other++
+            else { print "C library fused multiply-add in " (name ? name : "unknown code: " $0); bad = 1 }
         }
-        /vfmadd/ && name ~ /5lanes7forward5fused/ { fused++ }
+        $1 ~ /^vfmadd/ && name ~ /^_[RZ]N.*15lattice_encoder5lanes7forward5fused(17h[0-9a-f]+E)?$/ { fused++ }
         END {
             if (!other || !fused) { print "The two forward passes were not found"; bad = 1 }
             if (!bad) print "Encoder with AVX2 and FMA, " units " codegen units: " fused " fused instructions, no library calls"
             exit bad
-        }'
+        }' "$tmp/$units"/*.s
 done
