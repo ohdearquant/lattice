@@ -1,8 +1,9 @@
 ---
 id: GEN0001
 title: Token sampling
-status: proposed
+status: accepted
 date: 2026-12-28
+accepted: 2026-12-29
 depends_on: []
 amends: []
 supersedes: []
