@@ -118,7 +118,10 @@ fn token_id_field(store: Option<CpuWeightStore>, ids: &[u32]) -> String {
     for id in ids {
         hash.update(id.to_le_bytes());
     }
-    format!(r#","token_ids_sha256":"{:x}""#, hash.finalize())
+    format!(
+        r#","token_ids_sha256":"{}""#,
+        lattice_inference_core::hex_lower(&hash.finalize())
+    )
 }
 
 fn parse_reasoning_budget(args: &[String]) -> Option<usize> {
@@ -1211,7 +1214,9 @@ mod tests {
     fn explicit_stores_report_actual_counts_and_little_endian_ids() {
         let report = "cpu weight store bf16: 3 BF16 held as f32, 7 BF16 held as bf16";
         let ids = [1, 258, 0x89ab_cdef];
-        let expected = Sha256::digest([1u8, 0, 0, 0, 2, 1, 0, 0, 0xef, 0xcd, 0xab, 0x89]);
+        let expected = lattice_inference_core::hex_lower(&Sha256::digest([
+            1u8, 0, 0, 0, 2, 1, 0, 0, 0xef, 0xcd, 0xab, 0x89,
+        ]));
         assert_eq!(loaded_message(42, None, &report), "Model loaded in 42ms");
         assert!(token_id_field(None, &ids).is_empty());
         for store in [CpuWeightStore::F32, CpuWeightStore::Bf16] {
@@ -1221,7 +1226,7 @@ mod tests {
             );
             assert_eq!(
                 token_id_field(Some(store), &ids),
-                format!(r#","token_ids_sha256":"{expected:x}""#)
+                format!(r#","token_ids_sha256":"{expected}""#)
             );
         }
     }

@@ -219,7 +219,7 @@ fn terminal_cls_matches_full_packed_rows_bitwise() {
     bytes.push(b'\n');
     assert_eq!(bytes.len(), 51_342);
     assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
+        lattice_inference_core::hex_lower(&Sha256::digest(bytes)),
         "5c68b171a863986704898a9e5fc9e79cae2488bcbe674a49cb7bc86530b0a8dc"
     );
     for (_, _, prefix, texts) in groups {

@@ -1,18 +1,17 @@
 //! Errors returned by prepared quantized-tier operations.
 
 use crate::QuantizationTier;
+use std::fmt;
 
 /// **Unstable**: error returned by a prepared quantized-tier operation.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SimdError {
     /// Internal logic error (count mismatch, unexpected state).
-    #[error("internal error: {0}")]
     Internal(String),
 
     /// A prepared SIMD operation received data at a different quantization tier.
     /// See [`docs/simd.md`](../docs/simd.md#prepared-queries-and-tier-matching) for recovery and failure semantics.
-    #[error("tier mismatch in {op}: expected {expected:?}, got {actual:?}")]
     TierMismatch {
         /// Name of the operation where the mismatch was detected.
         op: &'static str,
@@ -24,7 +23,6 @@ pub enum SimdError {
 
     /// A prepared SIMD operation received a query and stored data of the same tier with
     /// different dimension counts.
-    #[error("dimension mismatch in {op}: expected {expected}, got {actual}")]
     DimensionMismatch {
         /// Name of the operation where the mismatch was detected.
         op: &'static str,
@@ -36,9 +34,6 @@ pub enum SimdError {
 
     /// A prepared SIMD operation received a packed vector whose buffer is shorter than its
     /// dimension count requires.
-    #[error(
-        "packed length mismatch in {op}: {dims} dimensions need {required_bytes} bytes, got {actual_bytes}"
-    )]
     PackedLengthMismatch {
         /// Name of the operation where the mismatch was detected.
         op: &'static str,
@@ -49,6 +44,41 @@ pub enum SimdError {
         /// Bytes actually present in the buffer.
         actual_bytes: usize,
     },
+}
+
+impl std::error::Error for SimdError {}
+
+impl fmt::Display for SimdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Internal(message) => write!(f, "internal error: {message}"),
+            Self::TierMismatch {
+                op,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tier mismatch in {op}: expected {expected:?}, got {actual:?}"
+            ),
+            Self::DimensionMismatch {
+                op,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "dimension mismatch in {op}: expected {expected}, got {actual}"
+            ),
+            Self::PackedLengthMismatch {
+                op,
+                dims,
+                required_bytes,
+                actual_bytes,
+            } => write!(
+                f,
+                "packed length mismatch in {op}: {dims} dimensions need {required_bytes} bytes, got {actual_bytes}"
+            ),
+        }
+    }
 }
 
 /// **Unstable**: result type alias for prepared quantized-tier operations.

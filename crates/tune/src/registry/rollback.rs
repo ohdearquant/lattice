@@ -5,7 +5,7 @@
 //!
 //! See `docs/registry.md` for rollback lifecycle and retention semantics.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 #[cfg(feature = "serde")]
@@ -29,7 +29,8 @@ pub struct RollbackRecord {
     /// Who or what initiated the rollback
     pub initiated_by: Option<String>,
     /// When the rollback occurred
-    pub timestamp: DateTime<Utc>,
+    #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+    pub timestamp: SystemTime,
 }
 
 impl RollbackRecord {
@@ -46,7 +47,7 @@ impl RollbackRecord {
             to_model_id,
             reason: reason.into(),
             initiated_by,
-            timestamp: Utc::now(),
+            timestamp: SystemTime::now(),
         }
     }
 }

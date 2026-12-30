@@ -388,7 +388,10 @@ fn default_binary() -> Result<PathBuf, Refusal> {
 fn binary_identity(path: &Path) -> Result<(usize, String), Refusal> {
     let bytes = std::fs::read(path)
         .map_err(|e| Refusal::BinaryAbsent(format!("{}: {e}", path.display())))?;
-    Ok((bytes.len(), format!("{:x}", Sha256::digest(&bytes))))
+    Ok((
+        bytes.len(),
+        lattice_inference_core::hex_lower(&Sha256::digest(&bytes)),
+    ))
 }
 
 fn format_name(format: ModelFormat) -> &'static str {

@@ -268,7 +268,7 @@ fn tiktoken_published_qwen4_ordinary_ids() {
     let path = std::env::var_os("LATTICE_QWEN4_TIKTOKEN").unwrap();
     let ranks = std::fs::read_to_string(path).unwrap();
     assert_eq!(
-        format!("{:x}", Sha256::digest(ranks.as_bytes())),
+        lattice_inference_core::hex_lower(&Sha256::digest(ranks.as_bytes())),
         "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
     );
     let start = std::time::Instant::now();

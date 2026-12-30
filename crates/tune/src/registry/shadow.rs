@@ -5,7 +5,7 @@
 //!
 //! See `docs/registry.md` for shadow configuration, state transitions, and metrics.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 #[cfg(feature = "serde")]
@@ -110,7 +110,8 @@ pub enum ShadowState {
     /// Shadow evaluation is in progress, collecting samples.
     Running {
         /// When the session started
-        started_at: DateTime<Utc>,
+        #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+        started_at: SystemTime,
         /// Number of samples collected so far
         samples_collected: usize,
     },
@@ -119,7 +120,8 @@ pub enum ShadowState {
         /// Final comparison statistics
         comparison: ShadowComparison,
         /// When evaluation completed
-        completed_at: DateTime<Utc>,
+        #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+        completed_at: SystemTime,
     },
     /// Shadow evaluation failed one or more criteria.
     Failed {
@@ -128,14 +130,16 @@ pub enum ShadowState {
         /// Human-readable failure reason
         reason: String,
         /// When evaluation completed
-        completed_at: DateTime<Utc>,
+        #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+        completed_at: SystemTime,
     },
     /// Shadow evaluation was manually cancelled.
     Cancelled {
         /// Reason for cancellation
         reason: String,
         /// When cancellation occurred
-        cancelled_at: DateTime<Utc>,
+        #[cfg_attr(feature = "serde", serde(with = "crate::timestamp"))]
+        cancelled_at: SystemTime,
     },
 }
 
@@ -169,7 +173,7 @@ impl ShadowSession {
             candidate_model_id,
             config,
             state: ShadowState::Running {
-                started_at: Utc::now(),
+                started_at: SystemTime::now(),
                 samples_collected: 0,
             },
             samples: Vec::new(),
@@ -215,14 +219,14 @@ impl ShadowSession {
             {
                 self.state = ShadowState::Passed {
                     comparison,
-                    completed_at: Utc::now(),
+                    completed_at: SystemTime::now(),
                 };
             } else {
                 let reason = self.failure_reason(&comparison);
                 self.state = ShadowState::Failed {
                     comparison,
                     reason,
-                    completed_at: Utc::now(),
+                    completed_at: SystemTime::now(),
                 };
             }
         }
@@ -237,7 +241,7 @@ impl ShadowSession {
     pub fn cancel(&mut self, reason: impl Into<String>) {
         self.state = ShadowState::Cancelled {
             reason: reason.into(),
-            cancelled_at: Utc::now(),
+            cancelled_at: SystemTime::now(),
         };
     }
 

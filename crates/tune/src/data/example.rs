@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 /// A single training example for intent classification
 ///
@@ -289,13 +290,15 @@ pub struct ExampleMetadata {
     pub source_id: Option<String>,
 
     /// Timestamp when the original message was created
-    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    #[cfg_attr(feature = "serde", serde(default, with = "crate::timestamp::optional"))]
+    pub timestamp: Option<SystemTime>,
 
     /// Teacher model that generated the labels
     pub teacher_model: Option<String>,
 
     /// Teacher generation timestamp
-    pub labeled_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[cfg_attr(feature = "serde", serde(default, with = "crate::timestamp::optional"))]
+    pub labeled_at: Option<SystemTime>,
 
     /// Confidence of the teacher's labels (0-1)
     pub teacher_confidence: Option<f32>,
@@ -325,13 +328,13 @@ impl ExampleMetadata {
     }
 
     /// Set the timestamp
-    pub fn timestamp(mut self, ts: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn timestamp(mut self, ts: SystemTime) -> Self {
         self.timestamp = Some(ts);
         self
     }
 
     /// Set the labeled_at timestamp
-    pub fn labeled_at(mut self, ts: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn labeled_at(mut self, ts: SystemTime) -> Self {
         self.labeled_at = Some(ts);
         self
     }

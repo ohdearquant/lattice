@@ -393,10 +393,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!(
                     "STREAM run={run} sampler={sampler_name} prompt={prompt_name} format={format:?} \
-                     first_is_token1={first_is_token1} ids={} token_ids_sha256={:x} text_sha256={:x}",
+                     first_is_token1={first_is_token1} ids={} token_ids_sha256={} text_sha256={}",
                     output.token_ids.len(),
-                    ids.finalize(),
-                    Sha256::digest(output.text.as_bytes()),
+                    lattice_inference_core::hex_lower(&ids.finalize()),
+                    lattice_inference_core::hex_lower(&Sha256::digest(output.text.as_bytes())),
                 );
             }
         }

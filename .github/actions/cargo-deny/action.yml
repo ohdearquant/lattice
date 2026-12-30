@@ -1,0 +1,29 @@
+name: cargo-deny
+description: Install the pinned cargo-deny release binary after checking its SHA-256.
+runs:
+  using: composite
+  steps:
+    - name: Install pinned cargo-deny 0.20.2
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"
+        extract_dir="$RUNNER_TEMP/cargo-deny-extract"
+        bin_dir="$RUNNER_TEMP/cargo-deny-bin"
+        checksum_file="$RUNNER_TEMP/cargo-deny.sha256"
+        mkdir -p "$extract_dir" "$bin_dir"
+        curl --fail --location --silent --show-error \
+          "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz" \
+          --output "$archive"
+        printf '%s  %s\n' \
+          '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f' \
+          "$archive" > "$checksum_file"
+        sha256sum --check "$checksum_file"
+        tar -xzf "$archive" --directory "$extract_dir"
+        binary_path=$(find "$extract_dir" -type f -name cargo-deny -print -quit)
+        if [ -z "$binary_path" ]; then
+          echo "::error::cargo-deny binary not found in the verified release archive"
+          exit 1
+        fi
+        install -m 0755 "$binary_path" "$bin_dir/cargo-deny"
+        echo "$bin_dir" >> "$GITHUB_PATH"

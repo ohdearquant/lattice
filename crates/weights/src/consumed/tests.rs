@@ -1,11 +1,9 @@
 use super::*;
 use crate::SafetensorsFile;
-// The expected digests come from sha2 0.10, the version the rest of the
-// workspace hashes with, so these tests compare the two implementations.
 use sha2::{Digest, Sha256};
 
 #[test]
-fn consumed_digest_matches_sha2_0_10_and_the_fips_180_2_vector() {
+fn consumed_digest_matches_fixed_lengths_and_the_fips_180_2_vector() {
     let abc = ConsumedBytes::capture(b"abc", "abc", &mut |_| {}).digest();
     assert_eq!(
         abc,
@@ -15,15 +13,29 @@ fn consumed_digest_matches_sha2_0_10_and_the_fips_180_2_vector() {
             0xf2, 0x00, 0x15, 0xad,
         ]
     );
-    // Lengths on both sides of the one-block and two-block padding boundaries,
-    // and one long enough to run many blocks through the compression function.
-    for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 1_048_579] {
+    // Independent expected values from Python hashlib.sha256 for the bytes below.
+    let lengths = [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 1_048_579];
+    let expected = [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "27d3069ecafb8507f92fa750312a99afe0908525e67b2abe8942b51659945b1b",
+        "3428ab653c0a1ac104ee80fd3bed55135da5556ca4c26da9c781ae56364a6969",
+        "b5ec25bd1c4b7c94c9ea9d235272e43f644f561d7c8c7e58ec5fa9aefe95ef07",
+        "a08f82c23e6c13629d8e33d0d2a13005fb104363eb793b5e8842044951d27764",
+        "c0a0263ae1ab4e9dda9cd2ed6c44b23ee6ff75c90c640185f462fad7f24fcd6f",
+        "b4639d08cdba917a7875088b4e05633a7812e14282482de937915c9799b17250",
+        "e4fce14f6aa99657bdffe9f1da59ce85f0398479e9af7e9de6ccf53e174447ab",
+        "e8285a68f65750e1c8c9864ee2ebb7bd179b9e65f7a54c6524cf584c85b1ddfc",
+    ];
+    assert_eq!(lengths.len(), expected.len());
+    for (len, expected) in lengths.into_iter().zip(expected) {
         let input: Vec<u8> = (0..len)
             .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
             .collect();
-        let expected: [u8; 32] = Sha256::digest(&input).into();
         assert_eq!(
-            ConsumedBytes::capture(&input, "input", &mut |_| {}).digest(),
+            lattice_inference_core::hex_lower(
+                &ConsumedBytes::capture(&input, "input", &mut |_| {}).digest()
+            ),
             expected,
             "length {len}"
         );

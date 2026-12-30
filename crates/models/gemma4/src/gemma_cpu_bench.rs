@@ -106,10 +106,9 @@ fn model_dir() -> PathBuf {
 }
 
 fn hash_file(path: &Path) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(path).expect("read benchmark input"))
-    )
+    lattice_inference_core::hex_lower(&Sha256::digest(
+        std::fs::read(path).expect("read benchmark input"),
+    ))
 }
 
 fn token_hash(ids: &[u32]) -> String {
@@ -117,14 +116,14 @@ fn token_hash(ids: &[u32]) -> String {
     for token in ids {
         hash.update(token.to_le_bytes());
     }
-    format!("{:x}", hash.finalize())
+    lattice_inference_core::hex_lower(&hash.finalize())
 }
 
 fn corpus() -> (Corpus, String) {
     if let Some(path) = std::env::var_os("LATTICE_GEMMA4_BENCH_CORPUS") {
         let path = PathBuf::from(path);
         let bytes = std::fs::read(&path).expect("read exact token-ID corpus");
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let hash = lattice_inference_core::hex_lower(&Sha256::digest(&bytes));
         let corpus = serde_json::from_slice(&bytes).expect("strict token-ID corpus JSON");
         return (
             corpus,
@@ -206,10 +205,10 @@ fn evidence(session: &GemmaCpuSession<'_>) -> Evidence {
     }
     assert!(cache_values > 0);
     Evidence {
-        logits_sha256: format!("{:x}", logits_hash.finalize()),
+        logits_sha256: lattice_inference_core::hex_lower(&logits_hash.finalize()),
         logits_sum,
         logits_l1,
-        cache_sha256: format!("{:x}", cache_hash.finalize()),
+        cache_sha256: lattice_inference_core::hex_lower(&cache_hash.finalize()),
         cache_values,
         evaluated_len: session.position,
     }
@@ -315,10 +314,10 @@ fn bench_gemma_cpu_prefill_and_two_decode_steps() {
     println!(
         "GEMMA_PREFILL_BENCH model_dir={dir:?} load_secs={:.6} config_sha256={} \
          corpus={source:?} runs={runs} warmups_per_case=1 decode_steps={DECODE_STEPS} \
-         harness_sha256={:x} arch={} os={} caller_declared_revision={:?}",
+         harness_sha256={} arch={} os={} caller_declared_revision={:?}",
         load.as_secs_f64(),
         hash_file(&dir.join("config.json")),
-        Sha256::digest(include_bytes!("gemma_cpu_bench.rs")),
+        lattice_inference_core::hex_lower(&Sha256::digest(include_bytes!("gemma_cpu_bench.rs"))),
         std::env::consts::ARCH,
         std::env::consts::OS,
         std::env::var("LATTICE_GEMMA4_BENCH_REVISION").ok(),

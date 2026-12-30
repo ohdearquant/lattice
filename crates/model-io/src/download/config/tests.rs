@@ -7,7 +7,7 @@ const GOOD: &[u8] = br#"{"hidden_size":384}"#;
 const BAD: &[u8] = br#"{"hidden_size":768}"#;
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
 }
 
 fn reader(bytes: &'static [u8]) -> Result<Box<dyn Read>, InferenceError> {

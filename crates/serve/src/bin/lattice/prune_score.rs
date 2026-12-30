@@ -348,7 +348,7 @@ fn tokenize_corpus(
 
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read corpus {}: {e}", path.display()))?;
-    let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let sha256 = lattice_inference_core::hex_lower(&Sha256::digest(text.as_bytes()));
     let uncapped = tokenizer.with_max_seq_len(text.len().saturating_add(64));
     let tokenized = uncapped.tokenize(&text);
     let mut tokens = tokenized.input_ids[..tokenized.real_length].to_vec();
@@ -472,7 +472,10 @@ fn model_checksum(dir: &Path) -> Result<(String, usize), String> {
             hasher.update(&buffer[..read]);
         }
     }
-    Ok((format!("{:x}", hasher.finalize()), files.len()))
+    Ok((
+        lattice_inference_core::hex_lower(&hasher.finalize()),
+        files.len(),
+    ))
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]

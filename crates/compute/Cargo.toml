@@ -39,7 +39,6 @@ lattice-arch = { version = "0.22.0", path = "../arch" }
 lattice-tokenizer = { version = "0.22.0", path = "../tokenizer" }
 lattice-weights = { version = "0.22.0", path = "../weights" }
 lattice-lora.workspace = true
-indexmap.workspace = true
 rayon = { workspace = true }
 rustc-hash.workspace = true
 

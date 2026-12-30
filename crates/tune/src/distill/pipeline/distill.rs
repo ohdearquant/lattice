@@ -11,7 +11,7 @@ use crate::data::IntentLabels;
 use crate::data::{ExampleMetadata, TrainingExample};
 use crate::distill::teacher::TeacherConfig;
 use crate::error::{Result, TuneError};
-use chrono::Utc;
+use std::time::SystemTime;
 
 /// Distillation pipeline that orchestrates labeling from teacher models.
 ///
@@ -216,7 +216,7 @@ impl DistillationPipeline {
             // Add metadata about the labeling
             let metadata = ExampleMetadata::with_source(result.example_id.to_string())
                 .teacher(self.teacher.display_name())
-                .labeled_at(Utc::now())
+                .labeled_at(SystemTime::now())
                 .confidence(result.confidence());
 
             example = example.with_metadata(metadata);

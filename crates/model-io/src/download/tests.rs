@@ -926,7 +926,7 @@ fn file_checksum_matches_sha2_0_10_and_the_fips_180_2_vector() {
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(
             sha256_hex(&path).unwrap(),
-            format!("{:x}", Sha256::digest(&bytes)),
+            lattice_inference_core::hex_lower(&Sha256::digest(&bytes)),
             "length {len}"
         );
     }
@@ -935,7 +935,7 @@ fn file_checksum_matches_sha2_0_10_and_the_fips_180_2_vector() {
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn fixture_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -2495,4 +2495,42 @@ fn snapshot_redirects_are_checked_before_connecting() {
     run(cdn, "2606:4700:4700::1111", true);
     run("https://HF.CO:443/file", "8.8.8.8", true);
     run("https://cdn.huggingface.co/file", "1.1.1.1", true);
+}
+
+#[test]
+fn streamed_checksum_handles_short_reads_and_errors() {
+    use std::io::{self, ErrorKind, Read};
+    struct Bytes<'a> {
+        rest: &'a [u8],
+        first: bool,
+        fail: bool,
+    }
+    impl Read for Bytes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.first) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if self.rest.is_empty() && self.fail {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            let n = buf.len().min(3);
+            self.rest.read(&mut buf[..n])
+        }
+    }
+    let run = |fail| Bytes {
+        rest: MODEL_FIXTURE,
+        first: true,
+        fail,
+    };
+    let (n, hash) = sha256_reader(run(false)).unwrap();
+    assert_eq!(n, MODEL_FIXTURE.len() as u64);
+    assert_eq!(hash, MODEL_FIXTURE_SHA256);
+    assert_eq!(
+        sha256_reader(run(true)).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    let mut long = &b"model fixture!"[..];
+    assert_eq!(sha256_reader((&mut long).take(n)).unwrap(), (n, hash));
+    assert_eq!(long, b"!");
+    assert_eq!(sha256_reader(&b"model fixture!"[..]).unwrap().0, n + 1);
 }

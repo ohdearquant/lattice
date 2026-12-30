@@ -109,7 +109,7 @@ fn all_projections_match_exact_products() {
     assert_eq!(swaps, 258);
     // SHA-256 of the digests of the 26 matrices, from independent integer products over 2^20.
     assert_eq!(
-        format!("{:x}", basis.finalize()),
+        lattice_inference_core::hex_lower(&basis.finalize()),
         "1eaad0ea57a33ec8c3bef811b8894daabc9c1447d2900050aa7e5d5cdae4ce37"
     );
 }

@@ -7,8 +7,7 @@
 //! The locks are advisory. They order cooperating loaders and their cleanup, and nothing here
 //! stops a process that runs as the same user, or as root, from changing the copy anyway.
 use crate::mmap_trust::{current_uid, reject_if_open_mmap_file_untrusted};
-use sha2_11::{Digest, Sha256};
-use std::fmt::Write as _;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -62,11 +61,7 @@ fn key(revision: &str, pins: &[Pin<'_>]) -> io::Result<String> {
         hash.update(pin.len.to_le_bytes());
         hash.update(pin.digest);
     }
-    let mut key = String::with_capacity(64);
-    for byte in <[u8; 32]>::from(hash.finalize()) {
-        write!(key, "{byte:02x}").map_err(io::Error::other)?;
-    }
-    Ok(key)
+    Ok(lattice_inference_core::hex_lower(&hash.finalize()))
 }
 
 fn reserve(used: u64, files: &[u64], unit: u64) -> Option<u64> {

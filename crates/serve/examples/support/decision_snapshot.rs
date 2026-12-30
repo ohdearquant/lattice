@@ -7,7 +7,6 @@ use lattice_tokenizer::BpeTokenizer;
 use lattice_weights::{SafetensorsFile, consumed::WeightDigestMode};
 use sha2::{Digest, Sha256};
 use std::error::Error;
-use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,7 +22,9 @@ fn checked_text(dir: &Path, name: &str, bytes: u64, sha: &str) -> Result<String>
     File::open(dir.join(name))?
         .take(bytes + 1)
         .read_to_string(&mut s)?;
-    if s.len() as u64 != bytes || format!("{:x}", Sha256::digest(s.as_bytes())) != sha {
+    if s.len() as u64 != bytes
+        || lattice_inference_core::hex_lower(&Sha256::digest(s.as_bytes())) != sha
+    {
         return Err(format!("wrong snapshot input {name}").into());
     }
     Ok(s)
@@ -90,10 +91,7 @@ pub(super) fn admit() -> Result<Inputs> {
         &mut |_| {},
     )?;
     let digest = report.content_digest().ok_or("missing weight digest")?;
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        write!(hex, "{b:02x}")?;
-    }
+    let hex = lattice_inference_core::hex_lower(&digest);
     // The safetensors loader already requires disjoint contiguous payloads.
     let expected = qwen_required_tensor_names(&config);
     if hex != WEIGHTS

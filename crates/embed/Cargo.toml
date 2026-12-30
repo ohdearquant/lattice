@@ -28,16 +28,12 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# Time
-chrono = { workspace = true }
-
 # Caching
 lru = "0.18.2"
 sha2 = { workspace = true }
-parking_lot = { workspace = true }
 
 # Error handling
-thiserror = { workspace = true }
+lattice-inference-core.workspace = true
 
 # SIMD vector math (dot, cosine, distances, quantized tiers), re-exported as `lattice_embed::simd`.
 lattice-simd = { workspace = true }
@@ -49,8 +45,7 @@ tracing = { workspace = true }
 # through the `lattice-inference` facade: BERT (`BertModel`), Qwen3 (`QwenModel`) and
 # Qwen3.5 (the vision and F16 text-embedding path). Unconditional (applies to every
 # target): the feature sets are identical on native and wasm, so there is nothing
-# target-specific left to split (contrast `tokio` below, which genuinely must stay
-# split). `f16` adds F8_E4M3/F8_E5M2 tensor loading (F16/BF16 load in every feature
+# target-specific left to split. `f16` adds F8_E4M3/F8_E5M2 tensor loading (F16/BF16 load in every feature
 # set), so it stays requested here for an embedding checkpoint shipped in one of those
 # dtypes. `download` (ureq -> rustls -> ring) is deliberately OFF here: it does not
 # compile to wasm32-unknown-unknown, ring's build script does not cross-compile to
@@ -67,28 +62,20 @@ lattice-model-qwen3-embedding = { workspace = true, optional = true }
 lattice-model-qwen35 = { workspace = true, optional = true, features = ["f16"] }
 lattice-model-embeddinggemma2 = { workspace = true, optional = true }
 lattice-compute = { version = "0.22.0", path = "../compute", optional = true }
-lattice-inference-core = { version = "0.22.0", path = "../inference-core", optional = true }
 lattice-arch = { version = "0.22.0", path = "../arch", optional = true }
 lattice-tokenizer = { version = "0.22.0", path = "../tokenizer", optional = true }
 lattice-weights = { version = "0.22.0", path = "../weights", optional = true, features = ["f16"] }
 
-# `tokio` stays split into target-specific tables below (unlike the model crates
-# above, whose feature sets are the same on every target). Reason: this
-# workspace's `[workspace.dependencies] tokio` entry sets `features = ["full"]`,
-# and Cargo's workspace-dependency inheritance ADDS a package's `features = [...]`
-# on top of that base list rather than replacing it, so
-# `tokio = { workspace = true, features = ["sync", "rt"] }` still resolves to the
-# full feature set (verified via `cargo metadata`: the resolved feature list is
-# `["full", "sync", "rt"]`). `full` pulls in `net`, which pulls in `mio`, which
-# does not support wasm32-unknown-unknown. A single unconditional `[dependencies]`
-# entry can't avoid this because Cargo unions features across every matching table
-# for a given target, so the only way to give wasm a trimmed `tokio` is to have no
-# unconditional entry at all: one table for wasm, one for everything else.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["sync", "rt"] }
+# Not `workspace = true`: this workspace's `[workspace.dependencies] tokio` entry sets
+# `features = ["full"]`, and Cargo's workspace-dependency inheritance ADDS a package's
+# `features = [...]` on top of that base list rather than replacing it. `full` pulls in
+# `net` and so `mio`, which does not support wasm32-unknown-unknown, and hands every
+# consumer packages this crate does not use. The library needs `spawn_blocking` and the
+# binaries a current-thread runtime, both in `rt`. Tests, examples and benches take the
+# rest from `[dev-dependencies]`.
+tokio = { version = "1.0", default-features = false, features = ["rt"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokio = { version = "1.0", default-features = false, features = ["sync", "rt"] }
 # JS bindings for the `wasm` feature. Target-gated (this table only applies to
 # wasm32) AND feature-gated (`optional = true`, enabled only by the `wasm`
 # feature below), so a plain non-wasm feature build of this crate, native or
@@ -131,7 +118,6 @@ native = [
     "dep:lattice-model-qwen35",
     "dep:lattice-model-embeddinggemma2",
     "dep:lattice-compute",
-    "dep:lattice-inference-core",
     "dep:lattice-model-io",
     "dep:lattice-arch",
     "dep:lattice-tokenizer",

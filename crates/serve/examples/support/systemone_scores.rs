@@ -72,7 +72,7 @@ pub(super) fn perrow_digest(logits: &[Vec<f32>]) -> String {
     for value in logits.iter().flatten() {
         hash.update(value.to_bits().to_le_bytes());
     }
-    format!("{:x}", hash.finalize())
+    lattice_inference_core::hex_lower(&hash.finalize())
 }
 
 pub(super) fn same_bits(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {

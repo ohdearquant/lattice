@@ -70,10 +70,7 @@ pub(crate) fn validate_model_identity(name: &str, version: &str) -> Result<()> {
 
 /// Calculate SHA256 hash of data and return as hex string
 pub fn sha256_hash(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let result = hasher.finalize();
-    format!("{result:x}")
+    lattice_inference_core::hex_lower(&Sha256::digest(data))
 }
 
 #[cfg(test)]

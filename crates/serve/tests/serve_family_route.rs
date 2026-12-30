@@ -127,7 +127,10 @@ mod mapped_weights {
             let mut listing = String::new();
             for name in names {
                 let bytes = fs::read(self.path("model").join(name)).expect("read checkpoint");
-                listing += &format!("{:x}  {name}\n", Sha256::digest(bytes));
+                listing += &format!(
+                    "{}  {name}\n",
+                    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
+                );
             }
             fs::write(self.path("SHA256SUMS"), listing).expect("write listing");
         }

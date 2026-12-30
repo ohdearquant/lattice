@@ -150,7 +150,7 @@ impl AdmissionContract {
         let mut hasher = Sha256::new();
         hasher.update(CONTRACT_DOMAIN);
         hasher.update(encoded);
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(lattice_inference_core::hex_lower(&hasher.finalize()))
     }
 
     /// SHA-256 over a domain and u64-big-endian-length-framed salt/identity.

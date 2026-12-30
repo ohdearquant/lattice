@@ -92,7 +92,7 @@ fn framed(hash: &mut Sha256, bytes: &[u8]) -> Result<(), ReferenceError> {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
 }
 
 fn serialized_hash(domain: &[u8], value: &impl Serialize) -> Result<String, ReferenceError> {
@@ -100,7 +100,7 @@ fn serialized_hash(domain: &[u8], value: &impl Serialize) -> Result<String, Refe
     let mut hash = Sha256::new();
     hash.update(domain);
     framed(&mut hash, &bytes)?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(lattice_inference_core::hex_lower(&hash.finalize()))
 }
 
 /// Hash ordered raw prompt/completion strings before scoring or choosing an outcome.
@@ -117,7 +117,7 @@ pub fn reference_content_hash(examples: &[ReferenceExample]) -> Result<String, R
         framed(&mut hash, example.user_prompt.as_bytes())?;
         framed(&mut hash, example.completion.as_bytes())?;
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(lattice_inference_core::hex_lower(&hash.finalize()))
 }
 
 fn policy_hash(source: &RefitSource) -> Result<String, ReferenceError> {
@@ -563,7 +563,7 @@ mod scoring {
                 }
                 summaries.push(ReferencePayloadSummary {
                     name: name.clone(),
-                    content_hash: format!("{:x}", hash.finalize()),
+                    content_hash: lattice_inference_core::hex_lower(&hash.finalize()),
                     rank: adapter.descriptor.rank,
                     alpha_bits: adapter.descriptor.alpha.to_bits(),
                     quarot_seed: adapter.quarot_seed,
@@ -845,7 +845,7 @@ mod scoring {
                 reference_hash,
                 payload_hash,
                 payload_summary,
-                execution_hash: format!("{:x}", execution.finalize()),
+                execution_hash: lattice_inference_core::hex_lower(&execution.finalize()),
                 binding_hash: String::new(),
                 token_count,
                 base_mean_nll: means[0],

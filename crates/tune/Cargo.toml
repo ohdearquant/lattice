@@ -39,6 +39,7 @@ mixture = ["lattice-fann/online-router", "lattice-inference?/mixture"]
 simulated-teacher = []
 
 [dependencies]
+lattice-inference-core.workspace = true
 lattice-arch = { workspace = true, optional = true }
 lattice-lora.workspace = true
 lattice-fann = { version = "0.22.0", path = "../fann" }
@@ -46,10 +47,8 @@ thiserror.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 uuid.workspace = true
-chrono.workspace = true
 sha2.workspace = true
 arc-swap.workspace = true
-parking_lot.workspace = true
 rayon = { workspace = true, optional = true }
 
 # Pre-training (optional)

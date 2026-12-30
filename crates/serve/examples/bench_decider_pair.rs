@@ -230,11 +230,11 @@ fn main() -> Result<()> {
     let sentinel_ns = t.elapsed().as_nanos();
     let screen_ns = start.elapsed().as_nanos();
     check_time(start)?;
-    let input = inputs.finalize();
-    let output = Sha256::digest(&before.bits);
-    let view_hash = Sha256::digest(&view);
+    let input = lattice_inference_core::hex_lower(&inputs.finalize());
+    let output = lattice_inference_core::hex_lower(&Sha256::digest(&before.bits));
+    let view_hash = lattice_inference_core::hex_lower(&Sha256::digest(&view));
     println!(
-        "DEC_LOAD store={store} matrices={bf16} load_ns={load_ns} warm_ns={warm_ns} warm_rows=1 warm_targets=2 input={input:x}"
+        "DEC_LOAD store={store} matrices={bf16} load_ns={load_ns} warm_ns={warm_ns} warm_rows=1 warm_targets=2 input={input}"
     );
     for (i, n) in LENGTHS.iter().enumerate() {
         let a = before.times[i];
@@ -247,12 +247,12 @@ fn main() -> Result<()> {
         before.nll_ns, after.nll_ns
     );
     println!(
-        "DEC_COPY bytes={} view_bytes={} view={view_hash:x} view_ns={view_ns} copy_ns={copy_ns} validate_ns={validate_ns} restore_ns={restore_ns} verify_ns={verified_ns}",
+        "DEC_COPY bytes={} view_bytes={} view={view_hash} view_ns={view_ns} copy_ns={copy_ns} validate_ns={validate_ns} restore_ns={restore_ns} verify_ns={verified_ns}",
         raw.len(),
         view.len()
     );
     println!(
-        "DEC_END mode=paired pairs=6 targets=512 sentinel_ns={sentinel_ns} screen_ns={screen_ns} output={output:x}"
+        "DEC_END mode=paired pairs=6 targets=512 sentinel_ns={sentinel_ns} screen_ns={screen_ns} output={output}"
     );
     Ok(())
 }

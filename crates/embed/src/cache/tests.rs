@@ -277,6 +277,32 @@ fn test_concurrent_access() {
 }
 
 #[test]
+fn test_cache_stays_usable_after_a_panic_under_the_shard_lock() {
+    let cache = Arc::new(EmbeddingCache::new(64));
+    let before: CacheKey = [0; 32];
+    let mut after = before;
+    after[31] = 1;
+    let shard = &cache.shards[shard_index(&before)];
+    cache.put(before, vec![1.0]);
+
+    let holder = Arc::clone(&cache);
+    std::thread::spawn(move || {
+        let _guard = holder.shards[shard_index(&before)].lru.write();
+        panic!("poison the shard");
+    })
+    .join()
+    .unwrap_err();
+    assert!(shard.lru.is_poisoned());
+
+    assert_eq!(cache.get(&before).as_deref(), Some(&[1.0_f32][..]));
+    cache.put(after, vec![2.0]);
+    assert_eq!(cache.get(&after).as_deref(), Some(&[2.0_f32][..]));
+    assert_eq!(cache.stats().size, 2);
+    cache.clear();
+    assert_eq!(cache.stats().size, 0);
+}
+
+#[test]
 fn test_shard_distribution() {
     // Use generous capacity to avoid eviction from uneven distribution.
     // 4000 total → 250/shard. We insert 800 entries → ~50/shard on average.

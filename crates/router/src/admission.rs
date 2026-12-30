@@ -125,7 +125,7 @@ impl AdmissionRecord {
         let mut hash = Sha256::new();
         hash.update(b"lattice-router-admission-record-v1\0");
         hash.update(bytes);
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(lattice_inference_core::hex_lower(&hash.finalize()))
     }
 }
 
@@ -204,7 +204,7 @@ impl AdmissionEvaluator {
             hash.update((id.len() as u64).to_be_bytes());
             hash.update(id.as_bytes());
         }
-        let round = format!("{:x}", hash.finalize());
+        let round = lattice_inference_core::hex_lower(&hash.finalize());
         if self.evaluated_rounds.contains(&round) {
             return Err(AdmissionError::AlreadyEvaluated);
         }
@@ -401,10 +401,12 @@ fn evaluate_candidate(
         policy: source.policy().clone(),
         parent_artifact_hash: source.artifact_hash().to_string(),
         parent_epoch: source.identity().epoch,
-        candidate_gate_hash: format!("{:x}", Sha256::digest(candidate.gate_bytes())),
+        candidate_gate_hash: lattice_inference_core::hex_lower(&Sha256::digest(
+            candidate.gate_bytes(),
+        )),
         reference_hash: reference.reference_hash.clone(),
         reference_binding_hash: reference.binding_hash.clone(),
-        heldout_ids_hash: format!("{:x}", ids_hash.finalize()),
+        heldout_ids_hash: lattice_inference_core::hex_lower(&ids_hash.finalize()),
         heldout_count: evidence.len(),
         importance,
         maximum_parent_logit_difference,

@@ -1238,9 +1238,11 @@ fn real_controller_parity(lengths: &[usize]) {
         assert!(case.input_ids.len() + 2 <= model.config.max_position_embeddings);
     }
     println!(
-        "GEMMA_PREFILL_PARITY corpus_sha256={:x} model_dir={model_dir:?} config_sha256={:x} logits_abs=0.01 logits_relative=0 cache_abs=0.001 cache_sliding_relative=0.002 cache_global_relative=0.02 decode_steps=2",
-        Sha256::digest(&bytes),
-        Sha256::digest(std::fs::read(model_dir.join("config.json")).unwrap())
+        "GEMMA_PREFILL_PARITY corpus_sha256={} model_dir={model_dir:?} config_sha256={} logits_abs=0.01 logits_relative=0 cache_abs=0.001 cache_sliding_relative=0.002 cache_global_relative=0.02 decode_steps=2",
+        lattice_inference_core::hex_lower(&Sha256::digest(&bytes)),
+        lattice_inference_core::hex_lower(&Sha256::digest(
+            std::fs::read(model_dir.join("config.json")).unwrap()
+        ))
     );
     for &length in lengths {
         let selected: Vec<_> = corpus
@@ -1258,9 +1260,9 @@ fn real_controller_parity(lengths: &[usize]) {
                 digest.update(token.to_le_bytes());
             }
             println!(
-                "GEMMA_PREFILL_PARITY_CASE name={:?} tokens={length} token_ids_sha256={:x}",
+                "GEMMA_PREFILL_PARITY_CASE name={:?} tokens={length} token_ids_sha256={}",
                 case.name,
-                digest.finalize()
+                lattice_inference_core::hex_lower(&digest.finalize())
             );
             // Every cache slot gets a relative term beside the absolute 1e-3; logits get none. The
             // per-token path and chunked prefill accumulate in f32 in different orders, and the
@@ -1334,9 +1336,11 @@ fn gemma_batched_prefill_real_cache_distance_by_layer() {
     let model = Gemma4Model::from_safetensors(&model_dir).expect("load real Gemma checkpoint");
     let cfg = &model.config;
     println!(
-        "GEMMA_PREFILL_DISTANCE corpus_sha256={:x} config_sha256={:x}",
-        Sha256::digest(&bytes),
-        Sha256::digest(std::fs::read(model_dir.join("config.json")).unwrap())
+        "GEMMA_PREFILL_DISTANCE corpus_sha256={} config_sha256={}",
+        lattice_inference_core::hex_lower(&Sha256::digest(&bytes)),
+        lattice_inference_core::hex_lower(&Sha256::digest(
+            std::fs::read(model_dir.join("config.json")).unwrap()
+        ))
     );
     for case in &corpus.cases {
         let prompt = &case.input_ids;

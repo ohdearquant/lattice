@@ -10,9 +10,6 @@ description = "SIMD vector math for Lattice: dot product, cosine, L2 and L1 dist
 keywords = ["simd", "vector-search", "cosine-similarity", "quantization", "embeddings"]
 categories = ["mathematics", "science", "algorithms"]
 
-[dependencies]
-thiserror = { workspace = true }
-
 [dev-dependencies]
 proptest = { workspace = true }
 

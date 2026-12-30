@@ -1,36 +1,29 @@
 name: cargo audit
 #
-# Dedicated vulnerability gate. `ci.yml`'s `cargo-deny` job already runs
-# `cargo deny check advisories`, but that step is deliberately INFORMATIONAL
-# (continue-on-error) so an unrelated upstream disclosure never wedges a
-# merge — see deny.toml's header comment. This workflow is the hard gate:
-# `cargo audit` FAILS the job on any vulnerability-severity RUSTSEC advisory.
-# Warnings (unmaintained / unsound-with-no-fix) are informational here too —
-# see .cargo/audit.toml for the documented, individually-justified ignore
-# list, and never add a vulnerability-severity advisory to that list.
+# Dedicated advisory gate, for the pulls that change a dependency. Two tools read
+# the same RUSTSEC database. `cargo audit` fails on vulnerabilities. `cargo deny
+# check advisories` also fails on unmaintained and unsound crates and on yanked
+# versions. An accepted advisory needs an entry in both deny.toml, with its
+# reason and a date by which it is read again, and .cargo/audit.toml. A
+# vulnerability is never accepted there.
 #
 # NOTE: no `paths` filter on the `pull_request` or `merge_group` triggers below,
 # matching the reasoning in `ci.yml`'s header comment. `cargo-audit-gate` is a
 # required status check, and a required check whose workflow never even runs
 # leaves a PR stuck on "Expected, waiting for status to be reported" forever.
 # So this workflow always triggers on every PR and queue entry targeting main;
-# dependency-irrelevant changes are instead handled by gating `audit` and
-# `audit-native` on the `changes` job below, exactly like `ci.yml` gates its
-# expensive jobs. `cargo-audit-gate` always runs, always reports, and fails
+# dependency-irrelevant changes are instead handled by gating the three audit
+# jobs on the `changes` job below, exactly like `ci.yml` gates its expensive
+# jobs. `cargo-audit-gate` always runs, always reports, and fails
 # closed when change detection fails.
 #
-# Two audit jobs cover the two independent Cargo dependency graphs this repo
-# ships: `audit` for the root workspace's tracked `Cargo.lock`, and
-# `audit-native` for `npm/lattice-embed-native`, which declares its own
-# single-crate `[workspace]` (see that manifest's header comment) and is
-# ignored by that directory's own `.gitignore`, so it has no tracked lockfile
-# to scan directly. `audit-native` generates one at CI time with `cargo
-# generate-lockfile` and audits that. cargo-audit's config discovery
-# walks up from the current directory the same way cargo's own config
-# discovery does, so running `cargo audit` from inside
-# npm/lattice-embed-native still picks up the root `.cargo/audit.toml`
-# ignore list — verified locally 2026-07-11 (only the documented lru
-# warning surfaces, exit 0).
+# This repo ships two independent Cargo dependency graphs, each with a tracked
+# lock file: the root workspace, and `npm/lattice-embed-native`, which declares
+# its own single-crate `[workspace]` (see that manifest's header comment).
+# `audit` and `audit-native` cover one each, `advisories` covers both.
+# cargo-audit's config discovery walks up from the current directory the same
+# way cargo's own config discovery does, so running `cargo audit` from inside
+# npm/lattice-embed-native still picks up the root `.cargo/audit.toml`.
 #
 # Also triggered weekly on a schedule (fresh advisory-db entries land with
 # no code change of ours) and on manual dispatch; both always run the full
@@ -57,7 +50,7 @@ env:
 jobs:
   # Decide whether anything that can change either Cargo dependency graph
   # was touched. A PR that touches neither manifest set cannot introduce or
-  # resolve an advisory, so it does not need either audit job below.
+  # resolve an advisory, so it does not need the audit jobs below.
   changes:
     name: detect-dependency-changes
     runs-on: ubuntu-latest
@@ -119,7 +112,7 @@ jobs:
           # as the pipeline's exit code instead of the match result
           # (fail-open on a large diff) — see the matching comment in
           # ci.yml's `changes` job.
-          MATCH=$(grep -E '(^Cargo\.lock$|^Cargo\.toml$|^crates/.*/Cargo\.toml$|^npm/lattice-embed-native/Cargo\.toml$|^\.cargo/audit\.toml$|^scripts/ci-changed-files\.sh$|^\.github/workflows/cargo-audit\.yml$)' <<<"$CHANGED" || true)
+          MATCH=$(grep -E '(^Cargo\.lock$|^Cargo\.toml$|^crates/.*/Cargo\.toml$|^npm/lattice-embed-native/Cargo\.(toml|lock)$|^\.cargo/audit\.toml$|^deny\.toml$|^\.github/actions/cargo-deny/|^scripts/check-accepted-advisories\.py$|^scripts/ci-changed-files\.sh$|^\.github/workflows/cargo-audit\.yml$)' <<<"$CHANGED" || true)
           if grep -q . <<<"$MATCH"; then
             echo "deps=true" >> "$GITHUB_OUTPUT"
             echo "→ dependency-relevant change: audit REQUIRED"
@@ -171,24 +164,35 @@ jobs:
           if [ ! -x ~/.cargo/bin/cargo-audit ]; then
             cargo install cargo-audit --version 0.22.2 --locked
           fi
-      - name: Generate lockfile for the native N-API package
-        # This package is its own single-crate workspace (see
-        # npm/lattice-embed-native/Cargo.toml's header comment) and its
-        # Cargo.lock is gitignored, so there is nothing tracked to scan.
-        # Resolve one at CI time instead.
+      - name: The tracked lock file fits the manifests
         working-directory: npm/lattice-embed-native
-        run: cargo generate-lockfile
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: cargo audit (fails on vulnerabilities, warnings informational per .cargo/audit.toml)
         working-directory: npm/lattice-embed-native
         run: cargo audit
 
-  # Always runs, always reports — the safe required-check context. `audit`
-  # and `audit-native` are gated on `changes`, so neither is individually
+  advisories:
+    name: cargo deny advisories (both lock files)
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cargo-deny
+      - name: accepted advisories have a reason and a date to come
+        run: python3 scripts/check-accepted-advisories.py
+      - name: root workspace
+        run: cargo-deny --locked --log-level warn --manifest-path ./Cargo.toml --all-features check advisories
+      - name: lattice-embed-native
+        run: cargo-deny --locked --log-level warn --manifest-path npm/lattice-embed-native/Cargo.toml --all-features check advisories
+
+  # Always runs, always reports — the safe required-check context. The
+  # three audit jobs are gated on `changes`, so none is individually
   # safe to require: a skipped job still reports success, but only this job
   # fails closed if `changes` itself blew up. Mirrors `ci-gate` in ci.yml.
   cargo-audit-gate:
     name: cargo-audit-gate
-    needs: [changes, audit, audit-native]
+    needs: [changes, audit, audit-native, advisories]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -198,7 +202,8 @@ jobs:
           DEPS="${{ needs.changes.outputs.deps }}"
           AUDIT_RESULT="${{ needs.audit.result }}"
           AUDIT_NATIVE_RESULT="${{ needs.audit-native.result }}"
-          echo "changes=$CHANGES_RESULT deps=$DEPS audit=$AUDIT_RESULT audit-native=$AUDIT_NATIVE_RESULT"
+          ADVISORIES_RESULT="${{ needs.advisories.result }}"
+          echo "changes=$CHANGES_RESULT deps=$DEPS audit=$AUDIT_RESULT audit-native=$AUDIT_NATIVE_RESULT advisories=$ADVISORIES_RESULT"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::change-detection did not succeed, failing closed."
             exit 1
@@ -219,5 +224,9 @@ jobs:
             echo "::error::audit-native (lattice-embed-native) did not succeed (result=$AUDIT_NATIVE_RESULT)."
             exit 1
           fi
-          echo "Dependency-relevant change; both audit jobs PASSED."
+          if [ "$ADVISORIES_RESULT" != "success" ]; then
+            echo "::error::advisories (cargo deny, both lock files) did not succeed (result=$ADVISORIES_RESULT)."
+            exit 1
+          fi
+          echo "Dependency-relevant change; all three audit jobs PASSED."
           exit 0

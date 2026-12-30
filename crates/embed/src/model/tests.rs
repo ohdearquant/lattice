@@ -34,9 +34,19 @@ fn test_model_provenance_hash_matches_documented_sha256_formula() {
         "{}:{}:{:?}",
         provenance.model_id, provenance.loaded_at_iso, provenance.model
     );
-    let expected_hash = format!("{:x}", sha2::Sha256::digest(expected_input.as_bytes()));
+    let expected_hash =
+        lattice_inference_core::hex_lower(&sha2::Sha256::digest(expected_input.as_bytes()));
 
     assert_eq!(provenance.hash, expected_hash);
+}
+
+#[test]
+fn test_model_provenance_iso_text_is_the_loaded_at_instant() {
+    let provenance = ModelProvenance::new(EmbeddingModel::BgeSmallEnV15, "test".into());
+    assert_eq!(
+        provenance.loaded_at_iso,
+        lattice_inference_core::rfc3339_utc(provenance.loaded_at)
+    );
 }
 
 #[test]

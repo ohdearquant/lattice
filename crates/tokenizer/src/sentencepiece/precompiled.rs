@@ -93,7 +93,7 @@ impl CharMap {
         let map = Self {
             trie,
             pool,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: lattice_inference_core::hex_lower(&Sha256::digest(&bytes)),
             max_replacement_len,
         };
         map.validate()?;

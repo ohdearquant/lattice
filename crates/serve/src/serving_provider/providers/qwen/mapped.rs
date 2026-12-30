@@ -11,7 +11,6 @@ use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use lattice_weights::__internal::{Pin, Snapshot, SnapshotRoot};
 use lattice_weights::bounded_read::{BoundedReadError, read_bytes_bounded};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
@@ -109,12 +108,7 @@ fn stage(
 
 /// The listing's own digest names the pinned revision.
 fn revision(listing: &[u8]) -> String {
-    let mut text = String::with_capacity(DIGEST_CHARS);
-    for byte in Sha256::digest(listing) {
-        // Writing to a string cannot fail.
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
+    lattice_inference_core::hex_lower(&Sha256::digest(listing))
 }
 
 /// Read a listing whose every line is a lower-case SHA-256, two spaces and a bare file name.
