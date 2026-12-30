@@ -146,6 +146,14 @@ pub(crate) fn score_max<L: Lanes>(blocks: &[[f32; 4]], last: &[f32; 4]) -> [f32;
     lanes
 }
 
+/// `e^((x - max) * scale)`
+///
+/// No score is above `max`, which is a NaN if one of them is. So `exp` gets no number above 0.
+#[inline(always)]
+fn weight<L: Lanes>(x: &[f32; 4], max: L, scale: L) -> L {
+    exp(L::load(x).sub(max).mul(scale))
+}
+
 /// Replaces each score `x` of a row by `e^((x - max) * scale)` and returns their sum.
 #[inline(always)]
 pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
@@ -157,17 +165,14 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
     let [a, b, c, d] = lanes.map(L::splat);
     let max = a.max(b).max(c.max(d));
     let scale = L::splat(scale);
-    // No score is above `max`, which is a NaN if one of them is. So `exp` gets no number above 0.
-    let weight = |x: &[f32; 4]| exp(L::load(x).sub(max).mul(scale));
-
     let mut sum = L::splat(0.0);
     for x in blocks {
-        let e = weight(x);
+        let e = weight(x, max, scale);
         e.store(x);
         sum = sum.add(e);
     }
     let mut sum = sum.sum();
-    let e = weight(&last);
+    let e = weight(&last, max, scale);
     e.store(&mut last);
     for (x, e) in rest.iter_mut().zip(last) {
         *x = e;

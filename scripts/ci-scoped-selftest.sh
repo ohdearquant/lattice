@@ -7,7 +7,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir scripts
-for tool in lint-rust-fmt-coverage.sh lint-docs.sh; do
+for tool in lint-rust-fmt-coverage.sh lint-docs.sh check-encoder-fma.sh; do
     printf '#!/bin/sh\nexit 0\n' >"scripts/$tool"
 done
 cat >scripts/python3 <<'EOF'
