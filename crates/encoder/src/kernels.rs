@@ -5,7 +5,7 @@ use crate::lanes::Lanes;
 /// Output columns that one pass over a matrix computes together.
 pub(crate) const PANEL: usize = 16;
 
-type Block = [[f32; 4]; 4];
+pub(crate) type Block = [[f32; 4]; 4];
 
 fn blocks(values: &[f32]) -> &[Block] {
     values.as_chunks::<4>().0.as_chunks::<4>().0
@@ -84,6 +84,10 @@ fn tile<L: Lanes, const R: usize>(
     start: &Block,
     (out, out_stride): (&mut [f32], usize),
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if L::wide_tile(rows, panel, start, out, out_stride) {
+        return;
+    }
     let mut sums = [start.each_ref().map(L::load); R];
     for (k, b) in panel.iter().enumerate() {
         let b = b.each_ref().map(L::load);
