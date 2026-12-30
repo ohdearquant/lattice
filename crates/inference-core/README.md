@@ -30,6 +30,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `error.rs`: Inference error type, display/error implementations, and I/O error conversion.
 - `lib.rs`: Shared base types for Lattice inference crates.
 - `routing.rs`
+- `time.rs`
 
 Targets declared by the manifest, including the ones Cargo discovers by directory:
 
@@ -45,8 +46,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 3     | 163  | 30      | 11    | 3     | 4           | 0        |
-| total  | 3     | 163  | 30      | 11    | 3     | 4           | 0        |
+| `src/` | 4     | 287  | 38      | 19    | 5     | 7           | 0        |
+| total  | 4     | 287  | 38      | 19    | 5     | 7           | 0        |
 
 Other tracked files (the README excluded):
 
@@ -77,7 +78,7 @@ The manifest declares no features.
 ### Workspace dependencies
 
 - Depends on: no other crate in this workspace
-- Used by: `lattice-arch`, `lattice-compute`, `lattice-embed` (optional), `lattice-forecast`, `lattice-grammar`, `lattice-inference`, `lattice-metal-runtime`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-io`, `lattice-model-muse-glimmer`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-quant`, `lattice-tokenizer`, `lattice-weights`
+- Used by: `lattice-arch`, `lattice-compute`, `lattice-embed`, `lattice-forecast`, `lattice-grammar`, `lattice-inference`, `lattice-metal-runtime`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-io`, `lattice-model-muse-glimmer`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-quant`, `lattice-router`, `lattice-serve`, `lattice-tokenizer`, `lattice-tune`, `lattice-weights`
 
 <!-- generated:dependencies:end -->
 
