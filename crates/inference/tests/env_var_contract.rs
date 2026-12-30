@@ -31,6 +31,7 @@ use source_graph::{
 };
 
 use proc_macro2::{TokenStream, TokenTree};
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::punctuated::Punctuated;
@@ -64,6 +65,12 @@ enum Kind {
     Presence,
 }
 
+enum Read {
+    Direct(Hit),
+    Constant(Hit),
+}
+
+#[derive(Clone)]
 struct Hit {
     name: String,
     kind: Kind,
@@ -92,6 +99,9 @@ fn is_lattice_name(text: &str) -> bool {
 /// `cfg` that is satisfiable with `test` true and not with `test` false. Features other
 /// than `test` stay free, so `cfg(not(feature = ..))` code is still scanned.
 fn test_only(attributes: &[Attribute]) -> bool {
+    if attributes.is_empty() {
+        return false;
+    }
     if attributes.iter().any(|attribute| {
         attribute
             .path()
@@ -164,19 +174,14 @@ fn env_lookup_call(expression: &Expr) -> Option<&syn::ExprCall> {
 
 /// Collects `const NAME: &str = "LATTICE_..."` so a lookup through the constant resolves.
 #[derive(Default)]
-struct ConstCollector {
-    values: BTreeMap<String, BTreeSet<String>>,
-}
+struct ConstCollector(Vec<(String, String)>);
 
 impl ConstCollector {
     fn record(&mut self, ident: &syn::Ident, expression: &Expr) {
         if let Expr::Lit(literal) = peel(expression)
             && let syn::Lit::Str(text) = &literal.lit
         {
-            self.values
-                .entry(ident.to_string())
-                .or_default()
-                .insert(text.value());
+            self.0.push((ident.to_string(), text.value()));
         }
     }
 }
@@ -210,59 +215,59 @@ impl<'ast> Visit<'ast> for ConstCollector {
 }
 
 struct Scanner<'a> {
-    consts: &'a BTreeMap<String, BTreeSet<String>>,
     krate: &'a str,
     file: &'a str,
     scope: Vec<String>,
-    hits: Vec<Hit>,
+    reads: Vec<Read>,
 }
 
-impl Scanner<'_> {
-    fn record(&mut self, name: &str, kind: Kind) {
-        self.hits.push(Hit {
-            name: name.to_string(),
+impl<'a> Scanner<'a> {
+    fn scan(krate: &'a str, file: &'a str, tree: &syn::File) -> Vec<Read> {
+        let mut scanner = Self {
+            krate,
+            file,
+            scope: Vec::new(),
+            reads: Vec::new(),
+        };
+        scanner.visit_file(tree);
+        scanner.reads
+    }
+
+    fn hit(&self, name: &str, kind: Kind) -> Hit {
+        Hit {
+            name: name.to_owned(),
             kind,
-            krate: self.krate.to_string(),
-            file: self.file.to_string(),
+            krate: self.krate.to_owned(),
+            file: self.file.to_owned(),
             scope: if self.scope.is_empty() {
-                "<file scope>".to_string()
+                "<file scope>".to_owned()
             } else {
                 self.scope.join("::")
             },
-        });
+        }
     }
 
-    /// Names a lookup's first argument can take: a literal, or a constant holding one.
-    fn argument_names(&self, call: &syn::ExprCall) -> Vec<String> {
-        let Some(argument) = call.args.first() else {
-            return Vec::new();
-        };
-        match peel(argument) {
-            Expr::Lit(literal) => match &literal.lit {
-                syn::Lit::Str(text) => vec![text.value()],
-                _ => Vec::new(),
-            },
-            Expr::Path(path) => last_segment(&path.path)
-                .and_then(|ident| self.consts.get(&ident))
-                .map(|values| values.iter().cloned().collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
+    fn record(&mut self, name: &str, kind: Kind) {
+        self.reads.push(Read::Direct(self.hit(name, kind)));
     }
 
     fn record_lookup(&mut self, call: &syn::ExprCall, kind: Kind) {
-        let names = self.argument_names(call);
-        let lattice: Vec<_> = names.iter().filter(|name| is_lattice_name(name)).collect();
-        if lattice.is_empty() {
-            // A presence check on a name this scan cannot resolve fails closed: it
-            // cannot be shown to be anything but a switch read by presence.
-            if kind == Kind::Presence && names.is_empty() {
-                self.record(UNRESOLVED_NAME, Kind::Presence);
+        let argument = call.args.first().map(peel);
+        if let Some(Expr::Path(path)) = argument
+            && let Some(ident) = last_segment(&path.path)
+        {
+            self.reads.push(Read::Constant(self.hit(&ident, kind)));
+        } else if let Some(Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        })) = argument
+        {
+            let name = text.value();
+            if is_lattice_name(&name) {
+                self.record(&name, kind);
             }
-            return;
-        }
-        for name in lattice {
-            self.record(name, kind);
+        } else if kind == Kind::Presence {
+            self.record(UNRESOLVED_NAME, kind);
         }
     }
 
@@ -452,6 +457,32 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
 }
 
+// Constants can be defined in a different crate. Resolve only after joining all scans.
+fn resolve(reads: Vec<Read>, constants: &BTreeMap<String, BTreeSet<String>>) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for read in reads {
+        match read {
+            Read::Direct(hit) => hits.push(hit),
+            Read::Constant(hit) => match constants.get(&hit.name) {
+                Some(names) => {
+                    for name in names.iter().filter(|name| is_lattice_name(name)) {
+                        hits.push(Hit {
+                            name: name.clone(),
+                            ..hit.clone()
+                        });
+                    }
+                }
+                None if hit.kind == Kind::Presence => hits.push(Hit {
+                    name: UNRESOLVED_NAME.to_owned(),
+                    ..hit
+                }),
+                None => {}
+            },
+        }
+    }
+    hits
+}
+
 struct Population {
     hits: Vec<Hit>,
     non_test_files: usize,
@@ -486,25 +517,23 @@ fn crate_roots(crate_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-fn closures(crate_dir: &Path, roots: &[PathBuf]) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
-    let mut non_test = BTreeSet::new();
+fn closures(
+    crate_dir: &Path,
+    roots: &[PathBuf],
+) -> (BTreeMap<PathBuf, syn::File>, BTreeSet<PathBuf>) {
+    let mut non_test = BTreeMap::new();
     let mut with_tests = BTreeSet::new();
     for root in roots {
-        for source in module_source_symbolic_closure(crate_dir, root)
+        for source in module_source_symbolic_closure(crate_dir, root, &mut non_test)
             .unwrap_or_else(|reason| panic!("module closure for {}: {reason}", root.display()))
         {
-            let reachable = |test_cfg| {
-                source
-                    .external_cfg
-                    .satisfiable_with_test(Some(test_cfg))
-                    .unwrap_or_else(|reason| {
-                        panic!("classify module {}: {reason}", source.path.display())
-                    })
-            };
-            if reachable(false) {
-                non_test.insert(source.path.clone());
-            }
-            if reachable(true) {
+            if source
+                .external_cfg
+                .satisfiable_with_test(Some(true))
+                .unwrap_or_else(|reason| {
+                    panic!("classify module {}: {reason}", source.path.display())
+                })
+            {
                 with_tests.insert(source.path);
             }
         }
@@ -512,94 +541,76 @@ fn closures(crate_dir: &Path, roots: &[PathBuf]) -> (BTreeSet<PathBuf>, BTreeSet
     (non_test, with_tests)
 }
 
-fn scan_population_once() -> Population {
-    let workspace = workspace_root();
-    let crates_dir = workspace.join("crates");
-    let mut crate_dirs: Vec<PathBuf> = std::fs::read_dir(&crates_dir)
-        .expect("read crates directory")
-        .map(|entry| entry.expect("read crates entry").path())
+fn scan_population_under(crates_dir: &Path) -> Population {
+    let mut crate_dirs: Vec<_> = [crates_dir.to_owned(), crates_dir.join("models")]
+        .into_iter()
+        .flat_map(|dir| std::fs::read_dir(dir).expect("read crate directories"))
+        .map(|entry| entry.expect("crate directory entry").path())
         .filter(|path| path.join("src").is_dir())
         .collect();
-    // Model family crates sit one level down, under `crates/models/`.
-    crate_dirs.extend(
-        std::fs::read_dir(crates_dir.join("models"))
-            .expect("read crates/models directory")
-            .map(|entry| entry.expect("read crates/models entry").path())
-            .filter(|path| path.join("src").is_dir()),
-    );
     crate_dirs.sort();
 
-    // Parse each non-test file once and keep the trees, so the constant table is built
-    // from the whole workspace before any lookup is resolved against it.
-    let mut parsed: Vec<(String, String, syn::File)> = Vec::new();
-    let mut non_test_files = 0;
-    let mut test_only_files = 0;
-    for crate_dir in &crate_dirs {
+    // Keep syn trees local to a worker. An indexed collect preserves crate and file order.
+    let scan = |crate_dir: PathBuf| {
         let krate = crate_dir
-            .strip_prefix(&crates_dir)
+            .strip_prefix(crates_dir)
             .expect("crate directory under crates/")
             .to_string_lossy()
             .replace('\\', "/");
-        let roots = crate_roots(crate_dir);
+        let roots = crate_roots(&crate_dir);
         let canonical_crate = crate_dir.canonicalize().expect("resolve crate directory");
-        let (non_test, with_tests) = closures(&canonical_crate, &roots);
-        let every: BTreeSet<PathBuf> = rust_sources_under(&canonical_crate.join("src"))
+        let (non_test, mut with_tests) = closures(&canonical_crate, &roots);
+        with_tests.retain(|path| !non_test.contains_key(path));
+        let orphans: BTreeSet<_> = rust_sources_under(&canonical_crate.join("src"))
             .into_iter()
             .map(|path| path.canonicalize().expect("resolve source path"))
+            .filter(|path| !non_test.contains_key(path) && !with_tests.contains(path))
             .collect();
-        let reached: BTreeSet<PathBuf> = non_test.union(&with_tests).cloned().collect();
-        let orphans: Vec<_> = every.difference(&reached).collect();
         assert!(
             orphans.is_empty(),
             "{krate}: source files reachable from no crate root in either cfg(test) setting, \
              so this guard cannot classify them: {orphans:?}"
         );
-        non_test_files += non_test.len();
-        test_only_files += with_tests.difference(&non_test).count();
-        for path in non_test {
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|reason| panic!("read {}: {reason}", path.display()));
-            let tree = syn::parse_file(&text)
-                .unwrap_or_else(|reason| panic!("parse {}: {reason}", path.display()));
+        let mut constants = ConstCollector::default();
+        let mut reads = Vec::new();
+        let count = non_test.len();
+        for (path, tree) in non_test {
             let relative = path
                 .strip_prefix(&canonical_crate)
                 .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            parsed.push((krate.clone(), relative, tree));
+                .to_string_lossy();
+            constants.visit_file(&tree);
+            if !test_only(&tree.attrs) {
+                reads.extend(Scanner::scan(&krate, &relative, &tree));
+            }
         }
-    }
+        (constants, reads, count, with_tests.len())
+    };
+    let scans: Vec<_> = crate_dirs.into_par_iter().map(scan).collect();
 
-    let mut collector = ConstCollector::default();
-    for (_, _, tree) in &parsed {
-        collector.visit_file(tree);
-    }
-    let mut hits = Vec::new();
-    for (krate, file, tree) in &parsed {
-        if test_only(&tree.attrs) {
-            continue;
+    let mut constants = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut reads = Vec::new();
+    let mut non_test_files = 0;
+    let mut test_only_files = 0;
+    for (local, found, production, tests) in scans {
+        for (ident, value) in local.0 {
+            constants.entry(ident).or_default().insert(value);
         }
-        let mut scanner = Scanner {
-            consts: &collector.values,
-            krate,
-            file,
-            scope: Vec::new(),
-            hits: Vec::new(),
-        };
-        scanner.visit_file(tree);
-        hits.extend(scanner.hits);
+        reads.extend(found);
+        non_test_files += production;
+        test_only_files += tests;
     }
     Population {
-        hits,
+        hits: resolve(reads, &constants),
         non_test_files,
         test_only_files,
     }
 }
 
-/// Both tests read the same population; parsing ~400 files twice would double the cost.
+/// Both checks share one snapshot of the workspace.
 fn scan_population() -> &'static Population {
     static POPULATION: std::sync::OnceLock<Population> = std::sync::OnceLock::new();
-    POPULATION.get_or_init(scan_population_once)
+    POPULATION.get_or_init(|| scan_population_under(&workspace_root().join("crates")))
 }
 
 fn config_rows() -> Vec<String> {
@@ -866,30 +877,37 @@ fn config_table_rejects_missing_variable_read_only_in_other_crate() {
     std::fs::create_dir_all(source_path.parent().expect("source parent"))
         .expect("fixture source directory");
     std::fs::write(
-        &source_path,
-        "pub fn read() { let _ = std::env::var(\"LATTICE_OTHER_CRATE_ONLY\"); }",
+        source_path,
+        r#"pub fn read() {
+            let _ = std::env::var("LATTICE_OTHER_CRATE_ONLY");
+            let _ = std::env::var(KEY).is_ok();
+            let _ = std::env::var(OTHER).is_err();
+            let _ = std::env::var(UNKNOWN).is_ok();
+        }"#,
     )
     .expect("other-crate source");
-    let tree = syn::parse_file(&std::fs::read_to_string(source_path).expect("fixture source"))
-        .expect("fixture syntax");
-    let consts = BTreeMap::new();
-    let mut scanner = Scanner {
-        consts: &consts,
-        krate: "embed",
-        file: "src/lib.rs",
-        scope: Vec::new(),
-        hits: Vec::new(),
-    };
-    scanner.visit_file(&tree);
-    assert!(
-        scanner
-            .hits
-            .iter()
-            .any(|hit| hit.name == "LATTICE_OTHER_CRATE_ONLY"
-                && hit.krate == "embed"
-                && hit.kind == Kind::Value)
+    let definitions = fixture.path().join("models/shared/src");
+    std::fs::create_dir_all(&definitions).expect("shared crate");
+    std::fs::write(
+        definitions.join("lib.rs"),
+        r#"const KEY: &str = "LATTICE_OTHER_CRATE_ONLY"; const OTHER: &str = "HOME";"#,
+    )
+    .expect("constant source");
+    let population = scan_population_under(fixture.path());
+    let hits = &population.hits;
+    assert_eq!(population.non_test_files, 2);
+    assert_eq!(hits.last().map(|h| h.krate.as_str()), Some("models/shared"));
+    assert_eq!(
+        hits.iter()
+            .filter(|h| h.kind == Kind::Presence)
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>(),
+        ["LATTICE_OTHER_CRATE_ONLY", UNRESOLVED_NAME]
     );
-    let names = names_of(&scanner.hits);
+    assert!(hits.iter().any(|hit| hit.name == "LATTICE_OTHER_CRATE_ONLY"
+        && hit.krate == "embed"
+        && hit.kind == Kind::Value));
+    let names = names_of(hits);
     let reason = config_table_agrees(&names, &BTreeSet::new())
         .expect_err("other-crate variable needs a row");
     assert!(
@@ -917,6 +935,7 @@ fn symbolic_module_closure_covers_non_metal_test_and_production_reads() {
     std::fs::write(
         &root,
         "#[cfg(all(test, not(all(target_os = \"macos\", feature = \"metal-gpu\"))))] mod stub_tests;\n\
+         #[cfg(test)] #[path = \"cpu_only.rs\"] mod alias;\n\
          #[cfg(not(feature = \"metal-gpu\"))] mod cpu_only;\n",
     )
     .expect("root");
@@ -932,34 +951,19 @@ fn symbolic_module_closure_covers_non_metal_test_and_production_reads() {
     let stub = stub.canonicalize().expect("canonical stub");
     let cpu = cpu.canonicalize().expect("canonical cpu");
     let (non_test, with_tests) = closures(fixture.path(), std::slice::from_ref(&root));
-    assert_eq!(non_test, BTreeSet::from([root.clone(), cpu.clone()]));
+    assert_eq!(non_test.len(), 2);
+    assert!(non_test.contains_key(&root) && non_test.contains_key(&cpu));
     assert_eq!(with_tests, BTreeSet::from([root, cpu.clone(), stub]));
-    let every: BTreeSet<_> = rust_sources_under(&src)
-        .into_iter()
-        .map(|path| path.canonicalize().expect("canonical source"))
-        .collect();
-    assert!(
-        every
-            .difference(&non_test.union(&with_tests).cloned().collect())
-            .next()
-            .is_none()
+    assert!(rust_sources_under(&src).into_iter().all(|p| {
+        let path = p.canonicalize().expect("canonical source");
+        non_test.contains_key(&path) || with_tests.contains(&path)
+    }));
+    let hits = resolve(
+        Scanner::scan("fixture", "src/cpu_only.rs", &non_test[&cpu]),
+        &BTreeMap::new(),
     );
-
-    let tree = syn::parse_file(&std::fs::read_to_string(cpu).expect("read cpu module"))
-        .expect("parse cpu module");
-    let consts = BTreeMap::new();
-    let mut scanner = Scanner {
-        consts: &consts,
-        krate: "fixture",
-        file: "src/cpu_only.rs",
-        scope: Vec::new(),
-        hits: Vec::new(),
-    };
-    scanner.visit_file(&tree);
     assert!(
-        scanner
-            .hits
-            .iter()
+        hits.iter()
             .any(|hit| hit.name == "LATTICE_CPU_FIXTURE" && hit.kind == Kind::Value)
     );
 }
@@ -975,25 +979,10 @@ fn inline_non_metal_test_cfg_is_not_scanned_as_production() {
         "#,
     )
     .expect("fixture syntax");
-    let consts = BTreeMap::new();
-    let mut scanner = Scanner {
-        consts: &consts,
-        krate: "fixture",
-        file: "src/lib.rs",
-        scope: Vec::new(),
-        hits: Vec::new(),
-    };
-    scanner.visit_file(&tree);
-    assert!(
-        scanner
-            .hits
-            .iter()
-            .any(|hit| hit.name == "LATTICE_CPU_FIXTURE")
+    let hits = resolve(
+        Scanner::scan("fixture", "src/lib.rs", &tree),
+        &BTreeMap::new(),
     );
-    assert!(
-        !scanner
-            .hits
-            .iter()
-            .any(|hit| hit.name == "LATTICE_TEST_FIXTURE")
-    );
+    assert!(hits.iter().any(|hit| hit.name == "LATTICE_CPU_FIXTURE"));
+    assert!(!hits.iter().any(|hit| hit.name == "LATTICE_TEST_FIXTURE"));
 }
