@@ -40,6 +40,8 @@ pub(crate) fn forward(
     }
     #[cfg(target_arch = "x86_64")]
     {
+        // A function or closure that is not inlined here is built without these two features and
+        // calls the C library for each `mul_add`. `scripts/check-encoder-fma.sh` looks for one.
         #[target_feature(enable = "avx2,fma")]
         fn fused(
             shape: Shape,
@@ -167,7 +169,11 @@ impl Lanes for Plain {
     }
     #[inline(always)]
     fn plus_product(self, a: Self, b: Self) -> Self {
-        Self(std::array::from_fn(|i| a.0[i].mul_add(b.0[i], self.0[i])))
+        let mut sum = self.0;
+        for i in 0..4 {
+            sum[i] = a.0[i].mul_add(b.0[i], sum[i]);
+        }
+        Self(sum)
     }
     // For equal lanes the two comparisons below choose +0 as the larger and -0 as the smaller.
     #[inline(always)]

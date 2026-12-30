@@ -34,6 +34,9 @@ LATTICE_GEMMA4_GATE_SKIP=1 cargo test --workspace
 # Example targets are compiled by the workspace run but their unit tests are
 # not executed there, so the tests in the encoder examples run here.
 cargo test -p lattice-model-bert --examples
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    ./scripts/check-encoder-fma.sh
+fi
 # The workspace run counts the allocations of the default kernels. The `gemm` kernels exist only
 # behind these features and only outside macOS.
 if [ "$(uname -s)" = Linux ]; then
