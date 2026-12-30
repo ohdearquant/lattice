@@ -74,7 +74,7 @@ if in_scope lattice-compute && [ "$(uname -s)" = Linux ]; then
 fi
 
 if in_scope lattice-model-bert; then
-    cargo test -p lattice-model-bert --example embedding_pair_producer
+    cargo test -p lattice-model-bert --examples
 fi
 
 if in_scope lattice-inference || in_scope lattice-embed; then
