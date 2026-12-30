@@ -41,36 +41,42 @@ weights that half precision cannot hold exactly, and it never replaces an existi
 
 ## Stored vectors
 
-An application that keeps vectors and compares them later needs to know that every vector came from the same model.
-`StrictEncoder` is the entry for that. It opens a file only when its length, its SHA-256 and the names and prefixes
-inside it match a `Pin` that the application carries.
+Convert the checkpoint outside your application. Add `crates/encoder` from this checkout as a path dependency and leave
+the `write` feature off. At startup, open the file once using a `Pin` obtained independently and a fresh `Sha256` state.
+`StrictEncoder::open` checks length, digest, source hashes, label, width and prefixes. Share one encoder across requests.
 
 ```rust,no_run
 use lattice_encoder::{Pin, Role, Sha256, StrictEncoder, WordStorage};
 
-fn search(
+fn run(
     file: std::fs::File,
     pin: Pin<'_>,
+    storage: WordStorage,
     sha256: impl Sha256,
-    question: &str,
-) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    let encoder = StrictEncoder::open(file, pin, WordStorage::Snapshot, sha256)?;
-    let mut batch = encoder.embed(Role::Query, &[question], || false)?;
-    println!("{} tokens, {}", batch.rows[0].tokens, batch.identity.model);
-    Ok(batch.rows.remove(0).vector)
+) -> Result<(), Box<dyn std::error::Error>> {
+    let encoder = StrictEncoder::open(file, pin, storage, sha256)?;
+    let saved = encoder.embed(Role::Passage, &["The lease is in drawer three."], || false)?;
+    let query = encoder.embed(Role::Query, &["Where is the lease?"], || false)?;
+    let q = &query.rows[0].vector;
+    let score: f32 = saved.rows[0].vector.iter().zip(q).map(|(d, q)| d * q).sum();
+    println!("{score}");
+    Ok(())
 }
 ```
 
-- **The caller brings SHA-256** by implementing the trait `Sha256`, so this crate stays without packages.
-- **Nothing is cut.** A blank text, or one of more than 512 tokens, refuses the whole request and names its position.
-  `count` gives the number of tokens before the call, and each row says how many were read.
-- **Requests can be stopped.** `embed` checks the caller's stop signal before tokenizing each text, before reading
-  its word rows, between successive layers and before returning. It finishes the current layer and discards the
-  entire batch if stopped.
-- **Every batch carries an `Identity`.** Store it beside the vectors, and compare two vectors only when all its fields are
-  equal. The last step uses `f64`, so the final bits differ from those of `Encoder::encode`: do not mix the two.
-- **Word rows** stay in the file (`WordStorage::PrivateFile`, when nothing else can write to it) or are kept in memory as
-  they were hashed (`WordStorage::Snapshot`).
+- **Pass raw text.** The encoder adds the role prefix once. Bound input bytes and concurrent requests in the host.
+- **Nothing is cut.** One blank text or a text over 512 tokens rejects the whole batch with its index. `count` and
+  each row's `tokens` include the prefix and both boundary marks.
+- **Normalize once.** `embed` returns unit vectors. If your store applies L2 normalization, call `means` for both roles.
+  Pass each row's `values` to the store. Sum the squares in component order in `f64`, take the square root, divide each
+  value by that length in `f64` and round each quotient to `f32`.
+- **Cancellation discards the batch.** Both calls check for a stop before tokenizing each text, before reading its word
+  rows, between layers and before returning. A layer in progress finishes first.
+- **Save the batch's `Identity`.** Compare vectors only when all fields match. Keep vectors from `Encoder::encode` in a
+  separate space because its normalization can give different final bits.
+- **Choose the word storage at startup.** `WordStorage::PrivateFile` reads rows on demand. Prevent writes and
+  truncation from before opening the file through its last use. A read-only handle alone cannot ensure this.
+  Otherwise use `WordStorage::Snapshot`. It keeps the verified rows in memory (192,028,416 bytes for this model).
 
 The crate builds on Unix systems. For other models, for downloads and for the fastest path on macOS, use
 [`lattice-embed`](https://crates.io/crates/lattice-embed).
