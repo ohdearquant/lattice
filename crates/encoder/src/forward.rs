@@ -36,8 +36,11 @@ fn rows(data: &[f32], stride: usize) -> Rows<'_> {
     Rows { data, stride }
 }
 
+// On x86-64 `project` and `normalize` must be inlined, see `lanes::forward`. Arm does not need it,
+// and with both inlined a text took 4 to 7 percent longer on an Apple M5 Pro.
+
 /// The `head` output columns of `matrix` from `at` on, for every row of `from`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
 fn project<L: Lanes>(
     from: Rows<'_>,
     matrix: &[f32],
@@ -49,6 +52,19 @@ fn project<L: Lanes>(
     let width = from.stride;
     let panels = &matrix[at * width..][..head * width];
     product::<L>(from, panels, width, Some(&bias[at..]), out, head);
+}
+
+/// Adds `change` to `hidden` and normalizes with the next two weights.
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
+fn normalize<L: Lanes>(
+    hidden: &mut [f32],
+    change: &[f32],
+    weights: &mut Weights<'_>,
+    width: usize,
+    eps: f32,
+) {
+    let (gain, shift) = (weights.take(width), weights.take(width));
+    add_and_normalize::<L>(hidden, change, gain, shift, eps);
 }
 
 /// From one embedded row for each piece to one pooled vector.
@@ -82,8 +98,7 @@ pub(crate) fn layers<L: Lanes>(
     let inner = shape.feed_forward;
     let mut work = vec![0.0; (len + attention.max(len)).max(block * (width + inner))];
 
-    let (gain, shift) = (weights.take(width), weights.take(width));
-    add_and_normalize::<L>(&mut hidden, &work[..len], gain, shift, eps);
+    normalize::<L>(&mut hidden, &work[..len], &mut weights, width, eps);
     for layer in 0..shape.layers {
         if layer != 0 && stop() {
             return None;
@@ -130,8 +145,7 @@ pub(crate) fn layers<L: Lanes>(
         let from = rows(context, width);
         let change = &mut buffer[..len];
         product::<L>(from, matrix, width, Some(bias), change, width);
-        let (gain, shift) = (weights.take(width), weights.take(width));
-        add_and_normalize::<L>(&mut hidden, change, gain, shift, eps);
+        normalize::<L>(&mut hidden, change, &mut weights, width, eps);
 
         let size = width * inner;
         let (up, first) = (weights.take(size), weights.take(inner));
