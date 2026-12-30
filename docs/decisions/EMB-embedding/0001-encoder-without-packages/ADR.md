@@ -1,8 +1,9 @@
 ---
 id: EMB0001
 title: A sentence encoder with no outside packages
-status: proposed
+status: accepted
 date: 2026-12-28
+accepted: 2026-12-29
 depends_on: []
 amends: []
 supersedes: []

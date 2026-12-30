@@ -14,7 +14,7 @@ successor below and in its old file.
 | [003](ADR-003-safetensors-loading.md)          | SafeTensors Weight Loading                                                                      |
 | [004](ADR-004-kv-cache.md)                     | KV Cache Design                                                                                 |
 | [005](ADR-005-tokenizer-architecture.md)       | Tokenizer Architecture                                                                          |
-| [006](ADR-006-speculative-decoding.md)         | Speculative Decoding                                                                            |
+| [006](ADR-006-speculative-decoding.md)         | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                |
 | [007](ADR-007-rope-positional-encoding.md)     | Rotary Positional Encoding (RoPE)                                                               |
 | [008](ADR-008-lora-injection.md)               | LoRA Injection via Trait Hook                                                                   |
 | [009](ADR-009-model-architectures.md)          | Model Architectures (BERT and Qwen3); clarification [090](ADR-090-shared-decoder-generation.md) |
@@ -30,9 +30,9 @@ successor below and in its old file.
 | [047](ADR-047-paged-kv-cache.md)               | Paged KV Cache                                                                                  |
 | [048](ADR-048-continuous-batching.md)          | Continuous Batching with Disaggregated Prefill/Decode                                           |
 | [049](ADR-049-vision-encoder.md)               | Vision Encoder                                                                                  |
-| [050](ADR-050-rejection-sampling.md)           | Rejection Sampling for Speculative Decoding                                                     |
-| [051](ADR-051-quarot-mtp-rotation.md)          | QuaRot-MTP Rotation Reconciliation                                                              |
-| [052](ADR-052-gdn-speculative-state.md)        | GDN State Management for Speculative Rollback                                                   |
+| [050](ADR-050-rejection-sampling.md)           | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                |
+| [051](ADR-051-quarot-mtp-rotation.md)          | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                |
+| [052](ADR-052-gdn-speculative-state.md)        | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                |
 | [053](ADR-053-moe-metal-dispatch.md)           | MoE Metal Dispatch with Expert Coalescing                                                       |
 
 ## lattice-embed (ADR-012 to ADR-019, ADR-121)
@@ -114,7 +114,7 @@ successor below and in its old file.
 | [071](ADR-071-gdn-state-object-priority.md)                   | GDN Recurrent State as a First-Class Serveable Object — Priority and Scope                                   | Proposed              | none                                                                           |
 | [072](ADR-072-weight-quantization-priority.md)                | Weight Quantization Priority (Metal)                                                                         | Accepted (2026-07-14) | ADR-044, 051                                                                   |
 | [073](ADR-073-kv-cache-quantization-priority.md)              | KV-Cache Quantization Priority (Metal)                                                                       | Proposed              | ADR-048, 062, 072                                                              |
-| [074](ADR-074-mtp-speculative-decoding-priority.md)           | MTP / Speculative-Decoding Priority (Metal)                                                                  | Proposed              | ADR-006, 050, 051, 073; related [090](ADR-090-shared-decoder-generation.md)    |
+| [074](ADR-074-mtp-speculative-decoding-priority.md)           | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                             | Moved                 | ADR-006, 050, 051, 073; related [090](ADR-090-shared-decoder-generation.md)    |
 | [075](ADR-075-moe-expert-offload-priority.md)                 | MoE Expert-Offload Priority (Metal)                                                                          | Proposed              | ADR-053, 072, 073, 074                                                         |
 | [076](ADR-076-adaptive-reasoning-priority.md)                 | Adaptive Reasoning-Budget Priority (Metal + CPU)                                                             | Proposed              | ADR-073, 074                                                                   |
 | [077](ADR-077-pruning-distill-priority.md)                    | Pruning + Distillation Priority (Metal + CPU)                                                                | Proposed              | ADR-060, 073, 076                                                              |
