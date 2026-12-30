@@ -37,6 +37,8 @@ fn rows(data: &[f32], stride: usize) -> Rows<'_> {
 }
 
 /// From one embedded row for each piece to one pooled vector.
+///
+/// `hidden` holds at least one row: every tokenized text has its start and end marks.
 #[inline(always)]
 pub(crate) fn layers<L: Lanes>(
     shape: Shape,
@@ -47,6 +49,7 @@ pub(crate) fn layers<L: Lanes>(
 ) -> Option<Vec<f32>> {
     let Shape { width, eps, .. } = shape;
     let count = hidden.len() / width;
+    debug_assert_ne!(count, 0);
     let head = width / shape.heads;
     let scale = 1.0 / (head as f32).sqrt();
     // Scores are computed for whole panels of keys; those after `count` are never read.
@@ -55,7 +58,8 @@ pub(crate) fn layers<L: Lanes>(
     let mut weights = Weights(weights);
     let len = hidden.len();
     let attention = 3 * len + len.max(count * keys + keys * head + count);
-    // Keep short inputs in one pass. Split longer ones at a six-row tile boundary.
+    // Up to 192 rows take one feed-forward pass. More take two, the first ending at a six-row
+    // tile boundary. The limit trades buffer size against passes and does not change the result.
     let block = if count <= 192 {
         count
     } else {
