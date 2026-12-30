@@ -29,6 +29,18 @@ assert.deepEqual(
   'optionalDependencies must match the supported native prebuild packages'
 )
 
+// `npm ci` looks an entry without a version up in the registry, so a lock file
+// without these versions passes until the packages are published and fails from
+// then on. A locked version needs no lookup, before or after the release.
+const lock = JSON.parse(await readFile(new URL('../package-lock.json', import.meta.url), 'utf8'))
+for (const [name, version] of Object.entries(packageJson.optionalDependencies)) {
+  assert.equal(
+    lock.packages[`node_modules/${name}`]?.version,
+    version,
+    `package-lock.json must lock ${name} at ${version}`
+  )
+}
+
 const rows = JSON.parse(await readFile(new URL('./prebuild-matrix.json', import.meta.url), 'utf8'))
 const matrixTargets = rows.map(row => row.target)
 
