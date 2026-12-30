@@ -75,7 +75,7 @@ Two lines of ADR-099 cannot hold for 8-bit arithmetic: scores within 1e-5 of the
 
 Queries and passages are both embedded in 8 bits. The mean difference decides. Its 95% interval from resampled queries is reported next to it, with the share of queries whose first ten results change. If the mean meets the limit and the lower end of the interval does not, the result still passes, and the sentence that states the result also states the interval.
 
-The data come from two archives of the BEIR collection, with the checksums it publishes: `arguana.zip` (MD5 `8ad3e3c2a5867cdced806d6503f29b99`) and `cqadupstack.zip` (MD5 `4e41456d7df8ee7760a7f866133bda78`), from which only the forum `android` is used. An archive with another checksum is not used. ArguAna has 8,674 passages and 1,406 queries, which are long. The forum has 22,998 passages and 699 queries, which are short questions.
+The data come from two archives of the BEIR collection, with the checksums it publishes: `arguana.zip` (MD5 `8ad3e3c2a5867cdced806d6503f29b99`) and `cqadupstack.zip` (MD5 `4e41456d7df8ee7760a7f866133bda78`), from which only the forum `android` is used. An archive with another checksum is not used. ArguAna has 8,674 passages and 1,406 queries, which are long. The forum has 22,998 passages and 699 queries, which are short questions. Five judgments of ArguAna name a passage that the archive does not have. Their queries stay in the mean and count as not found on both paths.
 
 The archives are downloaded for this test only. They carry licenses of their own, so they are not stored in this repository and not passed on.
 
@@ -92,6 +92,20 @@ Each step is a separate change. A limit is not moved after it has been measured.
 5. **Service and identity.** The choice in `lattice-embed` and the cross-encoder. The identity of a converted model differs from the 32-bit one, and the identity of a 32-bit model is the same as before the change.
 
 If the speed limits are still missed after step 4, the time outside the four products is measured next, before any further change of precision.
+
+### Result of step 2
+
+The feed-forward step meets every limit, for the mean and for the lower end of the interval. The one change that step 2 allows was not used. Measured on 2026-12-30 on an Apple M6 with `crates/models/bert/examples/retrieval_quality.rs`. Each cell gives the 32-bit value, the change and its 95% interval. The last column is the share of queries whose first ten results change.
+
+| Model                              | Data      | nDCG@10                               | Recall@10                            | Changed |
+| ---------------------------------- | --------- | ------------------------------------- | ------------------------------------ | ------- |
+| BGE-small-en-v1.5                  | ArguAna   | 0.6059, -0.0022 (-0.0047 to +0.0004)  | 0.8599, -0.0021 (-0.0071 to +0.0021) | 76%     |
+| BGE-small-en-v1.5                  | `android` | 0.4767, +0.0013 (-0.0015 to +0.0042)  | 0.6075, -0.0010 (-0.0052 to +0.0032) | 87%     |
+| all-MiniLM-L6-v2                   | ArguAna   | 0.5040, +0.0006 (-0.0026 to +0.0039)  | 0.7902, 0.0000 (-0.0071 to +0.0071)  | 77%     |
+| all-MiniLM-L6-v2                   | `android` | 0.5381, +0.0009 (-0.0016 to +0.0032)  | 0.6647, +0.0004 (-0.0036 to +0.0036) | 85%     |
+| ms-marco-MiniLM-L-6-v2, re-ranking | `android` | 0.4675, +0.00005 (-0.0017 to +0.0020) | not a limit                          | 52%     |
+
+multilingual-e5-small is not part of the decision and was measured with it for information. On `android` it does not lose: nDCG@10 changes by +0.0044 (+0.0012 to +0.0080) and Recall@10 by +0.0053 (-0.0018 to +0.0129). On ArguAna it does: nDCG@10 falls by 0.0049 (interval -0.0085 to -0.0012) and Recall@10 by 0.0093 (-0.0164 to -0.0021). The two means are just inside the limits of the table and the lower ends are not. This record does not offer 8 bits for that model.
 
 ### What is known about speed
 
