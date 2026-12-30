@@ -122,6 +122,27 @@ fn exp<L: Lanes>(x: L) -> L {
         .mul(n.power_of_two())
 }
 
+/// Maximum per lane, starting with a possibly incomplete block.
+#[inline(always)]
+pub(crate) fn score_max<L: Lanes>(blocks: &[[f32; 4]], last: &[f32; 4]) -> [f32; 4] {
+    let (groups, tail) = blocks.as_chunks::<4>();
+    let mut max = L::load(last);
+    if let Some((first, rest)) = groups.split_first() {
+        let mut peaks = first.each_ref().map(L::load);
+        for group in rest {
+            for i in 0..4 {
+                peaks[i] = peaks[i].max(L::load(&group[i]));
+            }
+        }
+        let [a, b, c, d] = peaks;
+        max = max.max(a.max(b).max(c.max(d)));
+    }
+    let include = |m: L, x: &[f32; 4]| m.max(L::load(x));
+    let mut lanes = [0.0; 4];
+    tail.iter().fold(max, include).store(&mut lanes);
+    lanes
+}
+
 /// Replaces each score `x` of a row by `e^((x - max) * scale)` and returns their sum.
 #[inline(always)]
 pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
@@ -129,11 +150,7 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
     let mut last = [f32::NEG_INFINITY; 4];
     last[..rest.len()].copy_from_slice(rest);
 
-    let max = blocks
-        .iter()
-        .fold(L::load(&last), |max, x| max.max(L::load(x)));
-    let mut lanes = [0.0; 4];
-    max.store(&mut lanes);
+    let lanes = score_max::<L>(blocks, &last);
     let [a, b, c, d] = lanes.map(L::splat);
     let max = a.max(b).max(c.max(d));
     let scale = L::splat(scale);

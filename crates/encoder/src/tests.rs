@@ -751,6 +751,42 @@ fn a_product_is_the_sum_of_its_terms() {
 }
 
 #[test]
+fn the_score_max_keeps_each_lane_of_the_serial_scan() {
+    fn check<L: Lanes>(scores: &[f32]) {
+        let (blocks, tail) = scores.as_chunks::<4>();
+        let mut last = [f32::NEG_INFINITY; 4];
+        last[..tail.len()].copy_from_slice(tail);
+        let mut expected = [0.0; 4];
+        blocks
+            .iter()
+            .fold(L::load(&last), |m, x| m.max(L::load(x)))
+            .store(&mut expected);
+        let got = crate::kernels::score_max::<L>(blocks, &last);
+        let bits = |x: f32| if x.is_nan() { u32::MAX } else { x.to_bits() };
+        assert_eq!(got.map(bits), expected.map(bits));
+    }
+
+    for count in [3, 4, 15, 16, 17, 31, 32, 33, 511, 512] {
+        let mut row = vec![-2.0; count];
+        for peak in 0..count {
+            row[peak] = -1.0;
+            check::<Fast>(&row);
+            row[peak] = -2.0;
+        }
+        for (i, x) in row.iter_mut().enumerate() {
+            *x = if i % 8 < 4 { -0.0 } else { 0.0 };
+        }
+        check::<Fast>(&row);
+        if count >= 32 {
+            row[4] = f32::from_bits(0x7fc0_0001);
+            row[16] = f32::from_bits(0x7fc0_0002);
+            check::<Plain>(&row);
+            check::<Fast>(&row);
+        }
+    }
+}
+
+#[test]
 fn softmax_and_gelu_are_close_to_their_definitions() {
     let mut noise = Noise(2);
     for count in [1, 3, 4, 17] {
