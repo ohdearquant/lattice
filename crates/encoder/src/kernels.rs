@@ -46,9 +46,10 @@ pub(crate) fn product<L: Lanes>(
         let panel = blocks(panel);
         let mut row = 0;
         while row < count {
-            // One or two rows left over would wait for each addition, so they join a group of four.
+            // A short remainder waits for each addition, so the last rows are split more evenly.
             let rows = match count - row {
                 7 | 8 => 4,
+                9 if cfg!(target_arch = "aarch64") => 4,
                 left => left.min(6),
             };
             let data = &a.data[row * a.stride..];
