@@ -373,7 +373,8 @@ REAL_PREBUILD_MATRIX_ASSERT="$REPO/npm/lattice-embed-native/scripts/assert-prebu
 REAL_PREBUILD_MATRIX_ROWS="$REPO/npm/lattice-embed-native/scripts/prebuild-matrix.json"
 REAL_PREBUILD_WORKFLOW="$REPO/.github/workflows/npm-prebuild.yml"
 REAL_NATIVE_PKGJSON="$REPO/npm/lattice-embed-native/package.json"
-for f in "$REAL_PREBUILD_MATRIX_ASSERT" "$REAL_PREBUILD_MATRIX_ROWS" "$REAL_PREBUILD_WORKFLOW" "$REAL_NATIVE_PKGJSON"; do
+REAL_NATIVE_LOCK="$REPO/npm/lattice-embed-native/package-lock.json"
+for f in "$REAL_PREBUILD_MATRIX_ASSERT" "$REAL_PREBUILD_MATRIX_ROWS" "$REAL_PREBUILD_WORKFLOW" "$REAL_NATIVE_PKGJSON" "$REAL_NATIVE_LOCK"; do
   if [ ! -f "$f" ]; then
     echo "FATAL: $f not found -- has it moved?" >&2
     exit 1
@@ -381,8 +382,8 @@ for f in "$REAL_PREBUILD_MATRIX_ASSERT" "$REAL_PREBUILD_MATRIX_ROWS" "$REAL_PREB
 done
 
 # Build a fixture tree with the REAL assert-prebuild-matrix.mjs, the REAL
-# prebuild-matrix.json target list beside it, and the REAL
-# npm-prebuild.yml workflow at the same relative depth
+# prebuild-matrix.json target list beside it, the REAL package-lock.json, and
+# the REAL npm-prebuild.yml workflow at the same relative depth
 # assert-prebuild-matrix.mjs resolves them at (three directories up from
 # itself: scripts/ -> lattice-embed-native/ -> npm/ -> root), so the
 # assertion's own workflow-path resolution runs for real against $1's own
@@ -393,6 +394,7 @@ build_prebuild_matrix_fixture_root() {  # $1=fixture root
   mkdir -p "$native/scripts" "$root/.github/workflows"
   cp "$REAL_PREBUILD_MATRIX_ASSERT" "$native/scripts/assert-prebuild-matrix.mjs"
   cp "$REAL_PREBUILD_MATRIX_ROWS" "$native/scripts/prebuild-matrix.json"
+  cp "$REAL_NATIVE_LOCK" "$native/package-lock.json"
   cp "$REAL_PREBUILD_WORKFLOW" "$root/.github/workflows/npm-prebuild.yml"
 }
 
@@ -432,6 +434,26 @@ if printf '%s' "$OUT" | grep -qF "COMPLETENESS_GUARD_PASSED"; then
   echo "  PASS:   -> guard reached the end of platform_matrix_completeness_guard"; pass=$((pass+1))
 else
   echo "  FAIL:   -> did not reach end of function (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+fi
+
+# (h7) the same real metadata with one platform package left without a version
+#      in package-lock.json. `npm ci` accepts that only until the package is
+#      published, so it must fail closed.
+build_prebuild_matrix_fixture_root "$MSB/h7-lock-without-version"
+NATIVE="$MSB/h7-lock-without-version/npm/lattice-embed-native"
+cp "$REAL_NATIVE_PKGJSON" "$NATIVE/package.json"
+node -e '
+  const fs = require("fs")
+  const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
+  delete lock.packages["node_modules/@khive-ai/lattice-embed-linux-x64-gnu"].version
+  fs.writeFileSync(process.argv[1], JSON.stringify(lock, null, 2))
+' "$NATIVE/package-lock.json"
+run_completeness_case "$NATIVE" "darwin-arm64"; rc=$?
+check "(h7) real assert-prebuild-matrix.mjs: lock entry without a version fails closed" 1 $rc
+if printf '%s' "$OUT" | grep -qF "must lock @khive-ai/lattice-embed-linux-x64-gnu at"; then
+  echo "  PASS:   -> lock diagnostic printed"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> missing lock diagnostic (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
 fi
 
 echo
