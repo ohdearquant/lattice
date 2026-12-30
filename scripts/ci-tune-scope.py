@@ -97,7 +97,9 @@ def app_docs(paths, base, rev):
         return False
 
     # Include multiline literal references. Keep the packaging script as a positive control.
-    names = {p.split("/")[-1].lower() for p in paths} | {"cargo_pkg_readme"}
+    names = {p.split("/")[-1].lower() for p in paths}
+    # A concat! can put the README stem and the Markdown suffix in separate literals.
+    names.update(("cargo_pkg_readme", 'readme"', '".md"'))
     flags = [arg for name in sorted(names) for arg in ("-e", name)]
     lines = git("grep", "-ahiF", "-e", "cargo build --release", *flags, rev, "--",
                 "*.rs", "scripts/build-app-bins.sh")
