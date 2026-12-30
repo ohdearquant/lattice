@@ -283,8 +283,7 @@ fn wide_tiles_match_every_bit_and_keep_the_stride() {
     use crate::kernels::{PANEL, Rows, product};
 
     if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
-        // A skip on a CI machine would read as a pass.
-        assert!(std::env::var_os("CI").is_none(), "needs AVX2 and FMA");
+        // `scripts/check-encoder-fma.sh` fails on a CI machine that would skip this.
         return;
     }
     let (columns, stride) = (3 * PANEL, 3 * PANEL + 5);
