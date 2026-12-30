@@ -289,6 +289,19 @@ fn refuses_invalid_revision_and_preserves_existing_output() {
     );
 }
 
+fn published_rows(name: &str, digest: &str, prefix: &str) -> Vec<Reference> {
+    let data = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).unwrap();
+    assert_eq!(
+        lattice_inference_core::hex_lower(&Sha256::digest(&data)),
+        digest,
+        "{name}"
+    );
+    let rows: Vec<Reference> = serde_json::from_slice(&data).unwrap();
+    assert_eq!(rows.len(), 5, "{name}");
+    assert!(rows.iter().all(|r| r.prompt_prefix == prefix), "{name}");
+    rows
+}
+
 #[test]
 #[ignore = "set LATTICE_E5_DIR to the published E5 checkpoint in a repository checkout"]
 fn real_encoder_matches_published() {
@@ -303,15 +316,17 @@ fn real_encoder_matches_published() {
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
     );
     // EMB0001 D2 compares the published GELU. The older BERT uses the tanh approximation.
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../embed/tests/fixtures/embed_parity_v1/multilingual_e5_small.json");
-    let data = fs::read(fixture).unwrap();
-    assert_eq!(
-        lattice_inference_core::hex_lower(&Sha256::digest(&data)),
-        "6a039c1fcd14f6621dd45f85ed13934b1ffd9c9e7a1e3df06108f6f42f9f8c97"
+    let mut rows = published_rows(
+        "../../embed/tests/fixtures/embed_parity_v1/multilingual_e5_small.json",
+        "6a039c1fcd14f6621dd45f85ed13934b1ffd9c9e7a1e3df06108f6f42f9f8c97",
+        "passage: ",
     );
-    let rows: Vec<Reference> = serde_json::from_slice(&data).unwrap();
-    assert_eq!(rows.len(), 5);
-    assert!(rows.iter().all(|r| r.prompt_prefix == "passage: "));
+    // The query reference uses transformers 4.57.6 and torch 2.8.0 CPU eager in f32,
+    // with mean pooling and normalization in f64 before rounding to f32.
+    rows.extend(published_rows(
+        "tests/fixtures/multilingual_e5_small_query.json",
+        "a146ee26ebf04758f196ca43d6570318a8e61ff84dd85902fc34fca20057b24f",
+        "query: ",
+    ));
     compare(dir, "614241f6", 384, rows);
 }
