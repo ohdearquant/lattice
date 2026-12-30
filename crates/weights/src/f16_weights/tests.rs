@@ -81,6 +81,91 @@ fn test_bulk_f32_to_f16_matches_scalar() {
     assert_eq!(dst_bulk, dst_scalar);
 }
 
+/// Every finite half with, above it, the midpoint to its neighbour and the single-precision values
+/// on both sides of that midpoint. The expected bits follow from the construction, so a rounding
+/// fault shared by the bulk and the scalar path fails here too.
+#[test]
+fn bulk_narrowing_rounds_every_interval_to_nearest_even() {
+    let mut src = Vec::new();
+    let mut expected = Vec::new();
+    for h in 0u16..0x7c00 {
+        let low = F16(h).to_f32();
+        // Past the largest finite half the next step would be 2^16, which is written as infinity.
+        let high = if h == 0x7bff {
+            65536.0
+        } else {
+            F16(h + 1).to_f32()
+        };
+        let middle = low + (high - low) * 0.5;
+        let below = f32::from_bits(middle.to_bits() - 1);
+        let above = f32::from_bits(middle.to_bits() + 1);
+        for (value, bits) in [(low, h), (below, h), (middle, h + (h & 1)), (above, h + 1)] {
+            src.extend([value, -value]);
+            expected.extend([bits, bits | 0x8000]);
+        }
+    }
+    for (value, bits) in [
+        (f32::from_bits(1), 0x0000),
+        (65536.0, 0x7c00),
+        (f32::MAX, 0x7c00),
+        (f32::INFINITY, 0x7c00),
+    ] {
+        src.extend([value, -value]);
+        expected.extend([bits, bits | 0x8000]);
+    }
+
+    let scalar: Vec<u16> = src.iter().map(|&v| F16::from_f32(v).0).collect();
+    assert!(scalar == expected, "scalar narrowing");
+    // Eight starts put each value in every lane of a block and in the scalar tail.
+    for start in 0..8 {
+        let mut got = vec![0u16; src.len() - start];
+        f32_to_f16_slice(&src[start..], &mut got);
+        let wrong = got.iter().zip(&expected[start..]).position(|(g, e)| g != e);
+        assert_eq!(
+            wrong.map(|i| (src[start + i], got[i], expected[start + i])),
+            None,
+            "(value, got, expected) with start {start}"
+        );
+    }
+}
+
+#[test]
+fn bulk_narrowing_keeps_nan_and_its_sign() {
+    // Quiet, quiet with payload, signaling, and a payload that lies only in the dropped bits.
+    let patterns = [0x7fc0_0000u32, 0x7fd5_5555, 0x7fa0_0000, 0x7f80_0001];
+    let src: Vec<f32> = (0..16)
+        .map(|i| f32::from_bits(patterns[i % 4] | if i & 4 == 0 { 0 } else { 0x8000_0000 }))
+        .collect();
+    let mut got = vec![0u16; src.len()];
+    f32_to_f16_slice(&src, &mut got);
+    for (v, h) in src.iter().zip(&got) {
+        assert!(
+            F16(*h).to_f32().is_nan(),
+            "{:#010x} -> {h:#06x}",
+            v.to_bits()
+        );
+        assert_eq!(
+            u32::from(h >> 15),
+            v.to_bits() >> 31,
+            "{:#010x}",
+            v.to_bits()
+        );
+    }
+}
+
+#[test]
+fn bulk_widening_matches_scalar_for_every_half() {
+    let src: Vec<u16> = (0..=u16::MAX).collect();
+    let mut got = vec![0.0f32; src.len()];
+    f16_to_f32_slice(&src, &mut got);
+    for (h, w) in src.iter().zip(&got) {
+        let scalar = F16(*h).to_f32();
+        // The hardware returns a signaling NaN quiet; the scalar path keeps it signaling.
+        let quiet = if scalar.is_nan() { 0x0040_0000 } else { 0 };
+        assert_eq!(w.to_bits() | quiet, scalar.to_bits() | quiet, "{h:#06x}");
+    }
+}
+
 #[test]
 fn test_f16_moe_router_shape_validation() {
     let router = F16MoeRouter::new(vec![F16::ONE.0; 6], 3, 2, 2).expect("valid router shape");
