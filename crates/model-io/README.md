@@ -80,15 +80,15 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 12    | 5002 | 271     | 307   | 109   | 23          | 3        |
-| total  | 12    | 5002 | 271     | 307   | 109   | 23          | 3        |
+| `src/` | 12    | 5041 | 276     | 308   | 110   | 24          | 3        |
+| total  | 12    | 5041 | 276     | 308   | 110   | 24          | 3        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size    |
 | --------- | ----- | ------- |
 | `.md`     | 1     | 547 B   |
-| `.toml`   | 1     | 2.6 KiB |
+| `.toml`   | 1     | 2.3 KiB |
 
 <!-- generated:stats:end -->
 
