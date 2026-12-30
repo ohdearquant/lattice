@@ -265,7 +265,7 @@ internal implementation detail and must not be stored for use across process ver
 
 There are 16 independent LRU shards. The first SHA-256 output byte selects a shard with
 `key[0] & 15`; this mask is valid only because the shard count is a power of two, which is checked
-at compile time. Each shard owns an `RwLock<LruCache<...>>`; a lookup takes the write lock because
+at compile time. Each shard owns an `RwLock<Slots<...>>`; a lookup takes the write lock because
 an LRU hit promotes its entry. Hit and miss counters are shard-local relaxed atomics and aggregate
 into `CacheStats` or `ShardStats` without a global cache lock. Sharding reduces unrelated write
 contention, while allowing eviction and recency to remain local to a shard.

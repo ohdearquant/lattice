@@ -115,7 +115,7 @@ fann (7.7K)                                      ← depends on lora (LoRA descr
 inference (~118K)                                 ← depends on inference-core + tokenizer + grammar + weights + quant + arch + compute + model-io;
                                                    optional metal-runtime under `metal-gpu`;
     |                                               optional dep on fann (`mixture` or `metal-gpu` feature)
-embed (12K)   tune (20K)   serve               ← embed uses inference; tune uses fann + inference;
+embed (12K)   tune (20K)   serve               ← embed uses inference-core + inference; tune uses fann + inference;
                                                  serve (application) uses inference (`serving-support`) + tokenizer + weights
 ```
 

@@ -28,8 +28,7 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# Caching
-lru = "0.18.2"
+# Cache keys and checkpoint digests
 sha2 = { workspace = true }
 
 # Error handling

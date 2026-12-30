@@ -702,7 +702,10 @@ pub(super) fn generic_round_under_fault(state: &mut MetalQwen35State) -> Command
 fn mtp_kv_row(
     v: &crate::speculative::MtpVerifier<'_>,
     row: usize,
-) -> (Vec<half::f16>, Vec<half::f16>) {
+) -> (
+    Vec<lattice_weights::f16_weights::F16>,
+    Vec<lattice_weights::f16_weights::F16>,
+) {
     let kv_dim = v.config.num_key_value_heads * v.config.head_dim;
     (
         v.cache.k_buffer(0)[row * kv_dim..(row + 1) * kv_dim].to_vec(),
@@ -717,7 +720,10 @@ fn mtp_reference_row(
     token: u32,
     position: usize,
     hidden: &[f32],
-) -> (Vec<half::f16>, Vec<half::f16>) {
+) -> (
+    Vec<lattice_weights::f16_weights::F16>,
+    Vec<lattice_weights::f16_weights::F16>,
+) {
     let mut v = crate::speculative::MtpVerifier::new(
         head.cfg.clone(),
         &head.weights,

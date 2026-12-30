@@ -49,6 +49,22 @@ impl F16 {
     pub fn to_f32(self) -> f32 {
         f16_bits_to_f32(self.0)
     }
+
+    /// **Unstable**: [`f32_to_f16_slice`] into typed storage.
+    pub fn narrow_slice(src: &[f32], dst: &mut [Self]) {
+        // SAFETY: `F16` is `repr(transparent)` over `u16`, so the length, layout and validity of
+        // the slice are unchanged, and the exclusive borrow of `dst` lasts for the call.
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), dst.len()) };
+        f32_to_f16_slice(src, dst);
+    }
+
+    /// **Unstable**: [`f16_to_f32_slice`] from typed storage.
+    pub fn widen_slice(src: &[Self], dst: &mut [f32]) {
+        // SAFETY: as in `narrow_slice`, for a shared borrow.
+        let src = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), src.len()) };
+        f16_to_f32_slice(src, dst);
+    }
 }
 
 /// **Unstable**: bulk f16-to-f32 conversion; SIMD path selection may change.
@@ -73,9 +89,18 @@ pub fn f16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
         }
     }
 
-    // Note: aarch64 NEON fp16 intrinsics (vcvt_f32_f16, vreinterpret_f16_u16) require the
-    // unstable `stdarch_neon_f16` feature as of Rust 1.87. The scalar path below is used
-    // on all non-x86_64 targets until the NEON fp16 API stabilises.
+    #[cfg(target_arch = "aarch64")]
+    let (src, dst) = {
+        let whole = src.len() - src.len() % 8;
+        let (blocks, src) = src.split_at(whole);
+        let (wide, dst) = dst.split_at_mut(whole);
+        for (h, w) in blocks.chunks_exact(8).zip(wide.chunks_exact_mut(8)) {
+            // SAFETY: both chunks hold eight elements, and NEON is part of the aarch64 baseline.
+            unsafe { widen_neon(h.as_ptr(), w.as_mut_ptr()) };
+        }
+        (src, dst)
+    };
+
     for (s, d) in src.iter().copied().zip(dst.iter_mut()) {
         *d = F16(s).to_f32();
     }
@@ -103,9 +128,64 @@ pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
         }
     }
 
-    // See f16_to_f32_slice — scalar fallback until NEON fp16 stabilises.
+    #[cfg(target_arch = "aarch64")]
+    let (src, dst) = {
+        let whole = src.len() - src.len() % 8;
+        let (blocks, src) = src.split_at(whole);
+        let (narrow, dst) = dst.split_at_mut(whole);
+        for (w, h) in blocks.chunks_exact(8).zip(narrow.chunks_exact_mut(8)) {
+            // SAFETY: both chunks hold eight elements, and NEON is part of the aarch64 baseline.
+            unsafe { narrow_neon(w.as_ptr(), h.as_mut_ptr()) };
+        }
+        (src, dst)
+    };
+
     for (s, d) in src.iter().copied().zip(dst.iter_mut()) {
         *d = F16::from_f32(s).0;
+    }
+}
+
+// The conversions between half and single precision are baseline NEON instructions, but the
+// intrinsics that name them are not stable at the supported Rust version. Both honour the default
+// rounding mode, nearest even, and return a signaling NaN quiet.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn widen_neon(src: *const u16, dst: *mut f32) {
+    use std::arch::aarch64::{float32x4_t, vld1q_u16, vst1q_f32};
+    let (low, high): (float32x4_t, float32x4_t);
+    // SAFETY: the caller passes eight readable `src` and eight writable `dst` elements. The
+    // instructions touch only the named registers.
+    unsafe {
+        std::arch::asm!(
+            "fcvtl {low:v}.4s, {half:v}.4h",
+            "fcvtl2 {high:v}.4s, {half:v}.8h",
+            half = in(vreg) vld1q_u16(src),
+            low = out(vreg) low,
+            high = lateout(vreg) high,
+            options(pure, nomem, nostack),
+        );
+        vst1q_f32(dst, low);
+        vst1q_f32(dst.add(4), high);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn narrow_neon(src: *const f32, dst: *mut u16) {
+    use std::arch::aarch64::{uint16x8_t, vld1q_f32, vst1q_u16};
+    let half: uint16x8_t;
+    // SAFETY: the caller passes eight readable `src` and eight writable `dst` elements. The
+    // instructions touch only the named registers.
+    unsafe {
+        std::arch::asm!(
+            "fcvtn {half:v}.4h, {low:v}.4s",
+            "fcvtn2 {half:v}.8h, {high:v}.4s",
+            low = in(vreg) vld1q_f32(src),
+            high = in(vreg) vld1q_f32(src.add(4)),
+            half = out(vreg) half,
+            options(pure, nomem, nostack),
+        );
+        vst1q_u16(dst, half);
     }
 }
 

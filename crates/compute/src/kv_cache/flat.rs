@@ -10,7 +10,7 @@
 //! Storage format: f16 (half-precision) to halve memory footprint vs f32.
 //! Writes convert f32→f16; reads dequantize f16→f32 via `read_k_into`/`read_v_into`.
 
-use half::f16;
+use lattice_weights::f16_weights::F16;
 
 use lattice_inference_core::InferenceError;
 
@@ -43,7 +43,7 @@ impl FlatKVCacheConfig {
 
     /// **Unstable**: total memory footprint in bytes (f16 = 2 bytes per element).
     pub fn total_bytes(&self) -> usize {
-        2 * self.num_layers * self.layer_capacity() * std::mem::size_of::<f16>()
+        2 * self.num_layers * self.layer_capacity() * std::mem::size_of::<F16>()
     }
 
     /// **Unstable**: a configuration for `num_layers` layers of `num_kv_heads` key-value heads of
@@ -73,9 +73,9 @@ impl FlatKVCacheConfig {
 #[derive(Debug)]
 pub struct FlatKVCache {
     /// Per-layer K cache, each `[max_seq_len * kv_dim]` f16 elements.
-    k: Vec<Vec<f16>>,
+    k: Vec<Vec<F16>>,
     /// Per-layer V cache, each `[max_seq_len * kv_dim]` f16 elements.
-    v: Vec<Vec<f16>>,
+    v: Vec<Vec<F16>>,
     /// Current number of tokens cached (same across all layers).
     seq_len: usize,
     /// Config.
@@ -109,8 +109,8 @@ impl FlatKVCache {
     pub fn new(config: FlatKVCacheConfig) -> Self {
         let cap = config.layer_capacity();
         let num_layers = config.num_layers;
-        let k = (0..num_layers).map(|_| vec![f16::ZERO; cap]).collect();
-        let v = (0..num_layers).map(|_| vec![f16::ZERO; cap]).collect();
+        let k = (0..num_layers).map(|_| vec![F16::ZERO; cap]).collect();
+        let v = (0..num_layers).map(|_| vec![F16::ZERO; cap]).collect();
         Self {
             k,
             v,
@@ -152,7 +152,7 @@ impl FlatKVCache {
         // instead of failing, so each layer's byte size is checked against it here.
         if config.num_layers > 0
             && layer_cap
-                .checked_mul(std::mem::size_of::<f16>())
+                .checked_mul(std::mem::size_of::<F16>())
                 .is_none_or(|bytes| bytes > isize::MAX as usize)
         {
             return Err(InferenceError::InvalidInput(format!(
@@ -162,7 +162,7 @@ impl FlatKVCache {
         // Total element count across both K and V sides: 2 * num_layers * layer_cap.
         validated_total_elements(config.num_layers, layer_cap)?;
 
-        if config.num_layers > isize::MAX as usize / std::mem::size_of::<Vec<f16>>() {
+        if config.num_layers > isize::MAX as usize / std::mem::size_of::<Vec<F16>>() {
             return Err(InferenceError::InvalidInput(format!(
                 "num_layers ({}) exceeds the maximum outer vector allocation",
                 config.num_layers
@@ -170,11 +170,11 @@ impl FlatKVCache {
         }
 
         let num_layers = config.num_layers;
-        let k: Vec<Vec<f16>> = (0..num_layers)
-            .map(|_| vec![f16::ZERO; layer_cap])
+        let k: Vec<Vec<F16>> = (0..num_layers)
+            .map(|_| vec![F16::ZERO; layer_cap])
             .collect();
-        let v: Vec<Vec<f16>> = (0..num_layers)
-            .map(|_| vec![f16::ZERO; layer_cap])
+        let v: Vec<Vec<F16>> = (0..num_layers)
+            .map(|_| vec![F16::ZERO; layer_cap])
             .collect();
         Ok(Self {
             k,
@@ -254,12 +254,8 @@ impl FlatKVCache {
         }
 
         let offset = self.seq_len * kv_dim;
-        for (i, &val) in k_token.iter().enumerate() {
-            self.k[layer][offset + i] = f16::from_f32(val);
-        }
-        for (i, &val) in v_token.iter().enumerate() {
-            self.v[layer][offset + i] = f16::from_f32(val);
-        }
+        F16::narrow_slice(k_token, &mut self.k[layer][offset..offset + kv_dim]);
+        F16::narrow_slice(v_token, &mut self.v[layer][offset..offset + kv_dim]);
 
         // Mark this layer as written for the current token position.
         // `advance()` uses this to enforce the layer-completeness contract.
@@ -393,12 +389,14 @@ impl FlatKVCache {
         }
 
         let offset = self.seq_len * kv_dim;
-        for (i, &val) in k_tokens[..total].iter().enumerate() {
-            self.k[layer][offset + i] = f16::from_f32(val);
-        }
-        for (i, &val) in v_tokens[..total].iter().enumerate() {
-            self.v[layer][offset + i] = f16::from_f32(val);
-        }
+        F16::narrow_slice(
+            &k_tokens[..total],
+            &mut self.k[layer][offset..offset + total],
+        );
+        F16::narrow_slice(
+            &v_tokens[..total],
+            &mut self.v[layer][offset..offset + total],
+        );
         Ok(())
     }
 
@@ -457,9 +455,7 @@ impl FlatKVCache {
             "output buffer too small: need {end}, got {}",
             buf.len()
         );
-        for (i, &h) in self.k[layer][..end].iter().enumerate() {
-            buf[i] = h.to_f32();
-        }
+        F16::widen_slice(&self.k[layer][..end], &mut buf[..end]);
     }
 
     /// **Unstable**: dequantize V slice for a layer into `buf` up to current seq_len.
@@ -473,16 +469,14 @@ impl FlatKVCache {
             "output buffer too small: need {end}, got {}",
             buf.len()
         );
-        for (i, &h) in self.v[layer][..end].iter().enumerate() {
-            buf[i] = h.to_f32();
-        }
+        F16::widen_slice(&self.v[layer][..end], &mut buf[..end]);
     }
 
     /// **Unstable**: read K slice for a layer up to current seq_len (f16).
     ///
     /// Use `read_k_into` for f32 dequantized access.
     #[inline]
-    pub fn get_k_f16(&self, layer: usize) -> &[f16] {
+    pub fn get_k_f16(&self, layer: usize) -> &[F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         let end = self.seq_len * self.config.kv_dim();
         &self.k[layer][..end]
@@ -492,7 +486,7 @@ impl FlatKVCache {
     ///
     /// Use `read_v_into` for f32 dequantized access.
     #[inline]
-    pub fn get_v_f16(&self, layer: usize) -> &[f16] {
+    pub fn get_v_f16(&self, layer: usize) -> &[F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         let end = self.seq_len * self.config.kv_dim();
         &self.v[layer][..end]
@@ -505,7 +499,9 @@ impl FlatKVCache {
     pub fn get_k(&self, layer: usize) -> Vec<f32> {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         let end = self.seq_len * self.config.kv_dim();
-        self.k[layer][..end].iter().map(|h| h.to_f32()).collect()
+        let mut wide = vec![0.0; end];
+        F16::widen_slice(&self.k[layer][..end], &mut wide);
+        wide
     }
 
     /// **Unstable**: read V slice for a layer up to current seq_len, dequantizing to f32.
@@ -515,12 +511,14 @@ impl FlatKVCache {
     pub fn get_v(&self, layer: usize) -> Vec<f32> {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         let end = self.seq_len * self.config.kv_dim();
-        self.v[layer][..end].iter().map(|h| h.to_f32()).collect()
+        let mut wide = vec![0.0; end];
+        F16::widen_slice(&self.v[layer][..end], &mut wide);
+        wide
     }
 
     /// **Unstable**: mutable K slice for in-place f16 operations (e.g. RoPE applied in f16).
     #[inline]
-    pub fn get_k_mut(&mut self, layer: usize) -> &mut [f16] {
+    pub fn get_k_mut(&mut self, layer: usize) -> &mut [F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         let end = self.seq_len * self.config.kv_dim();
         &mut self.k[layer][..end]
@@ -528,7 +526,7 @@ impl FlatKVCache {
 
     /// **Unstable**: mutable V slice for in-place f16 operations.
     #[inline]
-    pub fn get_v_mut(&mut self, layer: usize) -> &mut [f16] {
+    pub fn get_v_mut(&mut self, layer: usize) -> &mut [F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         let end = self.seq_len * self.config.kv_dim();
         &mut self.v[layer][..end]
@@ -536,28 +534,28 @@ impl FlatKVCache {
 
     /// **Unstable**: full K buffer including unwritten positions (f16); used by prefill.
     #[inline]
-    pub fn k_buffer_mut(&mut self, layer: usize) -> &mut [f16] {
+    pub fn k_buffer_mut(&mut self, layer: usize) -> &mut [F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         &mut self.k[layer]
     }
 
     /// **Unstable**: immutable full K buffer (f16).
     #[inline]
-    pub fn k_buffer(&self, layer: usize) -> &[f16] {
+    pub fn k_buffer(&self, layer: usize) -> &[F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         &self.k[layer]
     }
 
     /// **Unstable**: full V buffer including unwritten positions (f16).
     #[inline]
-    pub fn v_buffer_mut(&mut self, layer: usize) -> &mut [f16] {
+    pub fn v_buffer_mut(&mut self, layer: usize) -> &mut [F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         &mut self.v[layer]
     }
 
     /// **Unstable**: immutable full V buffer (f16).
     #[inline]
-    pub fn v_buffer(&self, layer: usize) -> &[f16] {
+    pub fn v_buffer(&self, layer: usize) -> &[F16] {
         assert!(layer < self.config.num_layers, "layer index out of bounds");
         &self.v[layer]
     }
@@ -568,8 +566,8 @@ impl FlatKVCache {
         self.layers_written.fill(false);
         // Zero out for safety (prevent stale data leaking).
         for layer in 0..self.config.num_layers {
-            self.k[layer].fill(f16::ZERO);
-            self.v[layer].fill(f16::ZERO);
+            self.k[layer].fill(F16::ZERO);
+            self.v[layer].fill(F16::ZERO);
         }
     }
 
