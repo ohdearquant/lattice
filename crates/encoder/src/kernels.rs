@@ -58,13 +58,18 @@ pub(crate) fn product<L: Lanes>(
                 1 => tile::<L, _>([x(0)], panel, &start, to),
                 2 => tile::<L, _>([x(0), x(1)], panel, &start, to),
                 3 => tile::<L, _>([x(0), x(1), x(2)], panel, &start, to),
-                4 => tile::<L, _>([x(0), x(1), x(2), x(3)], panel, &start, to),
+                4 => four::<L>([x(0), x(1), x(2), x(3)], panel, &start, to),
                 5 => tile::<L, _>([x(0), x(1), x(2), x(3), x(4)], panel, &start, to),
                 _ => tile::<L, _>([x(0), x(1), x(2), x(3), x(4), x(5)], panel, &start, to),
             }
             row += rows;
         }
     }
+}
+
+#[inline(never)] // Inlined, two of the six call sites get slower loads of the inputs.
+fn four<L: Lanes>(rows: [&[f32]; 4], panel: &[Block], start: &Block, to: (&mut [f32], usize)) {
+    tile::<L, 4>(rows, panel, start, to)
 }
 
 /// `R` rows of one panel. Six rows keep 24 sums, four panel values and one input in registers.
