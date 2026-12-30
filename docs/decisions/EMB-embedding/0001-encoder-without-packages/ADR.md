@@ -227,10 +227,15 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 
 ## Evidence
 
+The published comparison covers five queries and five passages. The crate remains unpublished.
+CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manual release run on an M6 at
+`f53bfa9d7fb2ad04466b343d1b63133f84b4151f` with `LATTICE_E5_DIR` set.
+
 - D1 test `crates/encoder/src/tests.rs::the_crate_has_no_dependency`
 - D2 test `crates/encoder/src/tests.rs::softmax_and_gelu_are_close_to_their_definitions`
 - D2 test `crates/encoder/src/tests.rs::the_pieces_of_a_word_do_not_depend_on_the_text_before_it`
-- D2 planned a test of `lattice-model-bert` that compares pieces and vectors with those of the published model
+- D2 test `crates/models/bert/tests/encoder_file.rs::synthetic_encoder_matches_bert`
+- D2 test `crates/models/bert/tests/encoder_file.rs::real_encoder_matches_published`
 - D2 appendix 03
 - D2 appendix 04
 - D3 test `crates/encoder/src/tests.rs::a_vector_has_the_recorded_bits`
@@ -238,7 +243,7 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 - D4 test `crates/encoder/src/tests.rs::a_model_file_has_the_recorded_bytes`
 - D4 test `crates/encoder/src/tests.rs::half_precision_holds_a_weight_or_the_writer_refuses_it`
 - D4 test `crates/encoder/src/tests.rs::the_writer_refuses_an_id_without_a_word_row`
-- D4 planned two conversions of the published model with equal bytes
+- D4 test `crates/models/bert/tests/encoder_file.rs::real_encoder_matches_published`
 - D4 appendix 01
 - D5 test `crates/encoder/src/tests.rs::a_damaged_file_is_refused_before_its_sizes_are_used`
 - D5 test `crates/encoder/src/tests.rs::a_damaged_table_is_refused`
@@ -252,8 +257,6 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 
 ## Open
 
-- D2: the tool that reads the published files and calls the writer, and the comparison with the published model as a
-  test. The crate is not on crates.io before that. `lattice-model-bert`.
 - D3: the time of one text against the existing encoder, on Linux on arm64. `lattice-encoder`.
 - D3: the time of one text on an x86-64 processor without AVX2 and FMA. `lattice-encoder`.
 - D3: a run of the recorded texts on Linux on arm64 itself. `lattice-encoder`.
