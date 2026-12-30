@@ -315,20 +315,20 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 40    | 13691 | 1472    | 1216  | 317   | 211         | 0        |
-| `tests/`    | 15    | 3605  | 474     | 476   | 129   | 0           | 0        |
-| `benches/`  | 5     | 1616  | 286     | 366   | 0     | 0           | 0        |
+| `src/`      | 40    | 13780 | 1476    | 1214  | 319   | 211         | 0        |
+| `tests/`    | 15    | 3629  | 474     | 477   | 130   | 0           | 0        |
+| `benches/`  | 5     | 1731  | 288     | 369   | 0     | 0           | 0        |
 | `examples/` | 5     | 372   | 91      | 68    | 0     | 0           | 0        |
-| total       | 65    | 19284 | 2323    | 2126  | 446   | 211         | 0        |
+| total       | 65    | 19512 | 2329    | 2128  | 449   | 211         | 0        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 13    | 793.5 KiB |
-| `.md`     | 10    | 148.3 KiB |
+| `.md`     | 10    | 149.2 KiB |
 | `.mjs`    | 2     | 27.2 KiB  |
-| `.toml`   | 2     | 12.3 KiB  |
+| `.toml`   | 2     | 11.6 KiB  |
 | `.txt`    | 1     | 386 B     |
 
 <!-- generated:stats:end -->
@@ -361,7 +361,7 @@ Default set: `download`, `image`, `native`. Each description is the first senten
 - `download` (default): First-use model downloads for the native `embed` binary (its `--download-only` flag and the implicit fetch inside `BertModel::from_pretrained`). Enables `native`, `lattice-model-io/download`, `lattice-model-bert/download`, `lattice-model-qwen3-embedding/download`.
 - `image` (default): Feature forwards. Enables `native`, `lattice-model-qwen35/image`, `lattice-model-embeddinggemma2/image`.
 - `metal-gpu`: Enables `lattice-model-qwen3-embedding/metal-gpu`, `lattice-model-qwen35/metal-gpu`, `lattice-model-embeddinggemma2/metal-gpu`.
-- `native` (default): Enables `dep:lattice-model-bert`, `dep:lattice-model-qwen3-embedding`, `dep:lattice-model-qwen35`, `dep:lattice-model-embeddinggemma2`, `dep:lattice-compute`, `dep:lattice-inference-core`, `dep:lattice-model-io`, `dep:lattice-arch`, `dep:lattice-tokenizer`, `dep:lattice-weights`.
+- `native` (default): Enables `dep:lattice-model-bert`, `dep:lattice-model-qwen3-embedding`, `dep:lattice-model-qwen35`, `dep:lattice-model-embeddinggemma2`, `dep:lattice-compute`, `dep:lattice-model-io`, `dep:lattice-arch`, `dep:lattice-tokenizer`, `dep:lattice-weights`.
 - `wasm`: wasm-bindgen JS bindings (`LatticeEmbedder`) for building a browser-loadable `.wasm` module. Enables `native`, `dep:wasm-bindgen`, `dep:console_error_panic_hook`.
 - `x86-gemm`: Enables `lattice-compute/x86-gemm`, `lattice-model-bert/x86-gemm`, `lattice-model-qwen3-embedding/x86-gemm`.
 
@@ -371,7 +371,7 @@ Default set: `download`, `image`, `native`. Each description is the first senten
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch` (optional, enabled by `native`), `lattice-compute` (optional, enabled by `aarch64-gemm`, `native`, `x86-gemm`), `lattice-inference-core` (optional, enabled by `native`), `lattice-model-bert` (optional, enabled by `aarch64-gemm`, `download`, `native`, `x86-gemm`; no default features; features `std`, `f16`), `lattice-model-embeddinggemma2` (optional, enabled by `image`, `metal-gpu`, `native`), `lattice-model-io` (optional, enabled by `download`, `native`; no default features), `lattice-model-qwen3-embedding` (optional, enabled by `aarch64-gemm`, `download`, `metal-gpu`, `native`, `x86-gemm`; no default features), `lattice-model-qwen35` (optional, enabled by `image`, `metal-gpu`, `native`; features `f16`), `lattice-simd`, `lattice-tokenizer` (optional, enabled by `native`), `lattice-weights` (optional, enabled by `native`; features `f16`)
+- Depends on: `lattice-arch` (optional, enabled by `native`), `lattice-compute` (optional, enabled by `aarch64-gemm`, `native`, `x86-gemm`), `lattice-inference-core`, `lattice-model-bert` (optional, enabled by `aarch64-gemm`, `download`, `native`, `x86-gemm`; no default features; features `std`, `f16`), `lattice-model-embeddinggemma2` (optional, enabled by `image`, `metal-gpu`, `native`), `lattice-model-io` (optional, enabled by `download`, `native`; no default features), `lattice-model-qwen3-embedding` (optional, enabled by `aarch64-gemm`, `download`, `metal-gpu`, `native`, `x86-gemm`; no default features), `lattice-model-qwen35` (optional, enabled by `image`, `metal-gpu`, `native`; features `f16`), `lattice-simd`, `lattice-tokenizer` (optional, enabled by `native`), `lattice-weights` (optional, enabled by `native`; features `f16`)
 - Dev-depends on: `lattice-inference` (no default features; features `bert`, `qwen3`, `std`, `test-utils`, `qwen35`), `lattice-metal-runtime` (features `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-tokenizer`, `lattice-transport`
 - Used by: no other crate in this workspace
 
@@ -425,269 +425,275 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-embed` or `crate
 
 The newest Criterion point estimates `bench-update.yml` stored on the `perf-baselines` branch, from the `simd` target. They come from GitHub-hosted runners and serve as trend data between commits, not as a performance claim; a claim needs a paired A/B (`make bench-compare`).
 
-- `aarch64-linux`: commit `87ceed4e7fa4`, recorded 2026-12-29T13:24:36+00:00
-- `x86_64-linux`: commit `87ceed4e7fa4`, recorded 2026-12-29T13:26:54+00:00
+- `aarch64-linux`: commit `b1453de48329`, recorded 2026-12-30T15:57:53+00:00
+- `x86_64-linux`: commit `b1453de48329`, recorded 2026-12-30T15:57:41+00:00
 
 <details>
-<summary>255 benchmarks</summary>
+<summary>261 benchmarks</summary>
 
 | Benchmark                                                         | `aarch64-linux` | `x86_64-linux` |
 | ----------------------------------------------------------------- | --------------- | -------------- |
-| `binary_cosine_distance/binary/1024`                              | 8.7 ns          | 106.9 ns       |
-| `binary_cosine_distance/binary/1536`                              | 12.2 ns         | 154.0 ns       |
-| `binary_cosine_distance/binary/384`                               | 4.2 ns          | 47.5 ns        |
-| `binary_cosine_distance/binary/768`                               | 7.0 ns          | 83.7 ns        |
-| `binary_cosine_distance/float32_simd/1024`                        | 149.7 ns        | 69.3 ns        |
-| `binary_cosine_distance/float32_simd/1536`                        | 217.1 ns        | 95.1 ns        |
-| `binary_cosine_distance/float32_simd/384`                         | 66.1 ns         | 29.6 ns        |
-| `binary_cosine_distance/float32_simd/768`                         | 116.4 ns        | 54.0 ns        |
-| `cached_embedding_delegate/native_wrong_model_disabled_64x4096`   | 166.4 ns        | 212.7 ns       |
-| `int4_cosine_distance/float32_simd/1024`                          | 149.7 ns        | 67.5 ns        |
-| `int4_cosine_distance/float32_simd/1536`                          | 217.4 ns        | 94.1 ns        |
-| `int4_cosine_distance/float32_simd/384`                           | 66.7 ns         | 27.4 ns        |
-| `int4_cosine_distance/float32_simd/768`                           | 116.4 ns        | 53.8 ns        |
-| `int4_cosine_distance/int4/1024`                                  | 126.7 ns        | 354.3 ns       |
-| `int4_cosine_distance/int4/1536`                                  | 185.4 ns        | 523.5 ns       |
-| `int4_cosine_distance/int4/384`                                   | 51.9 ns         | 138.1 ns       |
-| `int4_cosine_distance/int4/768`                                   | 97.7 ns         | 265.9 ns       |
-| `int8_batch_cosine/float32_simd/10`                               | 608.9 ns        | 288.0 ns       |
-| `int8_batch_cosine/float32_simd/100`                              | 6.05 µs         | 3.81 µs        |
-| `int8_batch_cosine/float32_simd/1000`                             | 63.94 µs        | 100.43 µs      |
-| `int8_batch_cosine/int8_loop/10`                                  | 110.3 ns        | 193.4 ns       |
-| `int8_batch_cosine/int8_loop/100`                                 | 1.12 µs         | 1.94 µs        |
-| `int8_batch_cosine/int8_loop/1000`                                | 11.31 µs        | 18.90 µs       |
-| `int8_prepared_dot_product/per_call/1024`                         | 2.49 µs         | 1.46 µs        |
-| `int8_prepared_dot_product/per_call/127`                          | 341.6 ns        | 266.8 ns       |
-| `int8_prepared_dot_product/per_call/128`                          | 322.8 ns        | 235.6 ns       |
-| `int8_prepared_dot_product/per_call/129`                          | 342.4 ns        | 240.7 ns       |
-| `int8_prepared_dot_product/per_call/384`                          | 948.7 ns        | 568.4 ns       |
-| `int8_prepared_dot_product/per_call/768`                          | 1.87 µs         | 1.12 µs        |
-| `int8_prepared_dot_product/prepared/1024`                         | 25.9 ns         | 24.7 ns        |
-| `int8_prepared_dot_product/prepared/127`                          | 11.7 ns         | 16.2 ns        |
-| `int8_prepared_dot_product/prepared/128`                          | 7.4 ns          | 12.6 ns        |
-| `int8_prepared_dot_product/prepared/129`                          | 7.9 ns          | 12.8 ns        |
-| `int8_prepared_dot_product/prepared/384`                          | 14.0 ns         | 17.1 ns        |
-| `int8_prepared_dot_product/prepared/768`                          | 21.1 ns         | 19.7 ns        |
-| `int8_quantization/quantize/1024`                                 | 2.47 µs         | 1.40 µs        |
-| `int8_quantization/quantize/1536`                                 | 3.70 µs         | 2.10 µs        |
-| `int8_quantization/quantize/384`                                  | 960.1 ns        | 526.9 ns       |
-| `int8_quantization/quantize/768`                                  | 1.88 µs         | 1.05 µs        |
-| `int8_raw_dot_product/dot_product_i8/1024`                        | 28.7 ns         | 33.9 ns        |
-| `int8_raw_dot_product/dot_product_i8/127`                         | 12.2 ns         | 16.2 ns        |
-| `int8_raw_dot_product/dot_product_i8/128`                         | 6.2 ns          | 13.0 ns        |
-| `int8_raw_dot_product/dot_product_i8/129`                         | 13.6 ns         | 12.7 ns        |
-| `int8_raw_dot_product/dot_product_i8/384`                         | 16.5 ns         | 17.1 ns        |
-| `int8_raw_dot_product/dot_product_i8/768`                         | 23.4 ns         | 18.7 ns        |
-| `int8_raw_dot_product/dot_product_i8_raw/1024`                    | 24.4 ns         | 24.8 ns        |
-| `int8_raw_dot_product/dot_product_i8_raw/127`                     | 10.7 ns         | 14.6 ns        |
-| `int8_raw_dot_product/dot_product_i8_raw/128`                     | 5.5 ns          | 12.2 ns        |
-| `int8_raw_dot_product/dot_product_i8_raw/129`                     | 5.7 ns          | 12.0 ns        |
-| `int8_raw_dot_product/dot_product_i8_raw/384`                     | 12.6 ns         | 16.7 ns        |
-| `int8_raw_dot_product/dot_product_i8_raw/768`                     | 19.7 ns         | 17.8 ns        |
-| `int8_vs_float32_cosine/float32_simd/1024`                        | 149.8 ns        | 65.3 ns        |
-| `int8_vs_float32_cosine/float32_simd/1536`                        | 215.4 ns        | 90.5 ns        |
-| `int8_vs_float32_cosine/float32_simd/384`                         | 65.5 ns         | 28.3 ns        |
-| `int8_vs_float32_cosine/float32_simd/768`                         | 115.2 ns        | 48.0 ns        |
-| `int8_vs_float32_cosine/int8/1024`                                | 24.6 ns         | 25.7 ns        |
-| `int8_vs_float32_cosine/int8/1536`                                | 36.3 ns         | 36.5 ns        |
-| `int8_vs_float32_cosine/int8/384`                                 | 11.9 ns         | 17.9 ns        |
-| `int8_vs_float32_cosine/int8/768`                                 | 19.4 ns         | 18.6 ns        |
-| `memory_size/search_1000_float32`                                 | 61.64 µs        | 34.24 µs       |
-| `memory_size/search_1000_int8`                                    | 10.33 µs        | 19.28 µs       |
-| `simd_batch_cosine/scalar_loop/10`                                | 6.42 µs         | 6.27 µs        |
-| `simd_batch_cosine/scalar_loop/100`                               | 64.18 µs        | 62.57 µs       |
-| `simd_batch_cosine/scalar_loop/1000`                              | 643.79 µs       | 652.20 µs      |
-| `simd_batch_cosine/simd_batch/10`                                 | 610.5 ns        | 266.5 ns       |
-| `simd_batch_cosine/simd_batch/100`                                | 6.08 µs         | 3.71 µs        |
-| `simd_batch_cosine/simd_batch/1000`                               | 63.42 µs        | 101.39 µs      |
-| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_1000c`    | 146.30 µs       | 140.55 µs      |
-| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_16c`      | 2.33 µs         | 1.29 µs        |
-| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_256c`     | 37.30 µs        | 20.30 µs       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_4c`       | 581.7 ns        | 268.1 ns       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_64c`      | 9.31 µs         | 5.08 µs        |
-| `simd_batch_cosine_non_normalized_query/pair_loop/384d_1000c`     | 63.01 µs        | 36.40 µs       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/384d_16c`       | 1.01 µs         | 444.0 ns       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/384d_256c`      | 16.09 µs        | 8.39 µs        |
-| `simd_batch_cosine_non_normalized_query/pair_loop/384d_4c`        | 251.2 ns        | 120.6 ns       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/384d_64c`       | 4.04 µs         | 2.09 µs        |
-| `simd_batch_cosine_non_normalized_query/pair_loop/768d_1000c`     | 113.60 µs       | 100.25 µs      |
-| `simd_batch_cosine_non_normalized_query/pair_loop/768d_16c`       | 1.80 µs         | 992.9 ns       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/768d_256c`      | 28.75 µs        | 16.15 µs       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/768d_4c`        | 449.9 ns        | 209.2 ns       |
-| `simd_batch_cosine_non_normalized_query/pair_loop/768d_64c`       | 7.20 µs         | 4.05 µs        |
-| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_1000c`   | 144.88 µs       | 142.31 µs      |
-| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_16c`     | 2.31 µs         | 1.27 µs        |
-| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_256c`    | 36.98 µs        | 20.01 µs       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_4c`      | 575.5 ns        | 265.3 ns       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_64c`     | 9.24 µs         | 4.98 µs        |
-| `simd_batch_cosine_non_normalized_query/simd_batch/384d_1000c`    | 61.56 µs        | 34.06 µs       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/384d_16c`      | 979.9 ns        | 445.8 ns       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/384d_256c`     | 15.72 µs        | 8.03 µs        |
-| `simd_batch_cosine_non_normalized_query/simd_batch/384d_4c`       | 243.9 ns        | 126.4 ns       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/384d_64c`      | 3.92 µs         | 1.98 µs        |
-| `simd_batch_cosine_non_normalized_query/simd_batch/768d_1000c`    | 112.32 µs       | 100.61 µs      |
-| `simd_batch_cosine_non_normalized_query/simd_batch/768d_16c`      | 1.77 µs         | 980.7 ns       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/768d_256c`     | 28.35 µs        | 15.74 µs       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/768d_4c`       | 442.6 ns        | 209.9 ns       |
-| `simd_batch_cosine_non_normalized_query/simd_batch/768d_64c`      | 7.10 µs         | 3.95 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_1000c` | 146.20 µs       | 141.58 µs      |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_16c`   | 2.32 µs         | 1.28 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_256c`  | 37.21 µs        | 20.41 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_4c`    | 580.0 ns        | 263.8 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_64c`   | 9.28 µs         | 5.13 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_1000c`  | 62.23 µs        | 35.26 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_16c`    | 996.5 ns        | 446.9 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_256c`   | 15.90 µs        | 8.32 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_4c`     | 248.4 ns        | 119.1 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_64c`    | 3.98 µs         | 2.08 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_1000c`  | 113.09 µs       | 99.29 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_16c`    | 1.79 µs         | 973.3 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_256c`   | 28.58 µs        | 15.87 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_4c`     | 446.5 ns        | 212.9 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_64c`    | 7.15 µs         | 3.99 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_1000c`    | 86.29 µs        | 138.84 µs      |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_16c`      | 1.39 µs         | 1.22 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_256c`     | 21.76 µs        | 19.28 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_4c`       | 356.2 ns        | 224.9 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_64c`      | 5.43 µs         | 4.80 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_1000c`     | 33.31 µs        | 32.25 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_16c`       | 569.7 ns        | 369.6 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_256c`      | 8.42 µs         | 7.77 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_4c`        | 150.6 ns        | 98.4 ns        |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_64c`       | 2.15 µs         | 1.95 µs        |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_1000c`     | 66.41 µs        | 96.50 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_16c`       | 1.08 µs         | 899.9 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_256c`      | 16.42 µs        | 14.68 µs       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_4c`        | 276.4 ns        | 175.6 ns       |
-| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_64c`       | 4.14 µs         | 3.67 µs        |
-| `simd_batch_cosine_normalized_query/simd_batch/1024d_1000c`       | 145.39 µs       | 142.27 µs      |
-| `simd_batch_cosine_normalized_query/simd_batch/1024d_16c`         | 2.31 µs         | 1.25 µs        |
-| `simd_batch_cosine_normalized_query/simd_batch/1024d_256c`        | 37.08 µs        | 20.21 µs       |
-| `simd_batch_cosine_normalized_query/simd_batch/1024d_4c`          | 575.9 ns        | 260.8 ns       |
-| `simd_batch_cosine_normalized_query/simd_batch/1024d_64c`         | 9.25 µs         | 5.00 µs        |
-| `simd_batch_cosine_normalized_query/simd_batch/384d_1000c`        | 61.49 µs        | 33.62 µs       |
-| `simd_batch_cosine_normalized_query/simd_batch/384d_16c`          | 979.5 ns        | 437.9 ns       |
-| `simd_batch_cosine_normalized_query/simd_batch/384d_256c`         | 15.72 µs        | 7.92 µs        |
-| `simd_batch_cosine_normalized_query/simd_batch/384d_4c`           | 243.9 ns        | 118.4 ns       |
-| `simd_batch_cosine_normalized_query/simd_batch/384d_64c`          | 3.91 µs         | 2.01 µs        |
-| `simd_batch_cosine_normalized_query/simd_batch/768d_1000c`        | 111.84 µs       | 99.71 µs       |
-| `simd_batch_cosine_normalized_query/simd_batch/768d_16c`          | 1.77 µs         | 946.8 ns       |
-| `simd_batch_cosine_normalized_query/simd_batch/768d_256c`         | 28.31 µs        | 15.48 µs       |
-| `simd_batch_cosine_normalized_query/simd_batch/768d_4c`           | 442.5 ns        | 208.8 ns       |
-| `simd_batch_cosine_normalized_query/simd_batch/768d_64c`          | 7.09 µs         | 3.85 µs        |
-| `simd_batch_dot_product/scalar_loop/10`                           | 2.14 µs         | 2.14 µs        |
-| `simd_batch_dot_product/scalar_loop/100`                          | 21.34 µs        | 21.84 µs       |
-| `simd_batch_dot_product/scalar_loop/1000`                         | 214.45 µs       | 250.25 µs      |
-| `simd_batch_dot_product/simd_batch/10`                            | 356.5 ns        | 209.3 ns       |
-| `simd_batch_dot_product/simd_batch/100`                           | 3.80 µs         | 3.70 µs        |
-| `simd_batch_dot_product/simd_batch/1000`                          | 42.53 µs        | 99.58 µs       |
-| `simd_cosine_similarity/scalar/1024`                              | 1.88 µs         | 1.91 µs        |
-| `simd_cosine_similarity/scalar/1536`                              | 2.83 µs         | 2.92 µs        |
-| `simd_cosine_similarity/scalar/384`                               | 663.1 ns        | 635.1 ns       |
-| `simd_cosine_similarity/scalar/768`                               | 1.40 µs         | 1.40 µs        |
-| `simd_cosine_similarity/simd/1024`                                | 150.1 ns        | 58.3 ns        |
-| `simd_cosine_similarity/simd/1536`                                | 215.5 ns        | 76.6 ns        |
-| `simd_cosine_similarity/simd/384`                                 | 65.4 ns         | 26.5 ns        |
-| `simd_cosine_similarity/simd/768`                                 | 115.2 ns        | 52.2 ns        |
-| `simd_dot_product/scalar/1024`                                    | 624.7 ns        | 638.5 ns       |
-| `simd_dot_product/scalar/1536`                                    | 946.6 ns        | 976.4 ns       |
-| `simd_dot_product/scalar/384`                                     | 224.0 ns        | 208.5 ns       |
-| `simd_dot_product/scalar/768`                                     | 464.4 ns        | 463.5 ns       |
-| `simd_dot_product/simd/1024`                                      | 89.3 ns         | 37.0 ns        |
-| `simd_dot_product/simd/1536`                                      | 129.6 ns        | 55.0 ns        |
-| `simd_dot_product/simd/384`                                       | 37.5 ns         | 20.7 ns        |
-| `simd_dot_product/simd/768`                                       | 69.3 ns         | 28.2 ns        |
-| `simd_euclidean_distance/scalar/1024`                             | 648.2 ns        | 654.4 ns       |
-| `simd_euclidean_distance/scalar/1536`                             | 973.0 ns        | 993.7 ns       |
-| `simd_euclidean_distance/scalar/384`                              | 251.4 ns        | 228.4 ns       |
-| `simd_euclidean_distance/scalar/768`                              | 489.1 ns        | 482.4 ns       |
-| `simd_euclidean_distance/simd/1024`                               | 130.3 ns        | 43.8 ns        |
-| `simd_euclidean_distance/simd/1536`                               | 189.1 ns        | 62.0 ns        |
-| `simd_euclidean_distance/simd/384`                                | 55.1 ns         | 21.2 ns        |
-| `simd_euclidean_distance/simd/768`                                | 99.1 ns         | 31.8 ns        |
-| `simd_manhattan_distance/scalar/1024`                             | 623.9 ns        | 653.4 ns       |
-| `simd_manhattan_distance/scalar/1536`                             | 945.7 ns        | 994.2 ns       |
-| `simd_manhattan_distance/scalar/384`                              | 224.5 ns        | 224.2 ns       |
-| `simd_manhattan_distance/scalar/768`                              | 466.2 ns        | 485.2 ns       |
-| `simd_manhattan_distance/simd/1024`                               | 113.9 ns        | 48.6 ns        |
-| `simd_manhattan_distance/simd/1536`                               | 167.7 ns        | 82.7 ns        |
-| `simd_manhattan_distance/simd/384`                                | 47.4 ns         | 22.6 ns        |
-| `simd_manhattan_distance/simd/768`                                | 87.6 ns         | 39.4 ns        |
-| `simd_normalize/scalar/1024`                                      | 716.0 ns        | 763.6 ns       |
-| `simd_normalize/scalar/1536`                                      | 1.08 µs         | 1.14 µs        |
-| `simd_normalize/scalar/384`                                       | 275.0 ns        | 291.2 ns       |
-| `simd_normalize/scalar/768`                                       | 538.8 ns        | 574.9 ns       |
-| `simd_normalize/simd/1024`                                        | 144.5 ns        | 194.0 ns       |
-| `simd_normalize/simd/1536`                                        | 205.9 ns        | 281.7 ns       |
-| `simd_normalize/simd/384`                                         | 68.0 ns         | 64.9 ns        |
-| `simd_normalize/simd/768`                                         | 111.7 ns        | 153.5 ns       |
-| `simd_normalized_cosine_fast_path/cosine_full/1024`               | 149.8 ns        | 67.5 ns        |
-| `simd_normalized_cosine_fast_path/cosine_full/384`                | 65.3 ns         | 28.9 ns        |
-| `simd_normalized_cosine_fast_path/cosine_full/768`                | 115.3 ns        | 53.1 ns        |
-| `simd_normalized_cosine_fast_path/dot_product/1024`               | 89.0 ns         | 53.9 ns        |
-| `simd_normalized_cosine_fast_path/dot_product/384`                | 38.1 ns         | 21.0 ns        |
-| `simd_normalized_cosine_fast_path/dot_product/768`                | 69.3 ns         | 41.6 ns        |
-| `simd_prepared_query_normalized_cosine/dot_product_loop/1024`     | 86.05 µs        | 139.76 µs      |
-| `simd_prepared_query_normalized_cosine/dot_product_loop/384`      | 32.98 µs        | 33.04 µs       |
-| `simd_prepared_query_normalized_cosine/dot_product_loop/768`      | 66.59 µs        | 98.56 µs       |
-| `simd_prepared_query_normalized_cosine/prepared_full_cosine/1024` | 150.44 µs       | 144.91 µs      |
-| `simd_prepared_query_normalized_cosine/prepared_full_cosine/384`  | 66.60 µs        | 34.45 µs       |
-| `simd_prepared_query_normalized_cosine/prepared_full_cosine/768`  | 117.40 µs       | 102.20 µs      |
-| `simd_prepared_query_normalized_cosine/prepared_meta_unit/1024`   | 150.30 µs       | 148.05 µs      |
-| `simd_prepared_query_normalized_cosine/prepared_meta_unit/384`    | 66.60 µs        | 36.54 µs       |
-| `simd_prepared_query_normalized_cosine/prepared_meta_unit/768`    | 117.34 µs       | 102.04 µs      |
-| `simd_query_batch_dot_product/pair_loop/128d_16c`                 | 194.3 ns        | 143.2 ns       |
-| `simd_query_batch_dot_product/pair_loop/128d_256c`                | 3.11 µs         | 3.10 µs        |
-| `simd_query_batch_dot_product/pair_loop/128d_4c`                  | 56.9 ns         | 39.8 ns        |
-| `simd_query_batch_dot_product/pair_loop/128d_64c`                 | 750.8 ns        | 626.3 ns       |
-| `simd_query_batch_dot_product/pair_loop/384d_16c`                 | 555.5 ns        | 365.8 ns       |
-| `simd_query_batch_dot_product/pair_loop/384d_256c`                | 8.44 µs         | 7.72 µs        |
-| `simd_query_batch_dot_product/pair_loop/384d_4c`                  | 149.2 ns        | 100.7 ns       |
-| `simd_query_batch_dot_product/pair_loop/384d_64c`                 | 2.14 µs         | 1.94 µs        |
-| `simd_query_batch_dot_product/pair_loop/768d_16c`                 | 1.06 µs         | 886.5 ns       |
-| `simd_query_batch_dot_product/pair_loop/768d_256c`                | 16.27 µs        | 14.66 µs       |
-| `simd_query_batch_dot_product/pair_loop/768d_4c`                  | 275.1 ns        | 160.4 ns       |
-| `simd_query_batch_dot_product/pair_loop/768d_64c`                 | 4.10 µs         | 3.64 µs        |
-| `simd_query_batch_dot_product/simd_batch/128d_16c`                | 144.7 ns        | 95.8 ns        |
-| `simd_query_batch_dot_product/simd_batch/128d_256c`               | 2.09 µs         | 2.08 µs        |
-| `simd_query_batch_dot_product/simd_batch/128d_4c`                 | 42.6 ns         | 31.7 ns        |
-| `simd_query_batch_dot_product/simd_batch/128d_64c`                | 544.0 ns        | 379.7 ns       |
-| `simd_query_batch_dot_product/simd_batch/384d_16c`                | 386.2 ns        | 195.3 ns       |
-| `simd_query_batch_dot_product/simd_batch/384d_256c`               | 6.00 µs         | 5.26 µs        |
-| `simd_query_batch_dot_product/simd_batch/384d_4c`                 | 102.5 ns        | 61.8 ns        |
-| `simd_query_batch_dot_product/simd_batch/384d_64c`                | 1.51 µs         | 1.30 µs        |
-| `simd_query_batch_dot_product/simd_batch/768d_16c`                | 751.5 ns        | 550.5 ns       |
-| `simd_query_batch_dot_product/simd_batch/768d_256c`               | 11.82 µs        | 10.38 µs       |
-| `simd_query_batch_dot_product/simd_batch/768d_4c`                 | 193.0 ns        | 96.2 ns        |
-| `simd_query_batch_dot_product/simd_batch/768d_64c`                | 2.97 µs         | 2.54 µs        |
-| `simd_squared_euclidean_fast_path/euclidean_full/1024`            | 129.4 ns        | 54.7 ns        |
-| `simd_squared_euclidean_fast_path/euclidean_full/384`             | 54.9 ns         | 21.9 ns        |
-| `simd_squared_euclidean_fast_path/euclidean_full/768`             | 98.3 ns         | 41.7 ns        |
-| `simd_squared_euclidean_fast_path/squared_euclidean/1024`         | 128.3 ns        | 54.4 ns        |
-| `simd_squared_euclidean_fast_path/squared_euclidean/384`          | 55.4 ns         | 21.4 ns        |
-| `simd_squared_euclidean_fast_path/squared_euclidean/768`          | 98.7 ns         | 41.2 ns        |
-| `simd_throughput_384/cosine_similarity`                           | 65.5 ns         | 45.7 ns        |
-| `simd_throughput_384/dot_product`                                 | 38.6 ns         | 33.3 ns        |
-| `simd_throughput_384/euclidean_distance`                          | 56.0 ns         | 38.6 ns        |
-| `simd_throughput_384/normalize`                                   | 128.0 ns        | 106.5 ns       |
-| `tier_prepared_batch_sizes/int4_batch_prepared/10`                | 522.7 ns        | 1.39 µs        |
-| `tier_prepared_batch_sizes/int4_batch_prepared/100`               | 5.05 µs         | 13.75 µs       |
-| `tier_prepared_batch_sizes/int4_batch_prepared/1000`              | 50.34 µs        | 136.71 µs      |
-| `tier_prepared_batch_sizes/int4_query_per_call/10`                | 9.36 µs         | 7.69 µs        |
-| `tier_prepared_batch_sizes/int4_query_per_call/100`               | 93.45 µs        | 76.84 µs       |
-| `tier_prepared_batch_sizes/int4_query_per_call/1000`              | 934.34 µs       | 763.80 µs      |
-| `tier_prepared_batch_sizes/int8_batch_prepared/10`                | 121.5 ns        | 208.2 ns       |
-| `tier_prepared_batch_sizes/int8_batch_prepared/100`               | 1.08 µs         | 1.98 µs        |
-| `tier_prepared_batch_sizes/int8_batch_prepared/1000`              | 10.98 µs        | 19.84 µs       |
-| `tier_prepared_batch_sizes/int8_query_per_call/10`                | 9.63 µs         | 5.66 µs        |
-| `tier_prepared_batch_sizes/int8_query_per_call/100`               | 96.18 µs        | 56.65 µs       |
-| `tier_prepared_batch_sizes/int8_query_per_call/1000`              | 961.36 µs       | 567.33 µs      |
-| `tier_prepared_query/binary_query_once_1000`                      | 5.43 µs         | 47.91 µs       |
-| `tier_prepared_query/binary_query_per_call_1000`                  | 1.07 ms         | 344.77 µs      |
-| `tier_prepared_query/int4_query_once_1000`                        | 51.19 µs        | 140.15 µs      |
-| `tier_prepared_query/int4_query_per_call_1000`                    | 940.99 µs       | 773.19 µs      |
-| `tier_prepared_query/int8_query_once_1000`                        | 12.65 µs        | 20.93 µs       |
-| `tier_prepared_query/int8_query_per_call_1000`                    | 950.04 µs       | 567.97 µs      |
+| `binary_cosine_distance/binary/1024`                              | 10.9 ns         | 62.4 ns        |
+| `binary_cosine_distance/binary/1536`                              | 15.8 ns         | 89.1 ns        |
+| `binary_cosine_distance/binary/384`                               | 5.5 ns          | 29.1 ns        |
+| `binary_cosine_distance/binary/768`                               | 9.2 ns          | 49.1 ns        |
+| `binary_cosine_distance/float32_simd/1024`                        | 128.7 ns        | 28.4 ns        |
+| `binary_cosine_distance/float32_simd/1536`                        | 186.8 ns        | 40.0 ns        |
+| `binary_cosine_distance/float32_simd/384`                         | 59.7 ns         | 14.9 ns        |
+| `binary_cosine_distance/float32_simd/768`                         | 101.3 ns        | 24.5 ns        |
+| `cached_embedding_delegate/native_wrong_model_disabled_64x4096`   | 245.0 ns        | 151.9 ns       |
+| `embedding_cache_enabled/eviction`                                | 3.17 ms         | 1.47 ms        |
+| `embedding_cache_enabled/four_single`                             | 57.73 ms        | 39.72 ms       |
+| `embedding_cache_enabled/four_spread`                             | 14.75 ms        | 6.30 ms        |
+| `embedding_cache_enabled/hit`                                     | 6.28 ms         | 4.09 ms        |
+| `embedding_cache_enabled/mixed_7_of_8`                            | 7.12 ms         | 4.23 ms        |
+| `embedding_cache_enabled/three_readers`                           | 14.47 ms        | 5.96 ms        |
+| `int4_cosine_distance/float32_simd/1024`                          | 128.7 ns        | 31.0 ns        |
+| `int4_cosine_distance/float32_simd/1536`                          | 186.7 ns        | 44.6 ns        |
+| `int4_cosine_distance/float32_simd/384`                           | 59.8 ns         | 16.5 ns        |
+| `int4_cosine_distance/float32_simd/768`                           | 101.3 ns        | 24.4 ns        |
+| `int4_cosine_distance/int4/1024`                                  | 128.1 ns        | 189.8 ns       |
+| `int4_cosine_distance/int4/1536`                                  | 184.9 ns        | 280.8 ns       |
+| `int4_cosine_distance/int4/384`                                   | 56.7 ns         | 75.7 ns        |
+| `int4_cosine_distance/int4/768`                                   | 99.6 ns         | 143.8 ns       |
+| `int8_batch_cosine/float32_simd/10`                               | 574.2 ns        | 141.0 ns       |
+| `int8_batch_cosine/float32_simd/100`                              | 6.90 µs         | 2.27 µs        |
+| `int8_batch_cosine/float32_simd/1000`                             | 95.36 µs        | 31.08 µs       |
+| `int8_batch_cosine/int8_loop/10`                                  | 185.4 ns        | 87.8 ns        |
+| `int8_batch_cosine/int8_loop/100`                                 | 1.86 µs         | 850.6 ns       |
+| `int8_batch_cosine/int8_loop/1000`                                | 22.07 µs        | 8.72 µs        |
+| `int8_prepared_dot_product/per_call/1024`                         | 2.46 µs         | 819.5 ns       |
+| `int8_prepared_dot_product/per_call/127`                          | 367.6 ns        | 122.4 ns       |
+| `int8_prepared_dot_product/per_call/128`                          | 350.3 ns        | 127.2 ns       |
+| `int8_prepared_dot_product/per_call/129`                          | 355.8 ns        | 115.2 ns       |
+| `int8_prepared_dot_product/per_call/384`                          | 951.1 ns        | 325.9 ns       |
+| `int8_prepared_dot_product/per_call/768`                          | 1.85 µs         | 618.8 ns       |
+| `int8_prepared_dot_product/prepared/1024`                         | 31.3 ns         | 14.3 ns        |
+| `int8_prepared_dot_product/prepared/127`                          | 12.6 ns         | 9.9 ns         |
+| `int8_prepared_dot_product/prepared/128`                          | 8.6 ns          | 5.8 ns         |
+| `int8_prepared_dot_product/prepared/129`                          | 9.0 ns          | 6.3 ns         |
+| `int8_prepared_dot_product/prepared/384`                          | 14.9 ns         | 7.5 ns         |
+| `int8_prepared_dot_product/prepared/768`                          | 24.6 ns         | 12.4 ns        |
+| `int8_quantization/quantize/1024`                                 | 2.42 µs         | 811.1 ns       |
+| `int8_quantization/quantize/1536`                                 | 3.61 µs         | 1.23 µs        |
+| `int8_quantization/quantize/384`                                  | 940.9 ns        | 314.4 ns       |
+| `int8_quantization/quantize/768`                                  | 1.83 µs         | 607.5 ns       |
+| `int8_raw_dot_product/dot_product_i8/1024`                        | 30.3 ns         | 14.3 ns        |
+| `int8_raw_dot_product/dot_product_i8/127`                         | 11.7 ns         | 9.3 ns         |
+| `int8_raw_dot_product/dot_product_i8/128`                         | 8.3 ns          | 5.6 ns         |
+| `int8_raw_dot_product/dot_product_i8/129`                         | 8.8 ns          | 5.9 ns         |
+| `int8_raw_dot_product/dot_product_i8/384`                         | 14.4 ns         | 7.3 ns         |
+| `int8_raw_dot_product/dot_product_i8/768`                         | 24.8 ns         | 11.7 ns        |
+| `int8_raw_dot_product/dot_product_i8_raw/1024`                    | 28.2 ns         | 13.1 ns        |
+| `int8_raw_dot_product/dot_product_i8_raw/127`                     | 10.3 ns         | 7.8 ns         |
+| `int8_raw_dot_product/dot_product_i8_raw/128`                     | 6.7 ns          | 4.3 ns         |
+| `int8_raw_dot_product/dot_product_i8_raw/129`                     | 7.2 ns          | 4.5 ns         |
+| `int8_raw_dot_product/dot_product_i8_raw/384`                     | 12.7 ns         | 6.2 ns         |
+| `int8_raw_dot_product/dot_product_i8_raw/768`                     | 22.0 ns         | 10.3 ns        |
+| `int8_vs_float32_cosine/float32_simd/1024`                        | 128.8 ns        | 31.5 ns        |
+| `int8_vs_float32_cosine/float32_simd/1536`                        | 185.7 ns        | 44.5 ns        |
+| `int8_vs_float32_cosine/float32_simd/384`                         | 58.4 ns         | 14.4 ns        |
+| `int8_vs_float32_cosine/float32_simd/768`                         | 100.1 ns        | 22.1 ns        |
+| `int8_vs_float32_cosine/int8/1024`                                | 35.5 ns         | 15.4 ns        |
+| `int8_vs_float32_cosine/int8/1536`                                | 48.5 ns         | 28.0 ns        |
+| `int8_vs_float32_cosine/int8/384`                                 | 19.0 ns         | 8.9 ns         |
+| `int8_vs_float32_cosine/int8/768`                                 | 29.9 ns         | 13.8 ns        |
+| `memory_size/search_1000_float32`                                 | 57.49 µs        | 18.60 µs       |
+| `memory_size/search_1000_int8`                                    | 17.15 µs        | 8.00 µs        |
+| `simd_batch_cosine/scalar_loop/10`                                | 6.39 µs         | 4.34 µs        |
+| `simd_batch_cosine/scalar_loop/100`                               | 63.97 µs        | 43.33 µs       |
+| `simd_batch_cosine/scalar_loop/1000`                              | 647.68 µs       | 434.78 µs      |
+| `simd_batch_cosine/simd_batch/10`                                 | 576.1 ns        | 137.5 ns       |
+| `simd_batch_cosine/simd_batch/100`                                | 6.92 µs         | 2.27 µs        |
+| `simd_batch_cosine/simd_batch/1000`                               | 96.11 µs        | 30.90 µs       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_1000c`    | 146.36 µs       | 40.53 µs       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_16c`      | 2.08 µs         | 582.4 ns       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_256c`     | 37.06 µs        | 10.03 µs       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_4c`       | 522.0 ns        | 144.3 ns       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/1024d_64c`      | 8.28 µs         | 2.27 µs        |
+| `simd_batch_cosine_non_normalized_query/pair_loop/384d_1000c`     | 58.34 µs        | 20.51 µs       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/384d_16c`       | 923.5 ns        | 269.0 ns       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/384d_256c`      | 14.92 µs        | 4.55 µs        |
+| `simd_batch_cosine_non_normalized_query/pair_loop/384d_4c`        | 238.4 ns        | 69.0 ns        |
+| `simd_batch_cosine_non_normalized_query/pair_loop/384d_64c`       | 3.72 µs         | 1.14 µs        |
+| `simd_batch_cosine_non_normalized_query/pair_loop/768d_1000c`     | 105.21 µs       | 32.94 µs       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/768d_16c`       | 1.62 µs         | 472.7 ns       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/768d_256c`      | 29.16 µs        | 7.32 µs        |
+| `simd_batch_cosine_non_normalized_query/pair_loop/768d_4c`        | 408.0 ns        | 117.9 ns       |
+| `simd_batch_cosine_non_normalized_query/pair_loop/768d_64c`       | 6.47 µs         | 1.83 µs        |
+| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_1000c`   | 146.49 µs       | 40.39 µs       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_16c`     | 2.07 µs         | 559.7 ns       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_256c`    | 37.84 µs        | 9.94 µs        |
+| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_4c`      | 518.8 ns        | 132.3 ns       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/1024d_64c`     | 8.24 µs         | 2.19 µs        |
+| `simd_batch_cosine_non_normalized_query/simd_batch/384d_1000c`    | 57.59 µs        | 17.94 µs       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/384d_16c`      | 915.4 ns        | 226.2 ns       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/384d_256c`     | 14.73 µs        | 3.94 µs        |
+| `simd_batch_cosine_non_normalized_query/simd_batch/384d_4c`       | 235.5 ns        | 67.9 ns        |
+| `simd_batch_cosine_non_normalized_query/simd_batch/384d_64c`      | 3.68 µs         | 984.6 ns       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/768d_1000c`    | 105.68 µs       | 31.64 µs       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/768d_16c`      | 1.62 µs         | 442.6 ns       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/768d_256c`     | 29.05 µs        | 6.84 µs        |
+| `simd_batch_cosine_non_normalized_query/simd_batch/768d_4c`       | 405.3 ns        | 107.4 ns       |
+| `simd_batch_cosine_non_normalized_query/simd_batch/768d_64c`      | 6.44 µs         | 1.71 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_1000c` | 146.84 µs       | 40.49 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_16c`   | 2.07 µs         | 584.5 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_256c`  | 36.62 µs        | 10.04 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_4c`    | 519.9 ns        | 147.8 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/1024d_64c`   | 8.25 µs         | 2.26 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_1000c`  | 57.98 µs        | 20.41 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_16c`    | 922.2 ns        | 268.8 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_256c`   | 14.74 µs        | 4.54 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_4c`     | 238.1 ns        | 69.9 ns        |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/384d_64c`    | 3.70 µs         | 1.14 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_1000c`  | 106.48 µs       | 32.73 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_16c`    | 1.60 µs         | 477.8 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_256c`   | 29.69 µs        | 7.29 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_4c`     | 406.2 ns        | 113.3 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_cosine/768d_64c`    | 6.41 µs         | 1.83 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_1000c`    | 96.69 µs        | 44.01 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_16c`      | 1.36 µs         | 565.9 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_256c`     | 28.17 µs        | 9.84 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_4c`       | 297.2 ns        | 141.1 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/1024d_64c`      | 6.04 µs         | 2.17 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_1000c`     | 37.82 µs        | 18.74 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_16c`       | 484.7 ns        | 232.8 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_256c`      | 9.50 µs         | 4.03 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_4c`        | 133.4 ns        | 59.9 ns        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/384d_64c`       | 2.41 µs         | 1.01 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_1000c`     | 73.41 µs        | 34.58 µs       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_16c`       | 976.7 ns        | 456.0 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_256c`      | 22.41 µs        | 7.03 µs        |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_4c`        | 231.2 ns        | 103.5 ns       |
+| `simd_batch_cosine_normalized_query/pair_loop_dot/768d_64c`       | 4.57 µs         | 1.72 µs        |
+| `simd_batch_cosine_normalized_query/simd_batch/1024d_1000c`       | 146.36 µs       | 39.94 µs       |
+| `simd_batch_cosine_normalized_query/simd_batch/1024d_16c`         | 2.06 µs         | 564.7 ns       |
+| `simd_batch_cosine_normalized_query/simd_batch/1024d_256c`        | 37.50 µs        | 9.52 µs        |
+| `simd_batch_cosine_normalized_query/simd_batch/1024d_4c`          | 516.5 ns        | 136.4 ns       |
+| `simd_batch_cosine_normalized_query/simd_batch/1024d_64c`         | 8.20 µs         | 2.19 µs        |
+| `simd_batch_cosine_normalized_query/simd_batch/384d_1000c`        | 57.32 µs        | 17.60 µs       |
+| `simd_batch_cosine_normalized_query/simd_batch/384d_16c`          | 912.9 ns        | 224.0 ns       |
+| `simd_batch_cosine_normalized_query/simd_batch/384d_256c`         | 14.56 µs        | 3.91 µs        |
+| `simd_batch_cosine_normalized_query/simd_batch/384d_4c`           | 234.8 ns        | 66.9 ns        |
+| `simd_batch_cosine_normalized_query/simd_batch/384d_64c`          | 3.66 µs         | 980.1 ns       |
+| `simd_batch_cosine_normalized_query/simd_batch/768d_1000c`        | 106.71 µs       | 31.69 µs       |
+| `simd_batch_cosine_normalized_query/simd_batch/768d_16c`          | 1.60 µs         | 444.9 ns       |
+| `simd_batch_cosine_normalized_query/simd_batch/768d_256c`         | 29.65 µs        | 6.87 µs        |
+| `simd_batch_cosine_normalized_query/simd_batch/768d_4c`           | 403.1 ns        | 103.3 ns       |
+| `simd_batch_cosine_normalized_query/simd_batch/768d_64c`          | 6.36 µs         | 1.71 µs        |
+| `simd_batch_dot_product/scalar_loop/10`                           | 2.14 µs         | 1.44 µs        |
+| `simd_batch_dot_product/scalar_loop/100`                          | 21.46 µs        | 14.41 µs       |
+| `simd_batch_dot_product/scalar_loop/1000`                         | 220.97 µs       | 145.81 µs      |
+| `simd_batch_dot_product/simd_batch/10`                            | 331.0 ns        | 125.8 ns       |
+| `simd_batch_dot_product/simd_batch/100`                           | 5.67 µs         | 2.22 µs        |
+| `simd_batch_dot_product/simd_batch/1000`                          | 95.71 µs        | 29.61 µs       |
+| `simd_cosine_similarity/scalar/1024`                              | 1.78 µs         | 1.28 µs        |
+| `simd_cosine_similarity/scalar/1536`                              | 2.69 µs         | 1.97 µs        |
+| `simd_cosine_similarity/scalar/384`                               | 646.8 ns        | 432.6 ns       |
+| `simd_cosine_similarity/scalar/768`                               | 1.33 µs         | 943.8 ns       |
+| `simd_cosine_similarity/simd/1024`                                | 129.7 ns        | 27.8 ns        |
+| `simd_cosine_similarity/simd/1536`                                | 185.9 ns        | 40.3 ns        |
+| `simd_cosine_similarity/simd/384`                                 | 58.6 ns         | 18.4 ns        |
+| `simd_cosine_similarity/simd/768`                                 | 101.5 ns        | 27.2 ns        |
+| `simd_dot_product/scalar/1024`                                    | 592.1 ns        | 428.1 ns       |
+| `simd_dot_product/scalar/1536`                                    | 893.5 ns        | 660.6 ns       |
+| `simd_dot_product/scalar/384`                                     | 214.4 ns        | 143.9 ns       |
+| `simd_dot_product/scalar/768`                                     | 440.6 ns        | 314.3 ns       |
+| `simd_dot_product/simd/1024`                                      | 72.8 ns         | 22.7 ns        |
+| `simd_dot_product/simd/1536`                                      | 107.1 ns        | 33.8 ns        |
+| `simd_dot_product/simd/384`                                       | 32.3 ns         | 9.2 ns         |
+| `simd_dot_product/simd/768`                                       | 54.9 ns         | 17.3 ns        |
+| `simd_euclidean_distance/scalar/1024`                             | 595.6 ns        | 432.5 ns       |
+| `simd_euclidean_distance/scalar/1536`                             | 896.2 ns        | 659.9 ns       |
+| `simd_euclidean_distance/scalar/384`                              | 217.0 ns        | 148.4 ns       |
+| `simd_euclidean_distance/scalar/768`                              | 443.4 ns        | 318.9 ns       |
+| `simd_euclidean_distance/simd/1024`                               | 117.0 ns        | 30.3 ns        |
+| `simd_euclidean_distance/simd/1536`                               | 171.3 ns        | 44.5 ns        |
+| `simd_euclidean_distance/simd/384`                                | 49.1 ns         | 12.2 ns        |
+| `simd_euclidean_distance/simd/768`                                | 89.6 ns         | 22.8 ns        |
+| `simd_manhattan_distance/scalar/1024`                             | 592.4 ns        | 432.1 ns       |
+| `simd_manhattan_distance/scalar/1536`                             | 891.4 ns        | 659.7 ns       |
+| `simd_manhattan_distance/scalar/384`                              | 212.5 ns        | 148.5 ns       |
+| `simd_manhattan_distance/scalar/768`                              | 438.7 ns        | 318.6 ns       |
+| `simd_manhattan_distance/simd/1024`                               | 85.0 ns         | 30.0 ns        |
+| `simd_manhattan_distance/simd/1536`                               | 126.6 ns        | 44.5 ns        |
+| `simd_manhattan_distance/simd/384`                                | 36.8 ns         | 12.1 ns        |
+| `simd_manhattan_distance/simd/768`                                | 66.5 ns         | 23.0 ns        |
+| `simd_normalize/scalar/1024`                                      | 698.3 ns        | 502.4 ns       |
+| `simd_normalize/scalar/1536`                                      | 1.04 µs         | 762.3 ns       |
+| `simd_normalize/scalar/384`                                       | 269.4 ns        | 193.3 ns       |
+| `simd_normalize/scalar/768`                                       | 528.0 ns        | 377.6 ns       |
+| `simd_normalize/simd/1024`                                        | 175.6 ns        | 75.5 ns        |
+| `simd_normalize/simd/1536`                                        | 263.3 ns        | 114.6 ns       |
+| `simd_normalize/simd/384`                                         | 79.0 ns         | 28.2 ns        |
+| `simd_normalize/simd/768`                                         | 127.5 ns        | 61.1 ns        |
+| `simd_normalized_cosine_fast_path/cosine_full/1024`               | 128.8 ns        | 27.8 ns        |
+| `simd_normalized_cosine_fast_path/cosine_full/384`                | 58.6 ns         | 14.5 ns        |
+| `simd_normalized_cosine_fast_path/cosine_full/768`                | 100.2 ns        | 22.1 ns        |
+| `simd_normalized_cosine_fast_path/dot_product/1024`               | 73.7 ns         | 23.0 ns        |
+| `simd_normalized_cosine_fast_path/dot_product/384`                | 32.0 ns         | 12.1 ns        |
+| `simd_normalized_cosine_fast_path/dot_product/768`                | 59.6 ns         | 17.6 ns        |
+| `simd_prepared_query_normalized_cosine/dot_product_loop/1024`     | 96.83 µs        | 45.15 µs       |
+| `simd_prepared_query_normalized_cosine/dot_product_loop/384`      | 38.21 µs        | 17.29 µs       |
+| `simd_prepared_query_normalized_cosine/dot_product_loop/768`      | 72.68 µs        | 32.41 µs       |
+| `simd_prepared_query_normalized_cosine/prepared_full_cosine/1024` | 145.83 µs       | 47.20 µs       |
+| `simd_prepared_query_normalized_cosine/prepared_full_cosine/384`  | 60.58 µs        | 20.62 µs       |
+| `simd_prepared_query_normalized_cosine/prepared_full_cosine/768`  | 108.40 µs       | 36.80 µs       |
+| `simd_prepared_query_normalized_cosine/prepared_meta_unit/1024`   | 147.18 µs       | 47.18 µs       |
+| `simd_prepared_query_normalized_cosine/prepared_meta_unit/384`    | 60.71 µs        | 21.29 µs       |
+| `simd_prepared_query_normalized_cosine/prepared_meta_unit/768`    | 107.35 µs       | 37.17 µs       |
+| `simd_query_batch_dot_product/pair_loop/128d_16c`                 | 215.4 ns        | 95.9 ns        |
+| `simd_query_batch_dot_product/pair_loop/128d_256c`                | 3.84 µs         | 1.67 µs        |
+| `simd_query_batch_dot_product/pair_loop/128d_4c`                  | 66.5 ns         | 28.2 ns        |
+| `simd_query_batch_dot_product/pair_loop/128d_64c`                 | 846.4 ns        | 399.7 ns       |
+| `simd_query_batch_dot_product/pair_loop/384d_16c`                 | 484.7 ns        | 231.3 ns       |
+| `simd_query_batch_dot_product/pair_loop/384d_256c`                | 9.78 µs         | 4.01 µs        |
+| `simd_query_batch_dot_product/pair_loop/384d_4c`                  | 133.4 ns        | 59.4 ns        |
+| `simd_query_batch_dot_product/pair_loop/384d_64c`                 | 2.41 µs         | 1.01 µs        |
+| `simd_query_batch_dot_product/pair_loop/768d_16c`                 | 973.8 ns        | 439.6 ns       |
+| `simd_query_batch_dot_product/pair_loop/768d_256c`                | 21.21 µs        | 7.19 µs        |
+| `simd_query_batch_dot_product/pair_loop/768d_4c`                  | 231.0 ns        | 103.0 ns       |
+| `simd_query_batch_dot_product/pair_loop/768d_64c`                 | 4.57 µs         | 1.72 µs        |
+| `simd_query_batch_dot_product/simd_batch/128d_16c`                | 138.2 ns        | 61.5 ns        |
+| `simd_query_batch_dot_product/simd_batch/128d_256c`               | 3.05 µs         | 1.18 µs        |
+| `simd_query_batch_dot_product/simd_batch/128d_4c`                 | 46.2 ns         | 20.1 ns        |
+| `simd_query_batch_dot_product/simd_batch/128d_64c`                | 538.9 ns        | 253.1 ns       |
+| `simd_query_batch_dot_product/simd_batch/384d_16c`                | 326.6 ns        | 147.5 ns       |
+| `simd_query_batch_dot_product/simd_batch/384d_256c`               | 8.72 µs         | 3.04 µs        |
+| `simd_query_batch_dot_product/simd_batch/384d_4c`                 | 93.5 ns         | 39.2 ns        |
+| `simd_query_batch_dot_product/simd_batch/384d_64c`                | 2.13 µs         | 760.9 ns       |
+| `simd_query_batch_dot_product/simd_batch/768d_16c`                | 673.2 ns        | 332.2 ns       |
+| `simd_query_batch_dot_product/simd_batch/768d_256c`               | 17.63 µs        | 5.96 µs        |
+| `simd_query_batch_dot_product/simd_batch/768d_4c`                 | 164.2 ns        | 72.0 ns        |
+| `simd_query_batch_dot_product/simd_batch/768d_64c`                | 3.89 µs         | 1.46 µs        |
+| `simd_squared_euclidean_fast_path/euclidean_full/1024`            | 117.0 ns        | 30.3 ns        |
+| `simd_squared_euclidean_fast_path/euclidean_full/384`             | 49.1 ns         | 9.8 ns         |
+| `simd_squared_euclidean_fast_path/euclidean_full/768`             | 89.8 ns         | 17.6 ns        |
+| `simd_squared_euclidean_fast_path/squared_euclidean/1024`         | 113.9 ns        | 30.2 ns        |
+| `simd_squared_euclidean_fast_path/squared_euclidean/384`          | 46.0 ns         | 9.6 ns         |
+| `simd_squared_euclidean_fast_path/squared_euclidean/768`          | 86.8 ns         | 17.5 ns        |
+| `simd_throughput_384/cosine_similarity`                           | 58.9 ns         | 14.6 ns        |
+| `simd_throughput_384/dot_product`                                 | 32.1 ns         | 12.1 ns        |
+| `simd_throughput_384/euclidean_distance`                          | 49.1 ns         | 12.4 ns        |
+| `simd_throughput_384/normalize`                                   | 119.6 ns        | 67.8 ns        |
+| `tier_prepared_batch_sizes/int4_batch_prepared/10`                | 568.3 ns        | 756.1 ns       |
+| `tier_prepared_batch_sizes/int4_batch_prepared/100`               | 5.51 µs         | 7.39 µs        |
+| `tier_prepared_batch_sizes/int4_batch_prepared/1000`              | 55.35 µs        | 73.87 µs       |
+| `tier_prepared_batch_sizes/int4_query_per_call/10`                | 9.41 µs         | 3.94 µs        |
+| `tier_prepared_batch_sizes/int4_query_per_call/100`               | 93.78 µs        | 38.64 µs       |
+| `tier_prepared_batch_sizes/int4_query_per_call/1000`              | 938.30 µs       | 385.51 µs      |
+| `tier_prepared_batch_sizes/int8_batch_prepared/10`                | 200.6 ns        | 93.0 ns        |
+| `tier_prepared_batch_sizes/int8_batch_prepared/100`               | 1.80 µs         | 865.2 ns       |
+| `tier_prepared_batch_sizes/int8_batch_prepared/1000`              | 18.16 µs        | 8.44 µs        |
+| `tier_prepared_batch_sizes/int8_query_per_call/10`                | 9.76 µs         | 3.23 µs        |
+| `tier_prepared_batch_sizes/int8_query_per_call/100`               | 97.32 µs        | 32.16 µs       |
+| `tier_prepared_batch_sizes/int8_query_per_call/1000`              | 973.52 µs       | 321.81 µs      |
+| `tier_prepared_query/binary_query_once_1000`                      | 8.11 µs         | 28.73 µs       |
+| `tier_prepared_query/binary_query_per_call_1000`                  | 1.10 ms         | 236.43 µs      |
+| `tier_prepared_query/int4_query_once_1000`                        | 53.64 µs        | 75.31 µs       |
+| `tier_prepared_query/int4_query_per_call_1000`                    | 941.96 µs       | 387.97 µs      |
+| `tier_prepared_query/int8_query_once_1000`                        | 21.11 µs        | 10.10 µs       |
+| `tier_prepared_query/int8_query_per_call_1000`                    | 951.00 µs       | 324.75 µs      |
 
 </details>
 

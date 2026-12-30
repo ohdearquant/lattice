@@ -90,9 +90,9 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`   | 29    | 11310 | 1173    | 971   | 144   | 93          | 22       |
+| `src/`   | 29    | 11297 | 1173    | 971   | 144   | 93          | 22       |
 | `tests/` | 4     | 610   | 14      | 42    | 7     | 5           | 9        |
-| total    | 33    | 11920 | 1187    | 1013  | 151   | 98          | 31       |
+| total    | 33    | 11907 | 1187    | 1013  | 151   | 98          | 31       |
 
 Other tracked files (the README excluded):
 
