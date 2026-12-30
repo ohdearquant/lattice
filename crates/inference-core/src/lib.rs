@@ -4,7 +4,11 @@
 //! inference, tokenizer, and model-loading boundaries.
 
 mod error;
+#[doc(hidden)]
+pub mod fx;
 mod routing;
+#[doc(hidden)]
+pub mod slots;
 mod time;
 
 pub use error::InferenceError;

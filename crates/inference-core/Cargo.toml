@@ -16,5 +16,9 @@ all-features = true
 [features]
 default = []
 
+# Reference for the values of `fx`.
+[dev-dependencies]
+rustc-hash.workspace = true
+
 [lints]
 workspace = true

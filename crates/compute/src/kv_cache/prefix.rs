@@ -4,11 +4,7 @@
 //! `PagedKVCache` instances copy those buffers into their owned `PagePool`
 //! before decode continues, so shared pages are never mutated.
 
-mod slots;
-
-use lattice_inference_core::InferenceError;
-use rustc_hash::FxHasher;
-use slots::Slots;
+use lattice_inference_core::{InferenceError, fx::FxHasher, slots::Slots};
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 use std::sync::Arc;
 

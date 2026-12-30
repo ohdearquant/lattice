@@ -4,7 +4,6 @@ use super::{
     BpeOptions, BpeTokenizer, DEFAULT_BPE_CACHE_CAPACITY, DEFAULT_BPE_MAX_SEQ_LEN, PreTokenizeMode,
     bytes_to_unicode, loading_inner,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use lattice_inference_core::InferenceError;
 use std::collections::{HashMap, HashSet};
 
@@ -94,9 +93,7 @@ fn parse_ranks(text: &str) -> Result<HashMap<String, u32>, InferenceError> {
             return Err(invalid());
         }
         bytes.clear();
-        STANDARD
-            .decode_vec(token, &mut bytes)
-            .map_err(|_| invalid())?;
+        crate::base64::decode(token, &mut bytes).map_err(|_| invalid())?;
         let spelling: String = bytes.iter().map(|&b| alphabet[b as usize]).collect();
         if vocab.insert(spelling, id).is_some() {
             return Err(InferenceError::Tokenizer(format!(
