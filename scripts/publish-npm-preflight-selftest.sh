@@ -1591,6 +1591,38 @@ else
 fi
 
 echo
+# Run the real prepublishOnly guard with a NODE_PATH from the publisher.
+# Both copies contain invalid binaries. Resolving the built one must never load it.
+NP_GUARD="$NPB/prepublish"
+build_native_fixture "$NP_GUARD" "darwin-arm64:1.2.3" "linux-x64-gnu:1.2.3"
+add_valid_platform "$NP_GUARD" darwin-arm64 1.2.3
+add_valid_platform "$NP_GUARD" linux-x64-gnu 1.2.3
+cp "$REPO/npm/lattice-embed-native/scripts/guard-artifacts.mjs" "$NP_GUARD/scripts/"
+TMPDIR="$NPB" run_build_node_path_case "$NP_GUARD"
+guard_root="$OUT"
+# The missing-file case reaches the collection fallback. Leave the file missing.
+printf '#!/bin/sh\n[ "$*" = "run artifacts" ]\n' > "$NP_GUARD/scripts/npm"
+chmod +x "$NP_GUARD/scripts/npm"
+check_test_bindings() {
+  local rc
+  OUT="$(cd "$NP_GUARD" && NODE_PATH="$guard_root" PATH="$NP_GUARD/scripts:$PATH" node scripts/guard-artifacts.mjs 2>&1)"; rc=$?
+  case "$OUT" in *"$3"*) ;; *) rc=99 ;; esac
+  check "$1" "$2" "$rc"
+}
+# A package under scripts/ must be invisible to binding.js.
+mkdir -p "$NP_GUARD/scripts/node_modules/@khive-ai"
+shadow="node_modules/@khive-ai/lattice-embed-linux-x64-gnu"
+cp -R "$NP_GUARD/npm/linux-x64-gnu" "$NP_GUARD/scripts/$shadow"
+check_test_bindings "binding.js resolves both staged files without loading them" 0 "skipping"
+mv "$NP_GUARD/scripts/node_modules" "$NP_GUARD/node_modules"
+check_test_bindings "installed copy precedes NODE_PATH" 1 "Wrong binding for @khive-ai/lattice-embed-linux-x64-gnu"
+mv "$NP_GUARD/node_modules" "$NP_GUARD/scripts/node_modules"
+touch "$NP_GUARD/leftover.node"
+check_test_bindings "root binary precedes platform packages" 1 "Unexpected root binary before npm test: leftover.node"
+mv "$NP_GUARD/leftover.node" "$NP_GUARD/leftover.saved"
+mv "$NP_GUARD/npm/linux-x64-gnu/lattice-embed-native.linux-x64-gnu.node" "$NP_GUARD/absent.saved"
+check_test_bindings "collection did not produce the platform file" 1 "Missing platform binary before npm test"
+
 echo "=== publish-npm.sh native publish call-site NODE_PATH self-test ==="
 # (np1)-(np4) prove the root is correct; they say nothing about whether the two
 # native `npm publish` call sites actually apply it, which is the defect. Run
