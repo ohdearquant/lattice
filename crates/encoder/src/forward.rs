@@ -88,15 +88,16 @@ pub(crate) fn layers<L: Lanes>(
 
     let mut weights = Weights(weights);
     let len = hidden.len();
-    // Bound scores and feed-forward activations in whole six-row tiles.
+    // Bound scores, output projections and activations in whole six-row tiles.
     let block = if count <= 192 {
         count
     } else {
         count.div_ceil(18) * 6
     };
+    let chunk = block * width;
     let attention = count * head + block * keys + keys * head + block;
     let inner = shape.feed_forward;
-    let mut work = vec![0.0; (len + attention.max(len)).max(block * (width + inner))];
+    let mut work = vec![0.0; (len + attention.max(chunk)).max(chunk + block * inner)];
 
     normalize::<L>(&mut hidden, &work[..len], &mut weights, width, eps);
     for layer in 0..shape.layers {
@@ -128,7 +129,7 @@ pub(crate) fn layers<L: Lanes>(
                 }
             }
             project::<L>(from, matrix, bias, at, &mut context[at..], head);
-            for part in context.chunks_mut(block * width) {
+            for part in context.chunks_mut(chunk) {
                 let scores = &mut scores[..part.len() / width * keys];
                 let queries = rows(&part[at..], width);
                 product::<L>(queries, packed, head, None, scores, keys);
@@ -145,16 +146,18 @@ pub(crate) fn layers<L: Lanes>(
             }
         }
         let (matrix, bias) = (weights.take(width * width), weights.take(width));
-        let from = rows(context, width);
-        let change = &mut buffer[..len];
-        product::<L>(from, matrix, width, Some(bias), change, width);
-        normalize::<L>(&mut hidden, change, &mut weights, width, eps);
+        let norm = weights.take(2 * width);
+        for (data, part) in hidden.chunks_mut(chunk).zip(context.chunks(chunk)) {
+            let change = &mut buffer[..data.len()];
+            product::<L>(rows(part, width), matrix, width, Some(bias), change, width);
+            normalize::<L>(data, change, &mut Weights(norm), width, eps);
+        }
 
         let size = width * inner;
         let (up, first) = (weights.take(size), weights.take(inner));
         let (down, last) = (weights.take(size), weights.take(width));
         let (scale, shift) = (weights.take(width), weights.take(width));
-        for data in hidden.chunks_mut(block * width) {
+        for data in hidden.chunks_mut(chunk) {
             let (out, wide) = work.split_at_mut(data.len());
             let wide = &mut wide[..data.len() / width * inner];
             product::<L>(rows(data, width), up, width, Some(first), wide, inner);

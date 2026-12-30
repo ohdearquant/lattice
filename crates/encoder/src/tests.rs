@@ -372,6 +372,24 @@ fn both_sides_of_the_feed_forward_split_keep_the_recorded_bits() {
 }
 
 #[test]
+fn many_narrow_heads_leave_room_for_the_output_projection() {
+    // One block of the output projection takes more room here than the keys and scores of a head.
+    let shape = Shape {
+        width: 384,
+        heads: 24,
+        feed_forward: 16,
+        layers: 1,
+        ..SHAPE
+    };
+    let mut noise = Noise(7);
+    let weights = noise.values(shape.weights());
+    let hidden = noise.values(193 * shape.width);
+    let sum = forward(shape, &weights, hidden, Output::Sum, &mut || false).unwrap();
+    assert_eq!(sum.len(), shape.width);
+    assert!(sum.iter().all(|x| x.is_finite()));
+}
+
+#[test]
 fn a_vector_of_another_length_is_an_error() {
     let mut encoder = small_encoder();
     let shift = encoder.weights.len() - SHAPE.width;
