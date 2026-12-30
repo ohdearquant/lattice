@@ -51,18 +51,16 @@ pub(crate) fn product<L: Lanes>(
                 7 | 8 => 4,
                 left => left.min(6),
             };
-            let from = Rows {
-                data: &a.data[row * a.stride..],
-                stride: a.stride,
-            };
-            let to = &mut out[row * out_stride + p * PANEL..];
+            let data = &a.data[row * a.stride..];
+            let x = |r: usize| &data[r * a.stride..][..panel.len()];
+            let to = (&mut out[row * out_stride + p * PANEL..], out_stride);
             match rows {
-                1 => tile::<L, 1>(from, panel, &start, to, out_stride),
-                2 => tile::<L, 2>(from, panel, &start, to, out_stride),
-                3 => tile::<L, 3>(from, panel, &start, to, out_stride),
-                4 => tile::<L, 4>(from, panel, &start, to, out_stride),
-                5 => tile::<L, 5>(from, panel, &start, to, out_stride),
-                _ => tile::<L, 6>(from, panel, &start, to, out_stride),
+                1 => tile::<L, _>([x(0)], panel, &start, to),
+                2 => tile::<L, _>([x(0), x(1)], panel, &start, to),
+                3 => tile::<L, _>([x(0), x(1), x(2)], panel, &start, to),
+                4 => tile::<L, _>([x(0), x(1), x(2), x(3)], panel, &start, to),
+                5 => tile::<L, _>([x(0), x(1), x(2), x(3), x(4)], panel, &start, to),
+                _ => tile::<L, _>([x(0), x(1), x(2), x(3), x(4), x(5)], panel, &start, to),
             }
             row += rows;
         }
@@ -72,17 +70,17 @@ pub(crate) fn product<L: Lanes>(
 /// `R` rows of one panel. Six rows keep 24 sums, four panel values and one input in registers.
 #[inline(always)]
 fn tile<L: Lanes, const R: usize>(
-    a: Rows<'_>,
+    rows: [&[f32]; R],
     panel: &[Block],
     start: &Block,
-    out: &mut [f32],
-    out_stride: usize,
+    (out, out_stride): (&mut [f32], usize),
 ) {
-    let rows: [&[f32]; R] = std::array::from_fn(|r| &a.data[r * a.stride..][..panel.len()]);
     let mut sums = [start.each_ref().map(L::load); R];
     for (k, b) in panel.iter().enumerate() {
         let b = b.each_ref().map(L::load);
-        for r in 0..R {
+        for i in 0..R {
+            // Interleave the two halves so successive rows need not wait on one advancing address.
+            let r = if R == 6 { [0, 3, 1, 4, 2, 5][i] } else { i };
             let x = L::splat(rows[r][k]);
             for c in 0..4 {
                 sums[r][c] = sums[r][c].plus_product(b[c], x);
