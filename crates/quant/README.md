@@ -148,7 +148,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-quant` or `crate
 
 - [ADR-044: QuaRot — Hadamard-Rotated 4-bit Quantization](../../docs/adr/ADR-044-quarot-rotated-quantization.md)
 - [ADR-045: QuaRot + LoRA Composition at Inference Time](../../docs/adr/ADR-045-quarot-lora-composition.md)
-- [ADR-051: QuaRot-MTP Rotation Reconciliation](../../docs/adr/ADR-051-quarot-mtp-rotation.md)
 - [ADR-054: Rotation-Aware LoRA Training (RoLoRA Integration)](../../docs/adr/ADR-054-rolora-rotation-aware-lora.md)
 - [ADR-060: Pruning Toolbox — Calibration Infrastructure, Structured Pruning, and Analysis Scorers](../../docs/adr/ADR-060-pruning-toolbox.md)
 - [ADR-062: Metal FlashAttention-2 Prefill + KV Cache Quantization Chain](../../docs/adr/ADR-062-metal-fa2-prefill.md)
@@ -157,6 +156,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-quant` or `crate
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts](../../docs/adr/ADR-105-lattice-lora.md)
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
+- [GEN0002 · Speculative decoding](../../docs/decisions/GEN-generation/0002-speculative-decoding/ADR.md)
 
 <!-- generated:adrs:end -->
 

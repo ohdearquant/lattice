@@ -66,8 +66,8 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 Targets declared by the manifest, including the ones Cargo discovers by directory:
 
 - lib (1): `lattice_model_bert`
-- example (3): `embedding_pair_producer`, `encoder_cost`, `retrieval_quality`
-- test (2): `bert_cross_encoder_pooler`, `packed_attention_allocations`
+- example (4): `convert_encoder`, `embedding_pair_producer`, `encoder_cost`, `retrieval_quality`
+- test (3): `bert_cross_encoder_pooler`, `encoder_file`, `packed_attention_allocations`
 
 <!-- generated:layout:end -->
 
@@ -79,16 +79,17 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 26    | 6467 | 736     | 537   | 100   | 65          | 1        |
-| `tests/`    | 3     | 633  | 13      | 46    | 14    | 2           | 9        |
-| `examples/` | 3     | 567  | 35      | 34    | 2     | 0           | 0        |
-| total       | 32    | 7667 | 784     | 617   | 116   | 67          | 10       |
+| `src/`      | 26    | 6471 | 737     | 537   | 100   | 66          | 1        |
+| `tests/`    | 4     | 946  | 20      | 58    | 17    | 2           | 9        |
+| `examples/` | 5     | 706  | 37      | 42    | 2     | 0           | 0        |
+| total       | 35    | 8123 | 794     | 637   | 119   | 68          | 10       |
 
 Other tracked files (the README excluded):
 
-| Extension | Files | Size    |
-| --------- | ----- | ------- |
-| `.toml`   | 1     | 1.2 KiB |
+| Extension | Files | Size     |
+| --------- | ----- | -------- |
+| `.json`   | 1     | 31.0 KiB |
+| `.toml`   | 1     | 1.4 KiB  |
 
 <!-- generated:stats:end -->
 
@@ -120,7 +121,7 @@ Default set: `std`. Each description is the first sentence of the comment above 
 ### Workspace dependencies
 
 - Depends on: `lattice-arch`, `lattice-compute`, `lattice-inference-core`, `lattice-model-io` (no default features), `lattice-tokenizer`, `lattice-weights`
-- Dev-depends on: `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
+- Dev-depends on: `lattice-encoder` (features `write`), `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional)
 
 <!-- generated:dependencies:end -->

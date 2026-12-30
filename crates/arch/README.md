@@ -182,6 +182,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-arch` or `crates
 - [ADR-112: One token mean per pretraining update](../../docs/adr/ADR-112-pretraining-loop.md)
 - [ADR-121: Ordered binary64 normalization for exact embedding bytes](../../docs/adr/ADR-121-ordered-embedding-normalization.md)
 - [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
+- [GEN0002 · Speculative decoding](../../docs/decisions/GEN-generation/0002-speculative-decoding/ADR.md)
 
 <!-- generated:adrs:end -->
 

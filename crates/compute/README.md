@@ -225,11 +225,11 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 111   | 36461 | 6873    | 3998  | 947   | 610         | 231      |
+| `src/`      | 111   | 36490 | 6855    | 4002  | 949   | 610         | 231      |
 | `tests/`    | 5     | 1470  | 465     | 222   | 21    | 0           | 0        |
 | `benches/`  | 1     | 54    | 5       | 7     | 0     | 0           | 0        |
 | `examples/` | 5     | 306   | 5       | 6     | 0     | 0           | 0        |
-| total       | 122   | 38291 | 7348    | 4233  | 968   | 610         | 231      |
+| total       | 122   | 38320 | 7330    | 4237  | 970   | 610         | 231      |
 
 Other tracked files (the README excluded):
 
@@ -237,7 +237,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | --------- |
 | `.bin`    | 29    | 133.1 KiB |
 | `.json`   | 8     | 16.9 KiB  |
-| `.toml`   | 1     | 2.5 KiB   |
+| `.toml`   | 1     | 2.4 KiB   |
 | `.tsv`    | 1     | 287 B     |
 | `.wgsl`   | 1     | 2.5 KiB   |
 
@@ -283,8 +283,12 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-compute` or `crates/compute/`:
 
+<details>
+<summary>13 ADRs</summary>
+
 - [ADR-041: Differential Attention](../../docs/adr/ADR-041-differential-attention.md)
 - [ADR-042: Native Sparse Attention](../../docs/adr/ADR-042-native-sparse-attention.md)
+- [ADR-047: Paged KV Cache with Prefix Reuse](../../docs/adr/ADR-047-paged-kv-cache.md)
 - [ADR-101: Time-series forecasting models in lattice-inference](../../docs/adr/ADR-101-time-series-forecasting.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts](../../docs/adr/ADR-105-lattice-lora.md)
@@ -295,6 +299,8 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-compute` or `cra
 - [ADR-127: 8-bit projections for BERT encoders on aarch64](../../docs/adr/ADR-127-q8-projections-for-bert-encoders.md)
 - [EMB0001: A sentence encoder with no outside packages](../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
 - [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
+
+</details>
 
 <!-- generated:adrs:end -->
 
