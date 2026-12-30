@@ -112,7 +112,7 @@ The two embedding models were run again on ArguAna to see how far one run can be
 | BGE-small-en-v1.5 | -0.0017 (-0.0033 to -0.0004) | -0.0006 (-0.0021 to +0.0007) |
 | all-MiniLM-L6-v2  | -0.0008 (-0.0021 to +0.0006) | +0.0001 (-0.0014 to +0.0021) |
 
-Both stay within the limits in every run. In three of the eight new runs the lower end of the nDCG@10 interval is past 0.005, at worst 0.0064.
+The measured change of both models is within the limits in every run. The intervals are wider: in three of the eight new runs the lower end of the nDCG@10 interval is past 0.005, at worst 0.0064.
 
 ### multilingual-e5-small stays in 32 bits
 
@@ -129,9 +129,9 @@ Each line below was set before its measurement.
 | Do its close scores explain the loss?                  | Ratio of error to spread above both other models, error not above them | Ratio 0.087 with the smallest error, against 0.048 for BGE-small, 0.045 for MiniLM | yes |
 | Does it help to keep the four worst layers in 32 bits? | Ratio at most that of BGE-small, 0.0475                                | 0.0604, and 0.0600 to 0.0613 with moved inputs                                     | no  |
 
-The ratio is taken over the 50 passages that 32 bits rank first for a query. The error is the root mean square of the change of their scores, without the part that is common to all 50. The spread is the standard deviation of their 32-bit scores. The first 400 queries and the first 2,000 passages of ArguAna were used. The ratio is not a ranking result. It orders the three models as their ranking results do, but it does not separate two forms of one model that are close to each other.
+The ratio is taken over the 50 passages that 32 bits rank first for a query. The error is the root mean square of the change of their scores, without the part that is common to all 50. The spread is the standard deviation of their 32-bit scores. The ratio is formed for each query, and the table gives the root mean square over the queries, so it is not the quotient of the two averages below. The first 400 queries and the first 2,000 passages of ArguAna were used. The ratio is not a ranking result. It orders the three models as their ranking results do, but it does not separate two forms of one model that are close to each other.
 
-The rounding error of this model is the smallest of the three, 0.0009 against 0.0018 and 0.0036. Its scores lie much closer together, with a spread of 0.014 against 0.049 and 0.107, so the same error moves more passages. The four worst layers, 6 to 9 counted from 0, carry half of the squared error. All runs with moved inputs, the unsigned form, the ratios and the choice of layers used programs that are not in this repository.
+The rounding error of this model is the smallest of the three, 0.0009 against 0.0018 and 0.0036. Its scores lie much closer together, with a spread of 0.014 against 0.049 and 0.107, so the same error moves more passages. When only one layer at a time is converted, layers 6 to 9, counted from 0, give 50.2% of the sum of the twelve squared ratios. They are the four worst layers of the table. All runs with moved inputs, the unsigned form, the ratios and the choice of layers used programs that are not in this repository.
 
 The question is opened again if one of these holds:
 
