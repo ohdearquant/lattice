@@ -118,15 +118,15 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 51    | 20399 | 3962    | 1857  | 433   | 357         | 39       |
-| total  | 51    | 20399 | 3962    | 1857  | 433   | 357         | 39       |
+| `src/` | 51    | 20775 | 3981    | 1877  | 439   | 360         | 47       |
+| total  | 51    | 20775 | 3981    | 1877  | 439   | 360         | 47       |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 4     | 360.3 KiB |
-| `.toml`   | 1     | 2.3 KiB   |
+| `.toml`   | 1     | 2.0 KiB   |
 
 <!-- generated:stats:end -->
 
@@ -166,11 +166,10 @@ Default set: empty. Each description is the first sentence of the comment above 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-weights` or `crates/weights/`:
 
 <details>
-<summary>14 ADRs</summary>
+<summary>13 ADRs</summary>
 
 - [ADR-003: SafeTensors Weight Loading](../../docs/adr/ADR-003-safetensors-loading.md)
 - [ADR-044: QuaRot — Hadamard-Rotated 4-bit Quantization](../../docs/adr/ADR-044-quarot-rotated-quantization.md)
-- [ADR-051: QuaRot-MTP Rotation Reconciliation](../../docs/adr/ADR-051-quarot-mtp-rotation.md)
 - [ADR-072: Weight Quantization Priority (Metal)](../../docs/adr/ADR-072-weight-quantization-priority.md)
 - [ADR-080: Consolidation of Duplicated Numeric-Contract Helpers (Softmax, HTTP Serving, Decode Policy, GEMM Validation)](../../docs/adr/ADR-080-consolidation-duplicated-contracts.md)
 - [ADR-100: Loading foreign quantized checkpoints without a foreign runtime](../../docs/adr/ADR-100-foreign-quantized-checkpoints.md)

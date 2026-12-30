@@ -355,10 +355,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code   | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ------ | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 222   | 111864 | 20995   | 9272  | 1626  | 543         | 195      |
+| `src/`      | 222   | 112167 | 21003   | 9296  | 1633  | 543         | 195      |
 | `tests/`    | 3     | 262    | 7       | 16    | 7     | 0           | 0        |
 | `examples/` | 2     | 167    | 4       | 10    | 1     | 0           | 0        |
-| total       | 227   | 112293 | 21006   | 9298  | 1634  | 543         | 195      |
+| total       | 227   | 112596 | 21014   | 9322  | 1641  | 543         | 195      |
 
 Other tracked files (the README excluded):
 
@@ -366,7 +366,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | --------- |
 | `.json`   | 4     | 28.2 KiB  |
 | `.metal`  | 10    | 195.6 KiB |
-| `.toml`   | 1     | 1.9 KiB   |
+| `.toml`   | 1     | 1.8 KiB   |
 
 <!-- generated:stats:end -->
 
@@ -416,7 +416,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-qwen35` or `crates/models/qwen35/`:
 
 <details>
-<summary>13 ADRs</summary>
+<summary>14 ADRs</summary>
 
 - [ADR-049: Vision Encoder Integration (Qwen-VL Path)](../../../docs/adr/ADR-049-vision-encoder.md)
 - [ADR-090: Shared decoder generation with model-owned execution sessions](../../../docs/adr/ADR-090-shared-decoder-generation.md)
@@ -431,6 +431,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-qwen35` or
 - [ADR-118: Owned prompt checkpoints for repeated requests over one document](../../../docs/adr/ADR-118-prompt-fork-checkpoints.md)
 - [ADR-123: Running Qwen4-35B-A3B on Metal](../../../docs/adr/ADR-123-qwen4-moe-metal.md)
 - [GEN0001: Token sampling](../../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
+- [GEN0002 · Speculative decoding](../../../docs/decisions/GEN-generation/0002-speculative-decoding/ADR.md)
 
 </details>
 
