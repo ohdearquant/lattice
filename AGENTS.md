@@ -440,7 +440,7 @@ AVX-512 code gets `#[allow(clippy::incompatible_msrv)]`.
 **Deps**: Declare in root `[workspace.dependencies]`, reference as
 `{dep}.workspace = true`. Never pin versions locally.
 
-**Errors**: `thiserror` per crate, `?` propagation. Error types:
+**Errors**: one error type per crate, `?` propagation. `lattice-simd` and `lattice-embed` implement the error traits by hand; do not add `thiserror` to them. Error types:
 `Send + Sync + 'static`.
 
 **Features**: `default = ["std"]`. GPU backends always opt-in. Feature names in

@@ -18,7 +18,7 @@ default = ["parallel"]
 parallel = ["dep:rayon"]
 
 [dependencies]
-lattice-inference-core = { version = "0.22.0", path = "../inference-core" }
+lattice-inference-core = { version = "0.23.0", path = "../inference-core" }
 rayon = { workspace = true, optional = true }
 regex.workspace = true
 regex-syntax.workspace = true

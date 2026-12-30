@@ -98,7 +98,7 @@ The original model stays as it is. 4-bit weights run on Metal only.
 
 ```toml
 [dependencies]
-lattice-embed = "0.22"
+lattice-embed = "0.23"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

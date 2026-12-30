@@ -33,10 +33,10 @@ tracing = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 # Only the f32 product is used. The default `f16` part does not compile for aarch64 targets without `fp16`.
 gemm = { version = "=0.18.2", default-features = false, features = ["std"], optional = true }
-lattice-inference-core = { version = "0.22.0", path = "../inference-core" }
-lattice-arch = { version = "0.22.0", path = "../arch" }
-lattice-tokenizer = { version = "0.22.0", path = "../tokenizer" }
-lattice-weights = { version = "0.22.0", path = "../weights" }
+lattice-inference-core = { version = "0.23.0", path = "../inference-core" }
+lattice-arch = { version = "0.23.0", path = "../arch" }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
+lattice-weights = { version = "0.23.0", path = "../weights" }
 lattice-lora.workspace = true
 rayon = { workspace = true }
 

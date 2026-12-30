@@ -49,7 +49,7 @@ search. For automatic downloads and more models, use `lattice-embed`.
 
 ```toml
 [dependencies]
-lattice-embed = "0.22"
+lattice-embed = "0.23"
 tokio = { version = "1", features = ["full"] }
 ```
 

@@ -21,20 +21,20 @@ Results and methods are in [benchmarks.md](benchmarks.md).
 
 ## Next, one area at a time
 
-1. **More embedding models.** Newer small multilingual encoders with longer context.
-2. **Embedding speed and memory on the CPU.** Every embedding model already supported: time per
+1. **Embedding speed and memory on the CPU.** Every embedding model already supported: time per
    request, memory while loading and memory while running.
-3. **Decisions from any model.** Today one checkpoint answers multiple-choice questions in a single
+2. **Decisions from any model.** Today one checkpoint answers multiple-choice questions in a single
    pass (`/v1/systemone`). The aim is one conversion that gives other language models the same route.
-4. **Decision models on Metal.** The same read-out on the GPU for every converted model.
-5. **Several models in one server.** One process that holds and serves more than one model.
-6. **Looped models on Metal.** Speed for models that run the same layers several times per token,
+3. **Decision models on Metal.** The same read-out on the GPU for every converted model.
+4. **Several models in one server.** One process that holds and serves more than one model.
+5. **Looped models on Metal.** Speed for models that run the same layers several times per token,
    such as Inkling 2.
-7. **Mixture of experts on Metal.** First Qwen4, then the other small expert models listed in
+6. **Mixture of experts on Metal.** First Qwen4, then the other small expert models listed in
    [models.md](models.md).
 
-Audio input ([#565](https://github.com/ohdearquant/lattice/issues/565)) is planned and has no
-place in this order yet.
+Newer small multilingual embedding models with longer context and audio input
+([#565](https://github.com/ohdearquant/lattice/issues/565)) are planned and have no place in this
+order yet.
 
 ## Always in progress
 
