@@ -64,6 +64,9 @@ impl Data {
             .map(|(at, id)| (id.as_str(), at))
             .collect();
         let mut grades: HashMap<String, HashMap<usize, u32>> = HashMap::new();
+        // ArguAna judges five passages that its corpus does not have. Each keeps a place that no
+        // search returns, so its query counts as not found.
+        let mut missing = 0;
         for line in std::fs::read_to_string(root.join("qrels/test.tsv"))?
             .lines()
             .skip(1)
@@ -75,10 +78,11 @@ impl Data {
                 return Err(format!("qrels: {line:?}").into());
             };
             let grade: u32 = grade.trim().parse()?;
-            let place = *places
-                .get(passage)
-                .ok_or_else(|| format!("qrels name the unknown passage {passage}"))?;
             if grade > 0 {
+                let place = places.get(passage).copied().unwrap_or_else(|| {
+                    missing += 1;
+                    passages.len() + missing
+                });
                 grades
                     .entry(query.to_owned())
                     .or_default()
@@ -105,7 +109,7 @@ impl Data {
         drop(places);
         data.passage_ids = passage_ids;
         println!(
-            "{} passages, {} queries",
+            "{} passages, {} queries, {missing} relevant passages not in the corpus",
             data.passages.len(),
             data.queries.len()
         );
