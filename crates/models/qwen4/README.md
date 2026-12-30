@@ -125,8 +125,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`   | 41    | 9389  | 765     | 663   | 67    | 94          | 10       |
-| `tests/` | 11    | 1684  | 44      | 117   | 33    | 0           | 0        |
-| total    | 52    | 11073 | 809     | 780   | 100   | 94          | 10       |
+| `tests/` | 11    | 1690  | 44      | 117   | 33    | 0           | 0        |
+| total    | 52    | 11079 | 809     | 780   | 100   | 94          | 10       |
 
 Other tracked files (the README excluded):
 
