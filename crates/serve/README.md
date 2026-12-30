@@ -269,10 +269,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 158   | 60851 | 9031    | 4544  | 1259  | 626         | 0        |
-| `tests/`    | 18    | 9660  | 424     | 607   | 170   | 32          | 0        |
-| `examples/` | 10    | 5905  | 501     | 338   | 86    | 0           | 7        |
-| total       | 186   | 76416 | 9956    | 5489  | 1515  | 658         | 7        |
+| `src/`      | 158   | 60851 | 9030    | 4544  | 1259  | 626         | 0        |
+| `tests/`    | 18    | 9652  | 424     | 606   | 170   | 32          | 0        |
+| `examples/` | 10    | 5908  | 501     | 338   | 86    | 0           | 7        |
+| total       | 186   | 76411 | 9955    | 5488  | 1515  | 658         | 7        |
 
 Other tracked files (the README excluded):
 
@@ -316,7 +316,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`), `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `qwen35`), `lattice-lora`, `lattice-model-inkling2`, `lattice-model-io` (no default features), `lattice-model-qwen35`, `lattice-tokenizer`, `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`), `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `qwen35`), `lattice-inference-core`, `lattice-lora`, `lattice-model-inkling2`, `lattice-model-io` (no default features), `lattice-model-qwen35`, `lattice-tokenizer`, `lattice-weights`
 - Dev-depends on: `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `test-utils`, `qwen35`), `lattice-model-inkling2` (features `test-utils`)
 - Used by: no other crate in this workspace
 
