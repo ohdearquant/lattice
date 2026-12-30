@@ -277,6 +277,22 @@ fn a_vector_has_the_recorded_bits() {
 }
 
 #[test]
+fn both_sides_of_the_feed_forward_split_keep_the_recorded_bits() {
+    let digests = [192, 193].map(|count| {
+        let mut noise = Noise(7);
+        let weights = noise.values(SHAPE.weights());
+        let hidden = noise.values(count * SHAPE.width);
+        let sum = forward(SHAPE, &weights, hidden, Output::Sum, &mut || false).unwrap();
+        digest(bits(&sum))
+    });
+    assert_eq!(
+        digests,
+        [0xa67f_e035_054a_b0cb, 0xd3fd_b2e5_02af_106a],
+        "{digests:#x?}"
+    );
+}
+
+#[test]
 fn a_vector_of_another_length_is_an_error() {
     let mut encoder = small_encoder();
     let shift = encoder.weights.len() - SHAPE.width;
