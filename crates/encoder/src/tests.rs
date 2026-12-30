@@ -739,18 +739,24 @@ fn both_kinds_of_lanes_give_the_same_bits() {
     let exact = -4.0 * f32::EPSILON * f32::EPSILON;
     assert_eq!(product_minus_one::<Fast>(), exact);
     assert_eq!(product_minus_one::<Plain>(), exact);
-    for count in [1, 2, 6, 7, 8, 15, 16, 17, 61] {
+    let wide = Shape {
+        feed_forward: 512,
+        ..SHAPE
+    };
+    let cases = [1, 2, 6, 7, 8, 15, 16, 17, 61].map(|count| (count, SHAPE));
+    for (count, shape) in cases.into_iter().chain([(17, wide)]) {
         let mut noise = Noise(count as u32);
-        let hidden = noise.values(count * SHAPE.width);
-        let weights = noise.values(SHAPE.weights());
+        let hidden = noise.values(count * shape.width);
+        let weights = noise.values(shape.weights());
         for output in [Output::Unit, Output::Sum] {
             assert_eq!(
-                bits(&forward(SHAPE, &weights, hidden.clone(), output, &mut || false).unwrap()),
+                bits(&forward(shape, &weights, hidden.clone(), output, &mut || false).unwrap()),
                 bits(
-                    &layers::<Plain>(SHAPE, &weights, hidden.clone(), output, &mut || false)
+                    &layers::<Plain>(shape, &weights, hidden.clone(), output, &mut || false)
                         .unwrap()
                 ),
-                "{count} pieces"
+                "{count} pieces, feed-forward width {}",
+                shape.feed_forward
             );
         }
     }
