@@ -86,8 +86,9 @@ fn test_bulk_f32_to_f16_matches_scalar() {
 /// fault shared by the bulk and the scalar path fails here too.
 #[test]
 fn bulk_narrowing_rounds_every_interval_to_nearest_even() {
-    let mut src = Vec::new();
-    let mut expected = Vec::new();
+    // Seven zeros in front let the first interval reach every lane too.
+    let mut src = vec![0.0f32; 7];
+    let mut expected = vec![0u16; 7];
     for h in 0u16..0x7c00 {
         let low = F16(h).to_f32();
         // Past the largest finite half the next step would be 2^16, which is written as infinity.
@@ -116,7 +117,7 @@ fn bulk_narrowing_rounds_every_interval_to_nearest_even() {
 
     let scalar: Vec<u16> = src.iter().map(|&v| F16::from_f32(v).0).collect();
     assert!(scalar == expected, "scalar narrowing");
-    // Eight starts put each value in every lane of a block and in the scalar tail.
+    // Eight starts put each value in every lane of a block, before a scalar tail of 0 to 7 values.
     for start in 0..8 {
         let mut got = vec![0u16; src.len() - start];
         f32_to_f16_slice(&src[start..], &mut got);
@@ -160,9 +161,12 @@ fn bulk_widening_matches_scalar_for_every_half() {
     f16_to_f32_slice(&src, &mut got);
     for (h, w) in src.iter().zip(&got) {
         let scalar = F16(*h).to_f32();
+        let (got, bits) = (w.to_bits(), scalar.to_bits());
         // The hardware returns a signaling NaN quiet; the scalar path keeps it signaling.
-        let quiet = if scalar.is_nan() { 0x0040_0000 } else { 0 };
-        assert_eq!(w.to_bits() | quiet, scalar.to_bits() | quiet, "{h:#06x}");
+        assert!(
+            got == bits || (scalar.is_nan() && got == bits | 0x0040_0000),
+            "{h:#06x}: {got:#010x}, scalar {bits:#010x}"
+        );
     }
 }
 
