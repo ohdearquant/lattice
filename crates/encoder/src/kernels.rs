@@ -67,7 +67,10 @@ pub(crate) fn product<L: Lanes>(
     }
 }
 
-#[inline(never)] // Inlined, two of the six call sites get slower loads of the inputs.
+// Inlined on Arm, two of the six call sites get slower loads of the inputs. On x86-64 a function of
+// its own would be compiled without the AVX2 and FMA that its caller enables.
+#[cfg_attr(target_arch = "aarch64", inline(never))]
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
 fn four<L: Lanes>(rows: [&[f32]; 4], panel: &[Block], start: &Block, to: (&mut [f32], usize)) {
     tile::<L, 4>(rows, panel, start, to)
 }
