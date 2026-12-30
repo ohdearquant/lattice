@@ -62,6 +62,8 @@ class TuneScopeTests(unittest.TestCase):
             [sys.executable, "-IS", ROOT / HELPER, rev, changed, *([self.base] if app else [])],
             cwd=self.repo, capture_output=True, text=True
         )
+        if app:
+            self.assertEqual(result.returncode, 0, result.stderr)
         return result.returncode == 0 and result.stdout.strip() == ("app-docs" if app else "isolated")
 
     def test_one_family_only(self):
@@ -111,6 +113,14 @@ class TuneScopeTests(unittest.TestCase):
                 self.git("read-tree", self.base)
                 head = self.commit({README: "changed", extra: "extra"})
                 self.assertFalse(self.decision(head, *sorted([README, extra]), app=True))
+
+    def test_app_rechecks_split_readme_references(self):
+        self.base = self.commit({LIB: 'const README: &str = "guide.txt";'})
+        self.assertTrue(self.decision(self.commit({README: "plain"}), README, app=True))
+        for parts in ('"../README", ".md"', '"../README", ".", "md"', '"../RE", "ADME", ".md"'):
+            with self.subTest(parts=parts):
+                self.base = self.commit({LIB: f'const DOC: &str = include_str!(concat!({parts}));'})
+                self.assertFalse(self.decision(self.commit({README: parts}), README, app=True))
 
     def test_app_rechecks_modes_and_compiled_inputs(self):
         binary = self.commit({README: "binary\0"})
