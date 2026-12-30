@@ -227,6 +227,10 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 
 ## Evidence
 
+The published comparison covers five queries and five passages. The crate remains unpublished.
+CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manual release run on an M6 at
+`f53bfa9d7fb2ad04466b343d1b63133f84b4151f` with `LATTICE_E5_DIR` set.
+
 - D1 test `crates/encoder/src/tests.rs::the_crate_has_no_dependency`
 - D2 test `crates/encoder/src/tests.rs::softmax_and_gelu_are_close_to_their_definitions`
 - D2 test `crates/encoder/src/tests.rs::the_pieces_of_a_word_do_not_depend_on_the_text_before_it`
@@ -253,8 +257,6 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 
 ## Open
 
-- D2 has a published reference for five passages. Add query rows to the same test in `lattice-model-bert`.
-  The synthetic test covers both roles. `lattice-encoder` remains unpublished.
 - D3: the time of one text against the existing encoder, on Linux on arm64. `lattice-encoder`.
 - D3: the time of one text on an x86-64 processor without AVX2 and FMA. `lattice-encoder`.
 - D3: a run of the recorded texts on Linux on arm64 itself. `lattice-encoder`.
