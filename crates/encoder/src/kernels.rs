@@ -80,7 +80,7 @@ fn tile<L: Lanes, const R: usize>(
         let b = b.each_ref().map(L::load);
         for i in 0..R {
             // Interleave the two halves so successive rows need not wait on one advancing address.
-            let r = if R == 6 { [0, 3, 1, 4, 2, 5][i] } else { i };
+            let r = if R >= 5 { [0, 3, 1, 4, 2, 5][i] } else { i };
             let x = L::splat(rows[r][k]);
             for c in 0..4 {
                 sums[r][c] = sums[r][c].plus_product(b[c], x);
