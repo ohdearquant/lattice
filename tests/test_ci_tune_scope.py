@@ -1,4 +1,4 @@
-"""Coverage for the optional tune-only route through both macOS selectors."""
+"""Coverage for the trusted package and parity selectors."""
 import os
 import shlex
 import subprocess
@@ -16,6 +16,8 @@ EDIT = SRC + "checked_edit"
 TRAIN = SRC + "pretrain/new.rs"
 LIB = SRC + "lib.rs"
 MANIFEST = TUNE + "Cargo.toml"
+README = TUNE + "README.md"
+BUILD = "scripts/build-app-bins.sh"
 GATES = '#[cfg(test)]\nmod checked_edit;\n#[cfg(feature = "pretrain")]\npub mod pretrain;\n'
 FEATURES = "[features]\npretrain = []\n"
 
@@ -30,6 +32,8 @@ class TuneScopeTests(unittest.TestCase):
             HELPER: (ROOT / HELPER).read_text(),
             DETECTOR: (ROOT / DETECTOR).read_text(),
             LIB: GATES,
+            README: "before",
+            BUILD: 'if ! cargo build --release "$@"; then exit 1; fi\n',
             MANIFEST: FEATURES,
             "Cargo.toml": "[workspace]\n",
             EDIT + ".rs": "mod checked_edit;",
@@ -51,14 +55,14 @@ class TuneScopeTests(unittest.TestCase):
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
 
-    def decision(self, rev, *paths):
+    def decision(self, rev, *paths, app=False):
         changed = self.repo / "paths"
         changed.write_text("\n".join(paths) + "\n")
         result = subprocess.run(
-            [sys.executable, "-IS", ROOT / HELPER, rev, changed],
+            [sys.executable, "-IS", ROOT / HELPER, rev, changed, *([self.base] if app else [])],
             cwd=self.repo, capture_output=True, text=True
         )
-        return result.returncode == 0 and result.stdout.strip() == "isolated"
+        return result.returncode == 0 and result.stdout.strip() == ("app-docs" if app else "isolated")
 
     def test_one_family_only(self):
         for paths in [(TRAIN,), (EDIT + ".rs", EDIT + "/tests/rank_one.rs")]:
@@ -90,10 +94,44 @@ class TuneScopeTests(unittest.TestCase):
                 self.assertFalse(self.decision(bad, TRAIN))
                 self.assertTrue(self.decision(self.base, TRAIN))
 
+    def test_app_requires_existing_readmes_and_the_entire_change(self):
+        model = "crates/models/example/"
+        names = ["README.md", model + "README.md", README, "docs/decisions/EMB/ADR.md"]
+        self.base = self.commit({model + "Cargo.toml": FEATURES, **dict.fromkeys(names, "base")})
+        head = self.commit(dict.fromkeys(names, "updated"))
+        self.assertTrue(self.decision(head, *names, app=True))
+        self.assertFalse(self.decision(head, *names))
+        self.assertFalse(self.decision(head, README, app=True))
+        self.git("mv", names[-1], "docs/moved.md")
+        renamed = self.commit({README: "after move"})
+        self.assertFalse(self.decision(renamed, *names, "docs/moved.md", app=True))
+        for extra in (LIB, "Cargo.lock", HELPER, "crates/tune/tests/README.md",
+                      "crates/tune/data.md", "crates/other/README.md"):
+            with self.subTest(extra=extra):
+                self.git("read-tree", self.base)
+                head = self.commit({README: "changed", extra: "extra"})
+                self.assertFalse(self.decision(head, *sorted([README, extra]), app=True))
+
+    def test_app_rechecks_modes_and_compiled_inputs(self):
+        binary = self.commit({README: "binary\0"})
+        self.assertFalse(self.decision(binary, README, app=True))
+        self.commit({README: "plain"})
+        self.git("update-index", "--chmod=+x", README)
+        self.git("commit", "-qm", "mode")
+        self.assertFalse(self.decision(self.git("rev-parse", "HEAD"), README, app=True))
+        original = self.base
+        for path, body in ((LIB, 'const DOC: &str = include_str!(\n    "../README.md"\n);'),
+                           (BUILD, "cargo build --release\ncat README.md"),
+                           (TUNE + "build.rs", "fn main() {}")):
+            with self.subTest(path=path):
+                self.git("read-tree", original)
+                self.base = self.commit({path: body, README: "base"})
+                self.assertFalse(self.decision(self.commit({README: "new"}), README, app=True))
+
     def test_workflow_routes(self):
         import test_ci_changed_files as ci
 
-        def check(event, head, full, draft="false"):
+        def check(event, head, full, draft="false", docs=False):
             output = self.repo / "outputs"
             env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
                        CI_BASE_SHA=self.base, CI_HEAD_SHA=head, CI_DRAFT=draft)
@@ -113,11 +151,19 @@ class TuneScopeTests(unittest.TestCase):
                         env=env, cwd=self.repo, capture_output=True, text=True
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    expected = [f"{key}={full}", f"{other}=false"]
+                    selected = "false" if docs and key == "tune" else full
+                    expected = [f"{key}={selected}", f"{other}=false"]
                     if key == "tune":
                         expected.append("model_parity=false")
                     self.assertCountEqual(output.read_text().splitlines(), expected)
 
+        head = self.commit({README: "changed"})
+        check("pull_request", head, "false", docs=True)
+        check("pull_request", head, "true", draft="true", docs=True)
+        check("pull_request", head, "true", draft="", docs=True)
+        check("push", head, "true", docs=True)
+        check("merge_group", head, "true", docs=True)
+        self.base = head
         head = self.commit({TRAIN: "mod replacement;"})
         check("pull_request", head, "false")
         check("pull_request", head, "true", draft="true")
