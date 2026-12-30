@@ -5,6 +5,14 @@
 # looks in the assembly for such a call outside the pass for other processors.
 set -eu
 
+# The test of the AVX2 tiles returns early on a processor without them, which reads as a pass.
+for flag in avx2 fma; do
+    grep -qw "$flag" /proc/cpuinfo || {
+        echo "This processor has no $flag, so the encoder tests skipped the AVX2 tiles" >&2
+        exit 1
+    }
+done
+
 source=$(cd "$(dirname "$0")/.." && pwd)/crates/encoder/src/lib.rs
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

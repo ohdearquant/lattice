@@ -5,9 +5,19 @@
 #![allow(unsafe_code)]
 
 use crate::forward::{Shape, layers};
+#[cfg(target_arch = "x86_64")]
+use crate::kernels::Block;
 use crate::kernels::Output;
 
 pub(crate) trait Lanes: Copy {
+    #[cfg(target_arch = "x86_64")]
+    fn wide_tile<const R: usize>(
+        rows: [&[f32]; R],
+        panel: &[Block],
+        start: &Block,
+        out: &mut [f32],
+        stride: usize,
+    ) -> bool;
     fn splat(x: f32) -> Self;
     fn load(x: &[f32; 4]) -> Self;
     fn store(self, out: &mut [f32; 4]);
@@ -50,7 +60,7 @@ pub(crate) fn forward(
             output: Output,
             stop: &mut dyn FnMut() -> bool,
         ) -> Option<Vec<f32>> {
-            layers::<Plain>(shape, weights, hidden, output, stop)
+            layers::<array::Quad<true>>(shape, weights, hidden, output, stop)
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             // SAFETY: the processor has both features.
@@ -130,11 +140,17 @@ mod neon {
 }
 
 #[cfg(any(test, not(target_arch = "aarch64")))]
-#[derive(Clone, Copy)]
-pub(crate) struct Plain([f32; 4]);
+mod array {
+    // Only the feature-checked dispatch in this module may select the wide implementation.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Quad<const WIDE: bool>(pub(super) [f32; 4]);
+}
 
 #[cfg(any(test, not(target_arch = "aarch64")))]
-impl Plain {
+pub(crate) type Plain = array::Quad<false>;
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+impl<const WIDE: bool> array::Quad<WIDE> {
     #[inline(always)]
     fn each(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
         Self(std::array::from_fn(|i| f(self.0[i], other.0[i])))
@@ -142,7 +158,23 @@ impl Plain {
 }
 
 #[cfg(any(test, not(target_arch = "aarch64")))]
-impl Lanes for Plain {
+impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn wide_tile<const R: usize>(
+        rows: [&[f32]; R],
+        panel: &[Block],
+        start: &Block,
+        out: &mut [f32],
+        stride: usize,
+    ) -> bool {
+        if WIDE {
+            // SAFETY: Quad<true> is private to lanes and used only after checking AVX2 and FMA.
+            unsafe { avx_tile(rows, panel, start, out, stride) }
+        }
+        WIDE
+    }
+
     #[inline(always)]
     fn splat(x: f32) -> Self {
         Self([x; 4])
@@ -207,5 +239,90 @@ impl Lanes for Plain {
     fn sum(self) -> f32 {
         let [a, b, c, d] = self.0;
         (a + b) + (c + d)
+    }
+}
+
+/// The tile of [`crate::kernels::product`] with two registers of eight lanes per row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx_tile<const R: usize>(
+    rows: [&[f32]; R],
+    panel: &[Block],
+    start: &Block,
+    out: &mut [f32],
+    stride: usize,
+) {
+    use std::arch::x86_64::*;
+    assert!(rows.iter().all(|row| row.len() >= panel.len()));
+    // SAFETY: the caller checked AVX2 and FMA. Each block and destination slice has 16 floats.
+    // Unaligned loads and stores cover [0, 8) and [8, 16). The row check covers every k.
+    unsafe {
+        let bias = start.as_flattened().as_ptr();
+        let mut sums = [[_mm256_loadu_ps(bias), _mm256_loadu_ps(bias.add(8))]; R];
+        for (k, block) in panel.iter().enumerate() {
+            let p = block.as_flattened().as_ptr();
+            let lo = _mm256_loadu_ps(p);
+            let hi = _mm256_loadu_ps(p.add(8));
+            for i in 0..R {
+                let x = _mm256_broadcast_ss(rows[i].get_unchecked(k));
+                sums[i][0] = _mm256_fmadd_ps(lo, x, sums[i][0]);
+                sums[i][1] = _mm256_fmadd_ps(hi, x, sums[i][1]);
+            }
+        }
+        for (i, [lo, hi]) in sums.into_iter().enumerate() {
+            let p = out[i * stride..][..16].as_mut_ptr();
+            _mm256_storeu_ps(p, lo);
+            _mm256_storeu_ps(p.add(8), hi);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn wide_tiles_match_every_bit_and_keep_the_stride() {
+    use crate::kernels::{PANEL, Rows, product};
+
+    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+        // `scripts/check-encoder-fma.sh` fails on a CI machine that would skip this.
+        return;
+    }
+    let (columns, stride) = (3 * PANEL, 3 * PANEL + 5);
+    let mut seed = 793_u32;
+    let mut values = |n| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as i32 as f32) * (1.0 / 2_147_483_648.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    for inner in [1, 3, 37, 64, 384, 512, 1536] {
+        let left = values((inner + 3) * 21 + 1);
+        let right = values(inner * columns + 1);
+        let bias = values(columns + 1);
+        let rows = Rows {
+            data: &left[1..],
+            stride: inner + 3,
+        };
+        for count in 1..=21 {
+            for start in [None, Some(&bias[1..])] {
+                let mut a = vec![-0.0; count * stride + 1];
+                let mut b = a.clone();
+                product::<Plain>(rows, &right[1..], inner, start, &mut a[1..], stride);
+                product::<array::Quad<true>>(rows, &right[1..], inner, start, &mut b[1..], stride);
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "rows={count} inner={inner} bias={}",
+                    start.is_some()
+                );
+                for row in a[1..].chunks_exact(stride) {
+                    assert!(
+                        row[columns..]
+                            .iter()
+                            .all(|v| v.to_bits() == (-0.0f32).to_bits())
+                    );
+                }
+            }
+        }
     }
 }
