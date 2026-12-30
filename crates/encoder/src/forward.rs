@@ -49,30 +49,32 @@ pub(crate) fn layers<L: Lanes>(
     let keys = count.next_multiple_of(PANEL);
 
     let mut weights = Weights(weights);
-    let mut mixed = vec![0.0; count * width * 3];
-    let mut context = vec![0.0; count * width];
-    let mut change = vec![0.0; count * width];
-    let mut wide = vec![0.0; count * shape.feed_forward];
-    let mut scores = vec![0.0; count * keys];
-    let mut packed = vec![0.0; keys * head];
-    let mut sums = vec![0.0; count];
+    let len = hidden.len();
+    let attention = 3 * len + count * keys + keys * head + count;
+    let expansion = count * shape.feed_forward;
+    // Each projection can overwrite the previous stage once its last reader finishes.
+    let mut scratch = vec![0.0; len + attention.max(expansion)];
+    let (context, work) = scratch.split_at_mut(len);
 
     let normalize = |hidden: &mut [f32], change: &[f32], weights: &mut Weights<'_>| {
         let (scale, shift) = (weights.take(width), weights.take(width));
         add_and_normalize::<L>(hidden, change, scale, shift, eps);
     };
-    normalize(&mut hidden, &change, &mut weights);
+    normalize(&mut hidden, context, &mut weights);
     for layer in 0..shape.layers {
         if layer != 0 && stop() {
             return None;
         }
+        let (mixed, rest) = work[..attention].split_at_mut(3 * len);
+        let (scores, rest) = rest.split_at_mut(count * keys);
+        let (packed, sums) = rest.split_at_mut(keys * head);
         // Each row of `mixed` holds the queries of all heads, then the keys, then the values.
         let (matrix, bias) = (weights.take(3 * width * width), weights.take(3 * width));
         let from = Rows {
             data: &hidden,
             stride: width,
         };
-        product::<L>(from, matrix, width, Some(bias), &mut mixed, 3 * width);
+        product::<L>(from, matrix, width, Some(bias), mixed, 3 * width);
         for at in (0..width).step_by(head) {
             for (i, row) in mixed.chunks_exact(3 * width).enumerate() {
                 let panel = &mut packed[i / PANEL * PANEL * head..][..PANEL * head];
@@ -85,8 +87,8 @@ pub(crate) fn layers<L: Lanes>(
                 data: &mixed[at..],
                 stride: 3 * width,
             };
-            product::<L>(queries, &packed, head, None, &mut scores, keys);
-            for (row, sum) in scores.chunks_exact_mut(keys).zip(&mut sums) {
+            product::<L>(queries, packed, head, None, scores, keys);
+            for (row, sum) in scores.chunks_exact_mut(keys).zip(sums.iter_mut()) {
                 *sum = weigh::<L>(&mut row[..count], scale);
             }
             for (i, row) in mixed.chunks_exact(3 * width).enumerate() {
@@ -102,7 +104,7 @@ pub(crate) fn layers<L: Lanes>(
             let to = &mut context[at..];
             product::<L>(
                 Rows {
-                    data: &scores,
+                    data: scores,
                     stride: keys,
                 },
                 values,
@@ -111,7 +113,7 @@ pub(crate) fn layers<L: Lanes>(
                 to,
                 width,
             );
-            for (row, sum) in context.chunks_exact_mut(width).zip(&sums) {
+            for (row, sum) in context.chunks_exact_mut(width).zip(sums.iter()) {
                 for x in &mut row[at..at + head] {
                     *x /= sum;
                 }
@@ -119,41 +121,29 @@ pub(crate) fn layers<L: Lanes>(
         }
         let (matrix, bias) = (weights.take(width * width), weights.take(width));
         let from = Rows {
-            data: &context,
+            data: context,
             stride: width,
         };
-        product::<L>(from, matrix, width, Some(bias), &mut change, width);
-        normalize(&mut hidden, &change, &mut weights);
+        let change = &mut mixed[..len];
+        product::<L>(from, matrix, width, Some(bias), change, width);
+        normalize(&mut hidden, change, &mut weights);
 
+        let wide = &mut work[..expansion];
         let size = width * shape.feed_forward;
         let (matrix, bias) = (weights.take(size), weights.take(shape.feed_forward));
         let from = Rows {
             data: &hidden,
             stride: width,
         };
-        product::<L>(
-            from,
-            matrix,
-            width,
-            Some(bias),
-            &mut wide,
-            shape.feed_forward,
-        );
-        gelu::<L>(&mut wide);
+        product::<L>(from, matrix, width, Some(bias), wide, shape.feed_forward);
+        gelu::<L>(wide);
         let (matrix, bias) = (weights.take(size), weights.take(width));
         let from = Rows {
-            data: &wide,
+            data: wide,
             stride: shape.feed_forward,
         };
-        product::<L>(
-            from,
-            matrix,
-            shape.feed_forward,
-            Some(bias),
-            &mut change,
-            width,
-        );
-        normalize(&mut hidden, &change, &mut weights);
+        product::<L>(from, matrix, shape.feed_forward, Some(bias), context, width);
+        normalize(&mut hidden, context, &mut weights);
     }
     Some(pool::<L>(&hidden, width, output))
 }
