@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 /// Every (end, id) a reference scan over all pieces finds, last id winning for a repeated piece.
 fn reference_matches(entries: &[(&str, u32)], bytes: &[u8], start: usize) -> Vec<(usize, u32)> {
@@ -1190,7 +1191,15 @@ fn encoder_export_checks_the_normalizer_and_orders_specials() {
     );
     assert_eq!(tables.units, test_a_to_b_units(256));
     assert_eq!(tables.pool, "B\0");
-    assert_eq!(tables.classes.len(), 828);
+    // An encoder file stores these ranges, so one that changes writes other bytes for the same input.
+    let mut digest = Sha256::new();
+    for value in tables.classes.iter().flatten() {
+        digest.update(value.to_le_bytes());
+    }
+    assert_eq!(
+        lattice_inference_core::hex_lower(&digest.finalize()),
+        "1f868812e7eba5b5c08aa62bd4c8fa7cd0f24686efa4dcc673f284c96e06ca39"
+    );
     assert_eq!(tables.scores.len(), 6);
     let inner = Arc::make_mut(&mut t.inner);
     inner.byte_fallback_ids[0] = Some(1);

@@ -375,7 +375,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tracing",
- "unicode-segmentation",
 ]
 
 [[package]]

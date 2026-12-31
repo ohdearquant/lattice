@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tracing::warn;
 
 mod encoder;
+mod grapheme;
 mod precompiled;
 
 #[doc(hidden)]
