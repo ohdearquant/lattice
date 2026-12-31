@@ -67,7 +67,7 @@ Targets declared by the manifest, including the ones Cargo discovers by director
 
 - lib (1): `lattice_model_bert`
 - example (4): `convert_encoder`, `embedding_pair_producer`, `encoder_cost`, `retrieval_quality`
-- test (3): `bert_cross_encoder_pooler`, `encoder_file`, `packed_attention_allocations`
+- test (5): `bert_cross_encoder_pooler`, `calling_thread`, `encoder_file`, `load_memory`, `packed_attention_allocations`
 
 <!-- generated:layout:end -->
 
@@ -79,17 +79,17 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 26    | 6471 | 737     | 537   | 100   | 66          | 1        |
-| `tests/`    | 4     | 946  | 20      | 58    | 17    | 2           | 9        |
-| `examples/` | 5     | 706  | 37      | 42    | 2     | 0           | 0        |
-| total       | 35    | 8123 | 794     | 637   | 119   | 68          | 10       |
+| `src/`      | 26    | 6546 | 744     | 540   | 101   | 66          | 1        |
+| `tests/`    | 6     | 1154 | 34      | 79    | 19    | 2           | 16       |
+| `examples/` | 5     | 896  | 42      | 52    | 6     | 0           | 0        |
+| total       | 37    | 8596 | 820     | 671   | 126   | 68          | 17       |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size     |
 | --------- | ----- | -------- |
 | `.json`   | 1     | 31.0 KiB |
-| `.toml`   | 1     | 1.5 KiB  |
+| `.toml`   | 1     | 1.6 KiB  |
 
 <!-- generated:stats:end -->
 
@@ -105,11 +105,12 @@ No Markdown files besides this README.
 
 ### Features
 
-Default set: `std`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
+Default set: `parallel`, `std`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
 - `aarch64-gemm`: Enables `lattice-compute/aarch64-gemm`.
 - `download`: Enables `lattice-model-io/download`.
 - `f16`: Enables `lattice-weights/f16`.
+- `parallel` (default): Runs large work on Rayon's shared thread pool. Enables `lattice-inference-core/parallel`.
 - `std` (default): Enables nothing.
 - `test-utils`: Enables `dep:serde`, `dep:serde_json`, `dep:sha2`.
 - `x86-gemm`: Enables `lattice-compute/x86-gemm`.
@@ -120,7 +121,7 @@ Default set: `std`. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-compute`, `lattice-inference-core`, `lattice-model-io` (no default features), `lattice-tokenizer`, `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-inference-core`, `lattice-model-io` (no default features), `lattice-tokenizer` (no default features), `lattice-weights`
 - Dev-depends on: `lattice-encoder` (features `write`), `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional)
 

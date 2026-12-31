@@ -82,7 +82,7 @@ Other tracked files (the README excluded):
 | Extension | Files | Size     |
 | --------- | ----- | -------- |
 | `.metal`  | 4     | 16.3 KiB |
-| `.toml`   | 1     | 1.2 KiB  |
+| `.toml`   | 1     | 1.4 KiB  |
 
 <!-- generated:stats:end -->
 
@@ -98,10 +98,11 @@ No Markdown files besides this README.
 
 ### Features
 
-Default set: empty. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
+Default set: `parallel`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
 - `image`: Enables `dep:image`, `lattice-model-io/image`.
 - `metal-gpu`: Enables `dep:metal`, `dep:objc`, `dep:bytemuck`, `dep:lattice-metal-runtime`, `lattice-metal-runtime/metal-gpu`.
+- `parallel` (default): Runs large work on Rayon's shared thread pool. Enables `lattice-inference-core/parallel`.
 
 <!-- generated:features:end -->
 
@@ -109,7 +110,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-compute`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-model-io` (no default features), `lattice-tokenizer`, `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-model-io` (no default features), `lattice-tokenizer` (no default features), `lattice-weights`
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional)
 
 <!-- generated:dependencies:end -->
