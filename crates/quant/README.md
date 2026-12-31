@@ -111,6 +111,7 @@ Other tracked files (the README excluded):
 
 | Extension | Files | Size    |
 | --------- | ----- | ------- |
+| `.json`   | 1     | 2.8 KiB |
 | `.toml`   | 1     | 1.0 KiB |
 
 <!-- generated:stats:end -->

@@ -196,15 +196,10 @@ Maximum batch size: 1000 texts (to prevent OOM).
 
 ### EmbeddingService Trait
 
-```rust
-#[async_trait]
-pub trait EmbeddingService: Send + Sync {
-    async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>>;
-    async fn embed_one(&self, text: &str, model: EmbeddingModel) -> Result<Vec<f32>>;
-    fn supports_model(&self, model: EmbeddingModel) -> bool;
-    fn name(&self) -> &'static str;
-}
-```
+Use `embed` for batches and `embed_one` for single texts. Both return boxed `Send`
+futures and work through `&dyn EmbeddingService`. Existing implementations can keep
+using `#[async_trait]`. See the [contract](docs/service.md) and the
+[external implementation test](tests/async_service.rs).
 
 ### SIMD Config
 
@@ -302,7 +297,7 @@ Targets declared by the manifest, including the ones Cargo discovers by director
 - cdylib (1): `lattice_embed`
 - bin (2): `embed-drift` (requires `native`), `embed` (requires `native`)
 - example (5): `basic_embed` (requires `native`), `dump_parity_embeddings` (requires `native`), `identity_load_time`, `prompt_router_vectors`, `similarity`
-- test (14): `drift_api`, `embed_cli_image_args`, `embed_drift_baseline`, `embed_drift_cli`, `embed_parity_vs_hf`, `encoder_consumer`, `family_consumer`, `inference_dot_product_parity`, `integration`, `simd_edge_cases`, `simd_precision`, `token_report`, `tokenizer_parity_e2e`, `vision_single_file_real_model`
+- test (15): `async_service`, `drift_api`, `embed_cli_image_args`, `embed_drift_baseline`, `embed_drift_cli`, `embed_parity_vs_hf`, `encoder_consumer`, `family_consumer`, `inference_dot_product_parity`, `integration`, `simd_edge_cases`, `simd_precision`, `token_report`, `tokenizer_parity_e2e`, `vision_single_file_real_model`
 - bench (5): `embeddings`, `simd_bench`, `simd_opt_bench`, `simd` (requires `native`), `simsimd_comparison`
 
 <!-- generated:layout:end -->
@@ -315,18 +310,18 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 40    | 13780 | 1476    | 1214  | 319   | 211         | 0        |
-| `tests/`    | 15    | 3629  | 474     | 477   | 130   | 0           | 0        |
+| `src/`      | 40    | 13907 | 1477    | 1215  | 319   | 211         | 0        |
+| `tests/`    | 16    | 3669  | 475     | 485   | 131   | 0           | 0        |
 | `benches/`  | 5     | 1731  | 288     | 369   | 0     | 0           | 0        |
 | `examples/` | 5     | 372   | 91      | 68    | 0     | 0           | 0        |
-| total       | 65    | 19512 | 2329    | 2128  | 449   | 211         | 0        |
+| total       | 66    | 19679 | 2331    | 2137  | 450   | 211         | 0        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
-| `.json`   | 13    | 793.5 KiB |
-| `.md`     | 10    | 149.2 KiB |
+| `.json`   | 14    | 796.3 KiB |
+| `.md`     | 10    | 149.3 KiB |
 | `.mjs`    | 2     | 27.2 KiB  |
 | `.toml`   | 2     | 11.6 KiB  |
 | `.txt`    | 1     | 386 B     |

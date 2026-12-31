@@ -14,7 +14,12 @@ mod tests;
 
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
+#[cfg(test)]
 use async_trait::async_trait;
+use std::pin::Pin;
+
+// Keep the service and input borrows independent, as in external #[async_trait] implementations.
+type ServiceFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 #[cfg(test)]
 std::thread_local! {
@@ -332,7 +337,6 @@ impl<'a> ValidatedTextBatch<'a> {
 /// Async interface for producing one embedding per input text.
 ///
 /// See [`docs/service.md`](../../docs/service.md#trait-api-details) for role handling and implementation requirements.
-#[async_trait]
 pub trait EmbeddingService: Send + Sync {
     /// **Stable**: generate embeddings for multiple texts.
     ///
@@ -340,18 +344,33 @@ pub trait EmbeddingService: Send + Sync {
     /// Applies no role-specific prompt prefix (equivalent to `Generic` role).
     /// Use [`EmbeddingService::embed_query`] / [`EmbeddingService::embed_passage`]
     /// for asymmetric retrieval models.
-    async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>>;
+    fn embed<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
+        model: EmbeddingModel,
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f;
 
     /// **Stable**: generate an embedding for a single text.
     ///
     /// This is a convenience method that calls `embed` with a single-element slice.
-    async fn embed_one(&self, text: &str, model: EmbeddingModel) -> Result<Vec<f32>> {
-        let mut rows = self.embed(&[text.to_owned()], model).await?;
-        if rows.len() > 1 {
-            return Err(EmbedError::Internal("expected one embedding".into()));
-        }
-        rows.pop()
-            .ok_or_else(|| EmbedError::Internal("no embedding generated".into()))
+    fn embed_one<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        text: &'t str,
+        model: EmbeddingModel,
+    ) -> ServiceFuture<'f, Vec<f32>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let mut rows = self.embed(&[text.to_owned()], model).await?;
+            if rows.len() > 1 {
+                return Err(EmbedError::Internal("expected one embedding".into()));
+            }
+            rows.pop()
+                .ok_or_else(|| EmbedError::Internal("no embedding generated".into()))
+        })
     }
 
     /// **Stable**: embed texts under a retrieval role, applying that role's instruction.
@@ -367,42 +386,57 @@ pub trait EmbeddingService: Send + Sync {
     /// override this method to reach the backend without passing through it.
     ///
     /// See [`docs/service.md`](../../docs/service.md#trait-api-details) for role and cache behavior.
-    async fn embed_with_role(
-        &self,
-        texts: &[String],
+    fn embed_with_role<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
-        validate_texts(texts)?;
-        let prepared = apply_prefix(texts, role.instruction(model));
-        self.embed(&prepared, model).await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            validate_texts(texts)?;
+            let prepared = apply_prefix(texts, role.instruction(model));
+            self.embed(&prepared, model).await
+        })
     }
 
     /// Embed with the identity of this batch. Existing role overrides run once
     /// and require no identity support. Full is the native default. Explicit
     /// Header mode cannot detect header-preserving weight changes.
-    async fn embed_with_identity(
-        &self,
-        texts: &[String],
+    fn embed_with_identity<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithIdentity> {
-        Ok(EmbeddingsWithIdentity {
-            embeddings: self.embed_with_role(texts, model, role).await?,
-            identity: BatchIdentity::Unavailable,
+    ) -> ServiceFuture<'f, EmbeddingsWithIdentity>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            Ok(EmbeddingsWithIdentity {
+                embeddings: self.embed_with_role(texts, model, role).await?,
+                identity: BatchIdentity::Unavailable,
+            })
         })
     }
 
     /// Delegate a validated subset without requiring a second caller-text scan.
     #[doc(hidden)]
-    async fn embed_with_identity_prevalidated(
-        &self,
-        texts: ValidatedTextBatch<'_>,
+    fn embed_with_identity_prevalidated<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: ValidatedTextBatch<'t>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithIdentity> {
-        self.embed_with_identity(&texts.strings(), model, role)
-            .await
+    ) -> ServiceFuture<'f, EmbeddingsWithIdentity>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            self.embed_with_identity(&texts.strings(), model, role)
+                .await
+        })
     }
 
     /// Reject cached evidence unless this producer can confirm the same policy.
@@ -423,13 +457,16 @@ pub trait EmbeddingService: Send + Sync {
     /// preserves external implementors' role overrides by delegating through
     /// [`EmbeddingService::embed_with_role`].
     #[doc(hidden)]
-    async fn embed_with_role_prevalidated(
-        &self,
-        texts: ValidatedTextBatch<'_>,
+    fn embed_with_role_prevalidated<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: ValidatedTextBatch<'t>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.embed_with_role(&texts.strings(), model, role).await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move { self.embed_with_role(&texts.strings(), model, role).await })
     }
 
     /// **Stable**: count the tokens each text occupies in `model`, without embedding it.
@@ -440,17 +477,22 @@ pub trait EmbeddingService: Send + Sync {
     /// to chunk text before submitting it. The default returns [`EmbedError::Unsupported`].
     ///
     /// See [`docs/service.md`](../../docs/service.md#token-counts-and-truncation-reports) for the count definition.
-    async fn count_tokens(
-        &self,
-        texts: &[String],
+    fn count_tokens<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<TokenCount>> {
-        let _ = (texts, model, role);
-        Err(EmbedError::Unsupported(format!(
-            "{} does not implement count_tokens",
-            self.name()
-        )))
+    ) -> ServiceFuture<'f, Vec<TokenCount>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let _ = (texts, model, role);
+            Err(EmbedError::Unsupported(format!(
+                "{} does not implement count_tokens",
+                self.name()
+            )))
+        })
     }
 
     /// **Stable**: embed texts under a retrieval role and report, per input, how many tokens
@@ -462,37 +504,56 @@ pub trait EmbeddingService: Send + Sync {
     /// returns [`EmbedError::Unsupported`].
     ///
     /// See [`docs/service.md`](../../docs/service.md#token-counts-and-truncation-reports) for the count definition.
-    async fn embed_with_report(
-        &self,
-        texts: &[String],
+    fn embed_with_report<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithReport> {
-        let _ = (texts, model, role);
-        Err(EmbedError::Unsupported(format!(
-            "{} does not implement embed_with_report",
-            self.name()
-        )))
+    ) -> ServiceFuture<'f, EmbeddingsWithReport>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let _ = (texts, model, role);
+            Err(EmbedError::Unsupported(format!(
+                "{} does not implement embed_with_report",
+                self.name()
+            )))
+        })
     }
 
     /// **Stable**: embed query texts after applying the model's query instruction.
     ///
     /// See [`docs/service.md`](../../docs/service.md#trait-api-details) for role and cache behavior.
-    async fn embed_query(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
-        self.embed_with_role(texts, model, EmbeddingRole::Query)
-            .await
+    fn embed_query<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
+        model: EmbeddingModel,
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            self.embed_with_role(texts, model, EmbeddingRole::Query)
+                .await
+        })
     }
 
     /// **Stable**: embed passages after applying the model's document instruction.
     ///
     /// See [`docs/service.md`](../../docs/service.md#trait-api-details) for role and cache behavior.
-    async fn embed_passage(
-        &self,
-        texts: &[String],
+    fn embed_passage<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.embed_with_role(texts, model, EmbeddingRole::Passage)
-            .await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            self.embed_with_role(texts, model, EmbeddingRole::Passage)
+                .await
+        })
     }
 
     /// **Unstable**: returns the effective configuration used for this model's cache keys.

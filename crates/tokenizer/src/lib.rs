@@ -12,6 +12,7 @@
 mod base64;
 pub mod bpe;
 pub mod bpe_train;
+mod category;
 pub mod common;
 mod detokenize;
 pub mod gemma_bpe;

@@ -130,16 +130,16 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`   | 49    | 18221 | 4819    | 1655  | 548   | 367         | 6        |
+| `src/`   | 49    | 18219 | 4819    | 1655  | 548   | 367         | 6        |
 | `tests/` | 4     | 1494  | 22      | 91    | 39    | 0           | 0        |
-| total    | 53    | 19715 | 4841    | 1746  | 587   | 367         | 6        |
+| total    | 53    | 19713 | 4841    | 1746  | 587   | 367         | 6        |
 
 Other tracked files (the README excluded):
 
-| Extension | Files | Size    |
-| --------- | ----- | ------- |
-| `.json`   | 3     | 5.4 KiB |
-| `.toml`   | 1     | 1.0 KiB |
+| Extension | Files | Size     |
+| --------- | ----- | -------- |
+| `.json`   | 5     | 13.3 KiB |
+| `.toml`   | 1     | 1.0 KiB  |
 
 <!-- generated:stats:end -->
 

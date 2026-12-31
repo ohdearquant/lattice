@@ -59,7 +59,7 @@ pub struct StartupRun {
 }
 
 pub fn gemma_config() -> Vec<u8> {
-    include_bytes!("../../../inference/tests/fixtures/gemma4/e2b_config.json").to_vec()
+    include_bytes!("../fixtures/gemma4/e2b_config.json").to_vec()
 }
 
 pub fn qwen_config() -> Vec<u8> {

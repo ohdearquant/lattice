@@ -357,7 +357,7 @@ Other tracked files (the README excluded):
 | `.md`     | 4     | 94.6 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
-| `.toml`   | 2     | 21.1 KiB  |
+| `.toml`   | 2     | 21.3 KiB  |
 | `.txt`    | 2     | 452.9 KiB |
 
 <!-- generated:stats:end -->

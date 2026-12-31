@@ -5,10 +5,11 @@
 
 use super::{
     BatchIdentity, EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity, EmbeddingsWithReport,
-    TokenCount, ValidatedTextBatch, VectorSpaceId,
+    ServiceFuture, TokenCount, ValidatedTextBatch, VectorSpaceId,
 };
 use crate::error::Result;
 use crate::model::EmbeddingModel;
+#[cfg(test)]
 use async_trait::async_trait;
 use std::sync::Arc;
 use tracing::debug;
@@ -54,54 +55,78 @@ impl<S: EmbeddingService> CachedEmbeddingService<S> {
     }
 }
 
-#[async_trait]
 impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<S> {
-    async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
-        // Generic has its own role tag — see docs/service.md.
-        let texts = ValidatedTextBatch::new(texts)?;
-        self.vectors(texts, model, EmbeddingRole::Generic).await
+    fn embed<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
+        model: EmbeddingModel,
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            // Generic has its own role tag — see docs/service.md.
+            let texts = ValidatedTextBatch::new(texts)?;
+            self.vectors(texts, model, EmbeddingRole::Generic).await
+        })
     }
 
     /// Override: cache under the role key rather than prefixing here.
     ///
     /// `embed_query` and `embed_passage` reach this through their trait defaults,
     /// so all three role paths share one cache-aware implementation.
-    async fn embed_with_role(
-        &self,
-        texts: &[String],
+    fn embed_with_role<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.vectors(ValidatedTextBatch::new(texts)?, model, role)
-            .await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            self.vectors(ValidatedTextBatch::new(texts)?, model, role)
+                .await
+        })
     }
 
-    async fn embed_with_role_prevalidated(
-        &self,
-        texts: ValidatedTextBatch<'_>,
+    fn embed_with_role_prevalidated<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: ValidatedTextBatch<'t>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.vectors(texts, model, role).await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move { self.vectors(texts, model, role).await })
     }
 
-    async fn embed_with_identity(
-        &self,
-        texts: &[String],
+    fn embed_with_identity<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithIdentity> {
-        self.cache_and_embed(ValidatedTextBatch::new(texts)?, model, role, true)
-            .await
+    ) -> ServiceFuture<'f, EmbeddingsWithIdentity>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            self.cache_and_embed(ValidatedTextBatch::new(texts)?, model, role, true)
+                .await
+        })
     }
 
-    async fn embed_with_identity_prevalidated(
-        &self,
-        texts: ValidatedTextBatch<'_>,
+    fn embed_with_identity_prevalidated<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: ValidatedTextBatch<'t>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithIdentity> {
-        self.cache_and_embed(texts, model, role, true).await
+    ) -> ServiceFuture<'f, EmbeddingsWithIdentity>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move { self.cache_and_embed(texts, model, role, true).await })
     }
 
     fn confirms_identity(
@@ -114,28 +139,36 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
     }
 
     /// Forwarded to the wrapped service: token counts do not depend on the vector cache.
-    async fn count_tokens(
-        &self,
-        texts: &[String],
+    fn count_tokens<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<TokenCount>> {
-        self.inner.count_tokens(texts, model, role).await
+    ) -> ServiceFuture<'f, Vec<TokenCount>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move { self.inner.count_tokens(texts, model, role).await })
     }
 
     /// Vectors come through the cache exactly as in `embed_with_role`; counts come from the
     /// wrapped service's `count_tokens`, which tokenizes the batch again. Counts are not
     /// cached, so even an all-hit request reaches the wrapped service for them.
-    async fn embed_with_report(
-        &self,
-        texts: &[String],
+    fn embed_with_report<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithReport> {
-        let token_counts = self.inner.count_tokens(texts, model, role).await?;
-        let embeddings = self.embed_with_role(texts, model, role).await?;
-        check_count("token counts", token_counts.len(), embeddings.len())?;
-        Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+    ) -> ServiceFuture<'f, EmbeddingsWithReport>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let token_counts = self.inner.count_tokens(texts, model, role).await?;
+            let embeddings = self.embed_with_role(texts, model, role).await?;
+            check_count("token counts", token_counts.len(), embeddings.len())?;
+            Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+        })
     }
 
     fn model_config(&self, model: EmbeddingModel) -> crate::model::ModelConfig {

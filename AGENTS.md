@@ -31,14 +31,19 @@ Pure Rust inference engine. MIT OR Apache-2.0. github.com/ohdearquant/lattice
   Silicon) + WGPU fallback.
 - Do not add external ML runtime dependencies (ONNX, PyTorch, TensorFlow).
 - Do not add `unsafe` blocks outside of SIMD intrinsics and raw pointer
-  arithmetic in hot paths.
+  arithmetic in hot paths. The only additional exception for new blocks is
+  the two descriptor queries `fstatfs` and `fstatvfs` in
+  `crates/weights/src/snapshot/volume.rs` on macOS and Linux. Keep one call
+  per block and read its output only on success.
 - Do not use `unwrap()` or `expect()` in library code. Tests and examples only.
 - Do not add upward dependencies (embed cannot depend on tune, inference cannot
   depend on embed).
 - Do not push directly to `main`. All changes go through feature branch → PR →
   review → merge.
 - Internal path dependencies must include a version for crates.io:
-  `lattice-foo = { version = "0.4.2", path = "../foo" }`.
+  `lattice-foo = { version = "0.4.2", path = "../foo" }`. A dev-dependency on a
+  crate that is not published is the exception: give it a path and no version,
+  and Cargo leaves it out of the packaged manifest.
 
 ```rust
 // === BAD — unwrap in library code ===

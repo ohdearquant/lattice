@@ -20,6 +20,9 @@ exclude = [
     "tests/fixtures/gdn_chunk",
     "tests/fixtures/gemma4/tokenizer",
     "tests/fixtures/paddleocr_vl/tokenizer",
+    "/tests/bert_from_bytes_max_tokens.rs",
+    "/tests/bert_lora_bounds_regression.rs",
+    "/tests/tokenizer_max_seq_len_boxed.rs",
 ]
 
 [package.metadata.docs.rs]
