@@ -844,6 +844,23 @@ fn normal_below(x: f64) -> f64 {
 }
 
 #[test]
+fn every_normal_power_of_two_has_the_expected_bits() {
+    fn check<L: Lanes>() {
+        for i in 0..254_u32 {
+            let biased = [0, 1, 127, 253].map(|k| 1 + (i + k) % 254);
+            let mut out = [0.0; 4];
+            L::load(&biased.map(|b| b as f32 - 127.0))
+                .power_of_two()
+                .store(&mut out);
+            assert_eq!(out.map(f32::to_bits), biased.map(|b| b << 23));
+        }
+    }
+    check::<Plain>();
+    #[cfg(target_arch = "aarch64")]
+    check::<Fast>();
+}
+
+#[test]
 fn both_kinds_of_lanes_give_the_same_bits() {
     let special = [
         0.0,
@@ -855,28 +872,34 @@ fn both_kinds_of_lanes_give_the_same_bits() {
         3e38,
         1e-40,
     ];
-    fn results<L: Lanes>(a: f32, b: f32) -> Vec<u32> {
-        let (a, b) = (L::splat(a), L::splat(b));
-        let results = [
-            a.add(b),
-            a.sub(b),
-            a.mul(b),
-            a.plus_product(b, b),
-            a.max(b),
-            a.min(b),
-        ];
-        let lanes = results.map(|x| {
-            let mut out = [0.0; 4];
-            x.store(&mut out);
-            out
-        });
+    fn check<L: Lanes>(a: f32, b: f32) {
+        let (min, max) = if a.is_nan() || b.is_nan() {
+            (f32::NAN, f32::NAN)
+        } else if a.total_cmp(&b).is_lt() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (x, y) = (L::splat(a), L::splat(b));
         // The bits of a NaN are not part of the contract.
         let bits = |x: f32| if x.is_nan() { u32::MAX } else { x.to_bits() };
-        lanes.as_flattened().iter().copied().map(bits).collect()
+        for (value, expected) in [
+            (x.add(y), a + b),
+            (x.sub(y), a - b),
+            (x.mul(y), a * b),
+            (x.plus_product(y, y), b.mul_add(b, a)),
+            (x.max(y), max),
+            (x.min(y), min),
+        ] {
+            let mut out = [0.0; 4];
+            value.store(&mut out);
+            assert_eq!(out.map(bits), [bits(expected); 4], "{a} {b}");
+        }
     }
     for a in special.into_iter().chain([f32::NAN]) {
         for b in special.into_iter().chain([f32::NAN]) {
-            assert_eq!(results::<Fast>(a, b), results::<Plain>(a, b), "{a} {b}");
+            check::<Fast>(a, b);
+            check::<Plain>(a, b);
         }
     }
     // Rounded twice, this sum is 0.
