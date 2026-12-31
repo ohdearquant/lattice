@@ -823,19 +823,19 @@ impl Qwen35Model {
         self.final_hidden_states(tokens)
     }
 
-    /// Per-position final hidden states: one `[hidden_size]` vector per input
-    /// token, the residual stream after the final RMSNorm, which is the exact
-    /// vector `lm_head` is applied to at that position.
-    ///
-    /// This carries no feature gate. It is the shared core beneath both the
-    /// training capture path (`Qwen35Model::forward_final_hidden`, which adds
-    /// its own two-token minimum) and the stable pooled-embedding API
-    /// ([`Qwen35Model::embed_tokens`]), so that a consumer building for
-    /// inference only can reach hidden states without enabling `train-backward`.
-    pub(crate) fn final_hidden_states(
+    #[cfg(any(test, feature = "train-backward"))]
+    fn final_hidden_states(&self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let mut rows = Vec::new();
+        self.visit_final_hidden(tokens, |row| rows.push(row.to_vec()))?;
+        Ok(rows)
+    }
+
+    /// Visit each post-RMSNorm row in order and give the caller the final scratch row.
+    pub(super) fn visit_final_hidden(
         &self,
         tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        mut visit: impl FnMut(&[f32]),
+    ) -> Result<Vec<f32>, InferenceError> {
         let cfg = &self.config;
         if tokens.is_empty() {
             return Err(InferenceError::Inference(
@@ -870,16 +870,16 @@ impl Qwen35Model {
         let mut kv_cache = KvCache::new(num_full);
         let mut scratch = ForwardScratch::new();
 
-        let mut hiddens = Vec::with_capacity(tokens.len());
         for (pos, &token_id) in tokens.iter().enumerate() {
-            self.forward_step(token_id, pos, &mut gdn_states, &mut kv_cache, &mut scratch);
-            hiddens.push(scratch.hidden[..hidden].to_vec());
+            self.forward_hidden_step(token_id, pos, &mut gdn_states, &mut kv_cache, &mut scratch);
+            visit(&scratch.hidden[..hidden]);
             if pos < tokens.len() - 1 {
                 kv_cache.seq_len += 1;
             }
         }
 
-        Ok(hiddens)
+        scratch.hidden.truncate(hidden);
+        Ok(scratch.hidden)
     }
 
     /// **Unstable (train-backward)**: capture a Full-attention layer's I/O.
