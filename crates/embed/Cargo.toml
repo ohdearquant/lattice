@@ -135,7 +135,8 @@ native = [
 image = ["native", "lattice-model-qwen35/image", "lattice-model-embeddinggemma2/image"]
 # Loads a tokenizer file whose regex `Split` or `Replace` is not one the listed models declare.
 # Off by default: it brings in the `regex` packages, and no model in `EmbeddingModel` needs it.
-# Without it such a file is refused at load with an error that names this feature.
+# Without it such a file is refused at load with an error that names this feature. A build that also
+# holds lattice-inference or lattice-serve has it on, because both turn it on in lattice-tokenizer.
 declared-patterns = ["native", "lattice-tokenizer/declared-patterns"]
 # First-use model downloads for the native `embed` binary (its `--download-only`
 # flag and the implicit fetch inside `BertModel::from_pretrained`). Implies

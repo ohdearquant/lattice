@@ -9,10 +9,12 @@
 //! batches. Disable default features to use serial batches without this crate's
 //! normal Rayon dependency. Other consumers can enable the feature again.
 //!
-//! A `tokenizer.json` can declare its own regular expression for splitting or
-//! replacing text. The crate implements the ones that Qwen, GPT-style and E5
-//! files use. A file with any other expression is refused at load unless the
-//! `declared-patterns` feature is on, which adds the `regex` crate.
+//! A `tokenizer.json` can declare its own regular expression, in the `Split` of
+//! a BPE tokenizer or in the `Replace` of a SentencePiece normalizer. The crate
+//! implements the ones that Qwen, GPT-style and E5 files use. A file with any
+//! other expression there is refused at load unless the `declared-patterns`
+//! feature is on, which adds the `regex` crate. A `Split` declared by a
+//! WordPiece or Unigram file is not run and gives no error.
 
 mod base64;
 pub mod bpe;

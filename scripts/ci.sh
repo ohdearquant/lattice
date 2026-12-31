@@ -35,7 +35,9 @@ LATTICE_GEMMA4_GATE_SKIP=1 cargo test --workspace
 # not executed there, so the tests in the encoder examples run here.
 cargo test -p lattice-model-bert --examples
 # Other workspace members turn on the tokenizer's `declared-patterns` feature, so the workspace run
-# never tests the crate as an embedding-only build has it.
+# never lints or tests the crate as an embedding-only build has it.
+cargo clippy -p lattice-tokenizer --all-targets -- -D warnings
+cargo clippy -p lattice-embed -- -D warnings
 cargo test -p lattice-tokenizer
 if [ "$(uname -sm)" = "Linux x86_64" ]; then
     ./scripts/check-encoder-fma.sh
