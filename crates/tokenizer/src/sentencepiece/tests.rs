@@ -702,6 +702,47 @@ fn sentencepiece_precompiled_applies_e5_regex_replace() {
 }
 
 #[test]
+fn space_runs_are_replaced_as_the_declared_regex_replaces_them() {
+    let map = test_precompiled_a_to_b();
+    let tokenizer = |content: &str| {
+        let normalizer = format!(
+            r#"{{"type":"Sequence","normalizers":[{{"type":"Precompiled","precompiled_charsmap":"{map}"}},{{"type":"Replace","pattern":{{"Regex":" {{2,}}"}},"content":"{content}"}}]}}"#
+        );
+        SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(&normalizer)).unwrap()
+    };
+    let regex = regex::Regex::new(" {2,}").unwrap();
+    let alphabet = [
+        ' ', ' ', ' ', ' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}', '\u{3000}', 'x', 'é', '界',
+        '$', '1',
+    ];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize
+    };
+    let mut runs = 0;
+    for content in [" ", "", "$1", "  "] {
+        let tokenizer = tokenizer(content);
+        let pipeline = tokenizer.inner.normalizer.as_ref().unwrap();
+        for _ in 0..20_000 {
+            let text: String = (0..next() % 12)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            let expected = regex.replace_all(&text, regex::NoExpand(content));
+            runs += usize::from(expected != text);
+            assert_eq!(
+                pipeline.normalize(&text),
+                expected,
+                "{text:?} with {content:?}"
+            );
+        }
+    }
+    assert!(runs > 10_000, "only {runs} texts held a run of spaces");
+}
+
+#[test]
 fn sentencepiece_precompiled_rejects_unsupported_regex_lookaround() {
     let map = test_precompiled_a_to_b();
     let normalizer = format!(
@@ -712,6 +753,7 @@ fn sentencepiece_precompiled_rejects_unsupported_regex_lookaround() {
     assert!(error.to_string().contains("(?=A)"), "{error}");
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn sentencepiece_precompiled_replacement_content_is_literal() {
     let map = test_precompiled_a_to_b();
@@ -774,10 +816,12 @@ fn sentencepiece_precompiled_identity_records_exact_map_and_survives_rebuild() {
 #[test]
 fn sentencepiece_precompiled_replace_with_empty_pattern_is_refused_at_load() {
     let map = test_charsmap(&test_a_to_b_units(256), b"\0");
-    for (kind, reason) in [
+    let cases = [
         ("String", "pattern must not be empty"),
+        #[cfg(feature = "declared-patterns")]
         ("Regex", "must not match the empty string"),
-    ] {
+    ];
+    for (kind, reason) in cases {
         let normalizer = format!(
             r#"{{"type":"Sequence","normalizers":[{{"type":"Precompiled","precompiled_charsmap":"{map}"}},{{"type":"Replace","pattern":{{"{kind}":""}},"content":"Z"}}]}}"#
         );
@@ -962,6 +1006,7 @@ fn sentencepiece_precompiled_rejects_empty_literal_pattern() {
     assert!(error.contains("pattern must not be empty"), "{error}");
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn sentencepiece_precompiled_rejects_regex_matching_empty_string() {
     for pattern in ["B*", "B|", "(B)?"] {
@@ -1119,10 +1164,12 @@ fn encoder_export_checks_the_normalizer_and_orders_specials() {
         m.added_tokens = HashMap::from([("c".into(), 1), ("a".into(), 3), ("b".into(), 1)]);
         t
     };
-    for (pattern, to, reason) in [
+    let cases = [
+        #[cfg(feature = "declared-patterns")]
         (" +", " ", "regex"),
         (" {2,}", "_", "single replacement space"),
-    ] {
+    ];
+    for (pattern, to, reason) in cases {
         let bad = fixture(pattern, to);
         assert!(
             bad.encoder_tables()

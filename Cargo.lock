@@ -2014,7 +2014,6 @@ dependencies = [
  "lattice-inference-core",
  "rayon",
  "regex",
- "regex-syntax",
  "serde",
  "serde_json",
  "sha2",

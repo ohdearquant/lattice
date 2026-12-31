@@ -797,6 +797,15 @@ pub(crate) fn json_path<'a>(root: &'a JsonValue, path: &[&str]) -> Option<&'a Js
     Some(current)
 }
 
+/// The refusal of a declared regex that only the `declared-patterns` feature can run.
+#[cfg(not(feature = "declared-patterns"))]
+pub(crate) fn needs_declared_patterns(what: &str, pattern: &str) -> InferenceError {
+    InferenceError::Tokenizer(format!(
+        "tokenizer.json declares a {what} regex that this build cannot run; enable the \
+         `declared-patterns` feature of lattice-tokenizer or lattice-embed to load it: {pattern:?}"
+    ))
+}
+
 pub(crate) fn parse_json(text: &str) -> Result<JsonValue, InferenceError> {
     JsonParser::new(text).parse_document()
 }

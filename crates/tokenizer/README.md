@@ -14,13 +14,19 @@ are unaffected.
 To use serial WordPiece batches without this crate's normal Rayon dependency:
 
 ```toml
-lattice-tokenizer = { version = "0.15.0", default-features = false }
+lattice-tokenizer = { version = "0.23.0", default-features = false }
 ```
 
 All tokenizer APIs remain available. Cargo features are additive, so another
 consumer can reenable `parallel`. Rayon remains a development dependency for
 existing pool-based parity tests; test builds and other workspace crates may
 therefore still include it.
+
+A `tokenizer.json` can declare its own regular expression for splitting or
+replacing text. This crate implements the ones that Qwen, GPT-style and E5 files
+use. The `declared-patterns` feature, off by default, runs any other expression
+with the `regex` crate. Without it, such a file is refused at load, and the error
+names the feature.
 
 ## Crate reference
 
