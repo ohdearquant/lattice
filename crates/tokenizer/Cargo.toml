@@ -28,11 +28,11 @@ sha2.workspace = true
 tracing = { workspace = true }
 unicode-normalization-alignments.workspace = true
 unicode-segmentation.workspace = true
-unicode_categories.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
 rayon = { workspace = true }
+unicode_categories.workspace = true
 
 [lints]
 workspace = true
