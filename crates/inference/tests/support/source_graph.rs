@@ -814,9 +814,10 @@ pub(crate) fn impl_self_type_label(self_ty: &syn::Type) -> String {
 }
 
 #[derive(Clone)]
-pub(crate) struct ModuleSource {
+pub(crate) struct ModuleSource<T = ()> {
     pub(crate) path: PathBuf,
     pub(crate) external_cfg: CfgFormula,
+    pub(crate) value: T,
 }
 
 pub(crate) fn syn_meta_arguments(list: &syn::MetaList, context: &str) -> Result<Vec<Meta>, String> {
@@ -1218,18 +1219,26 @@ pub(crate) fn module_destination(
     Ok((target, child_module_dir))
 }
 
-pub(crate) struct ModuleGraph<'a> {
-    pub(crate) manifest_dir: &'a Path,
-    pub(crate) manifest_canonical: PathBuf,
-    pub(crate) test_cfg: Option<bool>,
-    pub(crate) follow_includes: bool,
-    pub(crate) sources: BTreeMap<PathBuf, CfgFormula>,
+struct ModuleGraph<'a, T> {
+    manifest_dir: &'a Path,
+    manifest_canonical: PathBuf,
+    test_cfg: Option<bool>,
+    follow_includes: bool,
+    sources: BTreeMap<PathBuf, (CfgFormula, T)>,
+    capture: &'a dyn Fn(String, String, &syn::File) -> T,
     production: Option<&'a mut BTreeMap<PathBuf, syn::File>>,
-    pub(crate) visiting: BTreeSet<PathBuf>,
+    visiting: BTreeSet<PathBuf>,
 }
 
-impl ModuleGraph<'_> {
-    pub(crate) fn load(
+impl<T> ModuleGraph<'_, T> {
+    fn context(&self, path: &Path) -> String {
+        path.strip_prefix(self.manifest_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn load(
         &mut self,
         path: &Path,
         module_dir: &Path,
@@ -1259,11 +1268,7 @@ impl ModuleGraph<'_> {
                 canonical.display()
             )
         })?;
-        let context = canonical
-            .strip_prefix(self.manifest_dir)
-            .unwrap_or(&canonical)
-            .to_string_lossy()
-            .into_owned();
+        let context = self.context(&canonical);
         let syntax = syn::parse_file(&source).map_err(|reason| {
             format!("{context}: Rust syntax could not be classified: {reason}")
         })?;
@@ -1275,14 +1280,16 @@ impl ModuleGraph<'_> {
             self.visiting.remove(&canonical);
             return Ok(());
         }
-        if let Some(existing) = self.sources.get_mut(&canonical) {
+        if let Some((existing, _)) = self.sources.get_mut(&canonical) {
             if file_cfg.implies(existing)? {
                 self.visiting.remove(&canonical);
                 return Ok(());
             }
             *existing = CfgFormula::any([existing.clone(), file_cfg.clone()]);
         } else {
-            self.sources.insert(canonical.clone(), file_cfg.clone());
+            let value = (self.capture)(context, source, &syntax);
+            self.sources
+                .insert(canonical.clone(), (file_cfg.clone(), value));
         }
         self.walk_items(
             &syntax.items,
@@ -1293,14 +1300,16 @@ impl ModuleGraph<'_> {
         )?;
         self.visiting.remove(&canonical);
         if let Some(production) = &mut self.production
-            && self.sources[&canonical].satisfiable_with_test(Some(false))?
+            && self.sources[&canonical]
+                .0
+                .satisfiable_with_test(Some(false))?
         {
             production.entry(canonical).or_insert(syntax);
         }
         Ok(())
     }
 
-    pub(crate) fn walk_items(
+    fn walk_items(
         &mut self,
         items: &[syn::Item],
         source_path: &Path,
@@ -1308,11 +1317,7 @@ impl ModuleGraph<'_> {
         path_attribute_dir: &Path,
         inherited_cfg: CfgFormula,
     ) -> Result<(), String> {
-        let context = source_path
-            .strip_prefix(self.manifest_dir)
-            .unwrap_or(source_path)
-            .to_string_lossy()
-            .into_owned();
+        let context = self.context(source_path);
         for item in items {
             let syn::Item::Mod(module) = item else {
                 if self.follow_includes {
@@ -1377,10 +1382,7 @@ pub(crate) fn module_source_closure(
     root: &Path,
     test_cfg: bool,
 ) -> Result<Vec<ModuleSource>, String> {
-    let module_dir = root
-        .parent()
-        .ok_or_else(|| format!("target root {} has no parent", root.display()))?;
-    module_source_closure_with_mode(manifest_dir, root, module_dir, Some(test_cfg), false, None)
+    Walk::Target(test_cfg).scan(manifest_dir, root, |_, _, _| ())
 }
 
 /// Returns the module source closure with all configuration predicates symbolic, and adds the
@@ -1397,10 +1399,7 @@ pub(crate) fn module_source_symbolic_closure(
     root: &Path,
     trees: &mut BTreeMap<PathBuf, syn::File>,
 ) -> Result<Vec<ModuleSource>, String> {
-    let module_dir = root
-        .parent()
-        .ok_or_else(|| format!("target root {} has no parent", root.display()))?;
-    module_source_closure_with_mode(manifest_dir, root, module_dir, None, false, Some(trees))
+    Walk::Symbolic(trees).scan(manifest_dir, root, |_, _, _| ())
 }
 
 /// Returns a source closure with symbolic configuration predicates and literal includes enabled.
@@ -1415,36 +1414,56 @@ pub(crate) fn module_source_population_closure(
     root: &Path,
     root_module_dir: &Path,
 ) -> Result<Vec<ModuleSource>, String> {
-    module_source_closure_with_mode(manifest_dir, root, root_module_dir, None, true, None)
+    Walk::Population(root_module_dir).scan(manifest_dir, root, |_, _, _| ())
 }
 
-fn module_source_closure_with_mode(
-    manifest_dir: &Path,
-    root: &Path,
-    root_module_dir: &Path,
-    test_cfg: Option<bool>,
-    follow_includes: bool,
-    production: Option<&mut BTreeMap<PathBuf, syn::File>>,
-) -> Result<Vec<ModuleSource>, String> {
-    let manifest_canonical = std::fs::canonicalize(manifest_dir).map_err(|reason| {
-        format!(
-            "could not resolve crate boundary {}: {reason}",
-            manifest_dir.display()
-        )
-    })?;
-    let mut graph = ModuleGraph {
-        manifest_dir,
-        manifest_canonical,
-        test_cfg,
-        follow_includes,
-        production,
-        sources: BTreeMap::new(),
-        visiting: BTreeSet::new(),
-    };
-    graph.load(root, root_module_dir, CfgFormula::True)?;
-    Ok(graph
-        .sources
-        .into_iter()
-        .map(|(path, external_cfg)| ModuleSource { path, external_cfg })
-        .collect())
+pub(crate) enum Walk<'a> {
+    Target(bool),
+    Symbolic(&'a mut BTreeMap<PathBuf, syn::File>),
+    Population(&'a Path),
+}
+
+impl Walk<'_> {
+    /// Capture on first visit, then expose the final cfg across all paths.
+    pub(crate) fn scan<T>(
+        self,
+        manifest_dir: &Path,
+        root: &Path,
+        capture: impl Fn(String, String, &syn::File) -> T,
+    ) -> Result<Vec<ModuleSource<T>>, String> {
+        let (dir, test_cfg, production) = match self {
+            Walk::Target(test) => (None, Some(test), None),
+            Walk::Symbolic(trees) => (None, None, Some(trees)),
+            Walk::Population(dir) => (Some(dir), None, None),
+        };
+        let root_module_dir = dir
+            .or_else(|| root.parent())
+            .ok_or_else(|| format!("target root {} has no parent", root.display()))?;
+        let manifest_canonical = std::fs::canonicalize(manifest_dir).map_err(|reason| {
+            format!(
+                "could not resolve crate boundary {}: {reason}",
+                manifest_dir.display()
+            )
+        })?;
+        let mut graph = ModuleGraph {
+            manifest_dir,
+            manifest_canonical,
+            test_cfg,
+            follow_includes: dir.is_some(),
+            production,
+            capture: &capture,
+            sources: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+        };
+        graph.load(root, root_module_dir, CfgFormula::True)?;
+        Ok(graph
+            .sources
+            .into_iter()
+            .map(|(path, (external_cfg, value))| ModuleSource {
+                path,
+                external_cfg,
+                value,
+            })
+            .collect())
+    }
 }
