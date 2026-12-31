@@ -9,6 +9,18 @@ use crate::forward::{Shape, layers};
 use crate::kernels::Block;
 use crate::kernels::{Output, Rows};
 
+/// Where [`Lanes::multiply`] writes a product, for the `size` it gets.
+#[derive(Clone, Copy)]
+pub(crate) enum Layout {
+    /// Rows that start `size` values apart.
+    Rows,
+    /// [`crate::kernels::PANEL`] columns of all `size` rows, then the next columns, as a second factor.
+    Panels,
+    /// The first `size` columns, as [`Lanes::turn`] writes the rows of a first factor. The rows that it
+    /// added are written too.
+    Turned,
+}
+
 pub(crate) trait Lanes: Copy {
     /// Whether [`Lanes::multiply`] computes the products, from rows that [`Lanes::turn`] wrote as
     /// columns. Neither is called elsewhere.
@@ -20,7 +32,8 @@ pub(crate) trait Lanes: Copy {
         _inner: usize,
         _start: Option<&[f32]>,
         _out: &mut [f32],
-        _out_stride: usize,
+        _layout: Layout,
+        _size: usize,
     ) {
     }
     #[cfg(target_arch = "x86_64")]
@@ -102,7 +115,7 @@ pub(crate) use neon::Neon;
 mod neon {
     use super::Lanes;
     #[cfg(target_os = "macos")]
-    use super::{Rows, matrix};
+    use super::{Layout, Rows, matrix};
     use std::arch::aarch64::*;
 
     /// `Neon<true>` leaves the matrix products to the matrix unit.
@@ -123,9 +136,10 @@ mod neon {
             inner: usize,
             start: Option<&[f32]>,
             out: &mut [f32],
-            out_stride: usize,
+            layout: Layout,
+            size: usize,
         ) {
-            matrix::multiply(a, b, inner, start, out, out_stride);
+            matrix::multiply(a, b, inner, start, out, layout, size);
         }
         #[inline(always)]
         fn splat(x: f32) -> Self {
@@ -183,6 +197,7 @@ mod neon {
 /// their products in the order of the lanes, so the bits are the same.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) mod matrix {
+    use super::Layout;
     use crate::kernels::{PANEL, Rows};
     use std::arch::asm;
     use std::ffi::{c_char, c_int, c_void};
@@ -260,6 +275,7 @@ pub(crate) mod matrix {
                     ".arch_extension sme2",
                     "smstart",
                     "ptrue p0.s",
+                    "ptrue pn8.s",
                     "mov x8, #0",
                     "2:", // 16 columns
                     "whilelo p1.s, x8, x3",
@@ -273,15 +289,26 @@ pub(crate) mod matrix {
                     "b.lo 3b",
                     "mov w12, #0",
                     "4:",
-                    "st1w {{za0v.s[w12, 0]}}, p0, [x4]",
-                    "add x4, x4, #64",
-                    "add w12, w12, #1",
-                    "add x8, x8, #1",
+                    "sub x9, x3, x8",
+                    "cmp x9, #4",
+                    "b.lo 6f",
+                    "mova {{z0.s-z3.s}}, za0v.s[w12, 0:3]",
+                    "st1w {{z0.s-z3.s}}, pn8, [x4]",
+                    "add x4, x4, #256",
+                    "add w12, w12, #4",
+                    "add x8, x8, #4",
                     "cmp x8, x3",
                     "b.hs 5f",
                     "cmp w12, #16",
                     "b.lo 4b",
                     "b 2b",
+                    "6:", // the last one to three columns
+                    "st1w {{za0v.s[w12, 0]}}, p0, [x4]",
+                    "add x4, x4, #64",
+                    "add w12, w12, #1",
+                    "add x8, x8, #1",
+                    "cmp x8, x3",
+                    "b.lo 6b",
                     "5:",
                     "smstop",
                     inout("x0") from.as_ptr() => _,
@@ -300,7 +327,7 @@ pub(crate) mod matrix {
 
     static ZEROS: [f32; PANEL] = [0.0; PANEL];
 
-    /// 16 by 16 sums: `rows` of them go to `out`.
+    /// 16 by 16 sums: `rows` of them go to `out`, or as many columns of a [`Layout::Turned`].
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Tile {
@@ -311,6 +338,17 @@ pub(crate) mod matrix {
         rows: usize,
     }
 
+    // The four tiles in `sums` use byte offsets from the start of the first one.
+    const _: () = {
+        use std::mem::offset_of;
+        assert!(offset_of!(Tile, columns) == 0);
+        assert!(offset_of!(Tile, panel) == 8);
+        assert!(offset_of!(Tile, start) == 16);
+        assert!(offset_of!(Tile, out) == 24);
+        assert!(offset_of!(Tile, rows) == 32);
+        assert!(size_of::<Tile>() == 40);
+    };
+
     /// `out = start + a · b` as in [`crate::kernels::product`], for an `a` from [`turn`].
     pub(crate) fn multiply(
         a: &[f32],
@@ -318,21 +356,43 @@ pub(crate) mod matrix {
         inner: usize,
         start: Option<&[f32]>,
         out: &mut [f32],
-        out_stride: usize,
+        layout: Layout,
+        size: usize,
     ) {
         assert_ne!(inner, 0);
-        let count = out.len().div_ceil(out_stride);
-        let size = inner * PANEL;
-        let (groups, panels) = (count.div_ceil(PANEL), b.len() / size);
+        assert_ne!(size, 0);
+        let factor = inner * PANEL;
+        let (rows, columns) = match layout {
+            Layout::Rows => (out.len().div_ceil(size), b.len() / factor * PANEL),
+            Layout::Panels => (size, b.len() / factor * PANEL),
+            Layout::Turned => (out.len() / size, size),
+        };
+        let (groups, panels) = (rows.div_ceil(PANEL), columns.div_ceil(PANEL));
+        let turned = matches!(layout, Layout::Turned);
+        // Values between two rows of a tile in `out`, or between two columns of a turned one.
+        let step = if matches!(layout, Layout::Rows) {
+            size
+        } else {
+            PANEL
+        };
         let (out, len) = (out.as_mut_ptr(), out.len());
         let tile = |index: usize| {
             let (p, g) = (index / groups, index % groups);
-            let rows = (count - g * PANEL).min(PANEL);
-            let at = g * PANEL * out_stride + p * PANEL;
-            assert!(at + (rows - 1) * out_stride + PANEL <= len);
+            let at = match layout {
+                Layout::Rows => g * PANEL * size + p * PANEL,
+                Layout::Panels => (p * size + g * PANEL) * PANEL,
+                Layout::Turned => (g * size + p * PANEL) * PANEL,
+            };
+            let left = if turned {
+                columns - p * PANEL
+            } else {
+                rows - g * PANEL
+            };
+            let rows = left.min(PANEL);
+            assert!(at + (rows - 1) * step + PANEL <= len);
             Tile {
-                columns: a[g * size..][..size].as_ptr(),
-                panel: b[p * size..][..size].as_ptr(),
+                columns: a[g * factor..][..factor].as_ptr(),
+                panel: b[p * factor..][..factor].as_ptr(),
                 start: start
                     .map_or(&ZEROS[..], |row| &row[p * PANEL..][..PANEL])
                     .as_ptr(),
@@ -354,7 +414,7 @@ pub(crate) mod matrix {
             });
             // SAFETY: `free` was true, as in `turn`. Each tile was checked for `inner` blocks of 16
             // values on both sides, 16 values at `start` and 16 in each of its rows of `out`.
-            unsafe { sums(&tiles, inner, out_stride) }
+            unsafe { sums(&tiles, inner, step, turned) }
         }
     }
 
@@ -362,8 +422,8 @@ pub(crate) mod matrix {
     ///
     /// [`free`] was true on this thread, and the pointers of each tile are valid: `inner` blocks of 16
     /// values at `columns` and `panel`, 16 values at `start`, and 16 at each of `rows` rows of `out`,
-    /// which start `out_stride` values apart.
-    unsafe fn sums(tiles: &[Tile; 4], inner: usize, out_stride: usize) {
+    /// which start `step` values apart. With `turned` they are columns, and `step` is 16.
+    unsafe fn sums(tiles: &[Tile; 4], inner: usize, step: usize, turned: bool) {
         macro_rules! store {
             ($tile:literal, $out:literal, $rows:literal) => {
                 concat!(
@@ -371,11 +431,38 @@ pub(crate) mod matrix {
                     $out,
                     "]\n ldr x15, [x0, #",
                     $rows,
-                    "]\n mov w12, #0\n",
-                    "b 7f\n 6:\n st1w {{za",
+                    "]\n mov w12, #0\n subs x15, x15, #4\n b.lo 7f\n 6:\n",
+                    "mova {{z0.s-z3.s}}, za",
+                    $tile,
+                    "h.s[w12, 0:3]\n",
+                    "st1w {{z0.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    "st1w {{z1.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    "st1w {{z2.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    "st1w {{z3.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    "add w12, w12, #4\n subs x15, x15, #4\n b.hs 6b\n 7:\n",
+                    "adds x15, x15, #4\n b.eq 9f\n 6:\n st1w {{za",
                     $tile,
                     "h.s[w12, 0]}}, p0, [x14]\n",
-                    "add x14, x14, x2\n add w12, w12, #1\n 7:\n cmp w12, w15\n b.lo 6b",
+                    "add x14, x14, x2\n add w12, w12, #1\n subs x15, x15, #1\n b.ne 6b\n 9:",
+                )
+            };
+        }
+        macro_rules! store_columns {
+            ($tile:literal, $out:literal, $rows:literal) => {
+                concat!(
+                    "ldr x14, [x0, #",
+                    $out,
+                    "]\n ldr x15, [x0, #",
+                    $rows,
+                    "]\n mov w12, #0\n subs x15, x15, #4\n b.lo 7f\n 6:\n",
+                    "mova {{z0.s-z3.s}}, za",
+                    $tile,
+                    "v.s[w12, 0:3]\n st1w {{z0.s-z3.s}}, pn8, [x14]\n",
+                    "add x14, x14, #256\n add w12, w12, #4\n subs x15, x15, #4\n b.hs 6b\n 7:\n",
+                    "adds x15, x15, #4\n b.eq 9f\n 6:\n st1w {{za",
+                    $tile,
+                    "v.s[w12, 0]}}, p0, [x14]\n",
+                    "add x14, x14, #64\n add w12, w12, #1\n subs x15, x15, #1\n b.ne 6b\n 9:",
                 )
             };
         }
@@ -471,14 +558,23 @@ pub(crate) mod matrix {
                 "subs x1, x1, #1",
                 "b.ne 5b",
                 "8:",
+                "cbnz x17, 20f",
                 store!(0, 24, 32),
                 store!(1, 64, 72),
                 store!(2, 104, 112),
                 store!(3, 144, 152),
+                "b 21f",
+                "20:",
+                store_columns!(0, 24, 32),
+                store_columns!(1, 64, 72),
+                store_columns!(2, 104, 112),
+                store_columns!(3, 144, 152),
+                "21:",
                 "smstop",
                 inout("x0") tiles.as_ptr() => _,
                 inout("x1") inner => _,
-                inout("x2") out_stride * size_of::<f32>() => _,
+                inout("x2") step * size_of::<f32>() => _,
+                inout("x17") usize::from(turned) => _,
                 out("v8") _, out("v9") _, out("v10") _, out("v11") _,
                 out("v12") _, out("v13") _, out("v14") _, out("v15") _,
                 clobber_abi("C"),

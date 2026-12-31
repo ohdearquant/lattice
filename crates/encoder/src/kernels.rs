@@ -1,6 +1,6 @@
 //! The arithmetic of the encoder.
 
-use crate::lanes::Lanes;
+use crate::lanes::{Lanes, Layout};
 
 /// Output columns that one pass over a matrix computes together.
 pub(crate) const PANEL: usize = 16;
@@ -45,7 +45,7 @@ pub(crate) fn product<L: Lanes>(
     let count = out.len().div_ceil(out_stride);
     if L::MATRIX {
         L::turn(a, count, inner, room);
-        return L::multiply(room, b, inner, start, out, out_stride);
+        return L::multiply(room, b, inner, start, out, Layout::Rows, out_stride);
     }
     for (p, panel) in b.chunks_exact(inner * PANEL).enumerate() {
         let start = start.map_or([[0.0; 4]; 4], |row| blocks(row)[p]);
@@ -190,6 +190,68 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
         sum += e;
     }
     sum
+}
+
+/// [`weigh`] for up to [`PANEL`] rows at once, from [`Layout::Turned`]: value `r` of each block
+/// belongs to row `r`. The sums see their values in the same order, so every number has the same bits.
+/// The bits inside a NaN can differ.
+#[inline(always)]
+pub(crate) fn weigh_turned<L: Lanes>(
+    group: &mut [f32],
+    rows: usize,
+    scale: f32,
+    sums: &mut [f32; PANEL],
+) {
+    let (columns, sums) = (blocks_mut(group), &mut blocks_mut(sums)[0]);
+    match rows.div_ceil(4) {
+        1 => weigh_fours::<L, 1>(columns, scale, sums),
+        2 => weigh_fours::<L, 2>(columns, scale, sums),
+        3 => weigh_fours::<L, 3>(columns, scale, sums),
+        _ => weigh_fours::<L, 4>(columns, scale, sums),
+    }
+}
+
+/// The first `N` times 4 rows of [`weigh_turned`].
+#[inline(always)]
+fn weigh_fours<L: Lanes, const N: usize>(columns: &mut [Block], scale: f32, sums: &mut Block) {
+    let mut peaks = [[L::splat(f32::NEG_INFINITY); N]; 4];
+    let (fours, tail) = columns.as_chunks::<4>();
+    for four in fours {
+        for (peak, x) in peaks.iter_mut().zip(four) {
+            for r in 0..N {
+                peak[r] = peak[r].max(L::load(&x[r]));
+            }
+        }
+    }
+    for x in tail {
+        for r in 0..N {
+            peaks[0][r] = peaks[0][r].max(L::load(&x[r]));
+        }
+    }
+    let [a, b, c, d] = peaks;
+    let max: [L; N] = std::array::from_fn(|r| a[r].max(b[r]).max(c[r].max(d[r])));
+    let scale = L::splat(scale);
+    for x in columns.iter_mut() {
+        for r in 0..N {
+            weight(&x[r], max[r], scale).store(&mut x[r]);
+        }
+    }
+    let mut lanes = [[L::splat(0.0); N]; 4];
+    let (fours, tail) = columns.as_chunks::<4>();
+    for four in fours {
+        for (lane, x) in lanes.iter_mut().zip(four) {
+            for r in 0..N {
+                lane[r] = lane[r].add(L::load(&x[r]));
+            }
+        }
+    }
+    let [a, b, c, d] = lanes;
+    for r in 0..N {
+        let sum = a[r].add(b[r]).add(c[r].add(d[r]));
+        tail.iter()
+            .fold(sum, |sum, x| sum.add(L::load(&x[r])))
+            .store(&mut sums[r]);
+    }
 }
 
 /// The GELU activation: `x` times the chance that a standard normal value lies below `x`.
