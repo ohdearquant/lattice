@@ -1,6 +1,7 @@
 //! Runs the model load on a thread of its own, so that waiting for it needs no particular async
 //! runtime.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -46,36 +47,65 @@ impl Loading {
 #[derive(Default)]
 struct State {
     outcome: Option<Result<(), String>>,
-    waiting: Vec<Waker>,
+    waiting: BTreeMap<u64, Waker>,
+    tickets: u64,
 }
 
 /// Resolves when the work has ended, with the reason if it panicked or never started.
-#[derive(Clone, Default)]
-pub(super) struct Attempt(Arc<Mutex<State>>);
+#[derive(Default)]
+pub(super) struct Attempt {
+    state: Arc<Mutex<State>>,
+    /// This waiter's place in `State::waiting`, taken at its first poll.
+    ticket: Option<u64>,
+}
 
 impl Attempt {
     fn finish(&self, outcome: Result<(), String>) {
         let waiting = {
-            let mut state = lock(&self.0);
+            let mut state = lock(&self.state);
             state.outcome = Some(outcome);
             std::mem::take(&mut state.waiting)
         };
-        waiting.into_iter().for_each(Waker::wake);
+        waiting.into_values().for_each(Waker::wake);
+    }
+}
+
+impl Clone for Attempt {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            ticket: None,
+        }
     }
 }
 
 impl Future for Attempt {
     type Output = Result<(), String>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = lock(&self.0);
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let mut state = lock(&this.state);
         if let Some(outcome) = &state.outcome {
             return Poll::Ready(outcome.clone());
         }
-        if !state.waiting.iter().any(|w| w.will_wake(context.waker())) {
-            state.waiting.push(context.waker().clone());
-        }
+        let ticket = *this.ticket.get_or_insert_with(|| {
+            state.tickets += 1;
+            state.tickets
+        });
+        let replaced = state.waiting.insert(ticket, context.waker().clone());
+        // Dropping a waker can run a task's own drop code, so never under the lock.
+        drop(state);
+        drop(replaced);
         Poll::Pending
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket {
+            let waker = lock(&self.state).waiting.remove(&ticket);
+            drop(waker);
+        }
     }
 }
 
@@ -140,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_every_waiter_does_not_stop_the_load() {
+    fn a_dropped_waiter_leaves_nothing_behind_and_does_not_stop_the_load() {
         let loading = Loading::default();
         let (release, wait) = channel::<()>();
         let (done, ended) = channel();
@@ -150,7 +180,11 @@ mod tests {
         });
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut attempt).poll(&mut context).is_pending());
+        assert!(Pin::new(&mut attempt).poll(&mut context).is_pending());
+        let state = attempt.state.clone();
+        assert_eq!(lock(&state).waiting.len(), 1);
         drop(attempt);
+        assert!(lock(&state).waiting.is_empty());
         release.send(()).unwrap();
         ended.recv().unwrap();
     }
