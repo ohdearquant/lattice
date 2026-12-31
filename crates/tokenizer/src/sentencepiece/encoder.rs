@@ -1,6 +1,5 @@
 use super::SentencePieceTokenizer;
 use lattice_inference_core::InferenceError;
-use sha2::{Digest, Sha256};
 
 /// Owned tables for exporting this tokenizer into an encoder file.
 #[doc(hidden)]
@@ -80,23 +79,10 @@ impl SentencePieceTokenizer {
             .collect();
         added.sort_unstable_by(|(a, i), (b, j)| i.cmp(j).then_with(|| a.cmp(b)));
 
-        let classes = category_ranges();
-        let mut digest = Sha256::new();
-        for value in classes.iter().flatten() {
-            digest.update(value.to_le_bytes());
-        }
-        // A dependency update must not silently change bytes for the same two inputs.
-        if lattice_inference_core::hex_lower(&digest.finalize())
-            != "1f868812e7eba5b5c08aa62bd4c8fa7cd0f24686efa4dcc673f284c96e06ca39"
-        {
-            return Err(invalid(
-                "grapheme table differs from Unicode 17 encoder format",
-            ));
-        }
         Ok(EncoderTables {
             units: units.to_vec(),
             pool: pool.to_owned(),
-            classes,
+            classes: category_ranges(),
             child_start: m.trie.child_start.clone(),
             edge_byte: m.trie.edge_byte.clone(),
             edge_child: m.trie.edge_child.clone(),
@@ -111,54 +97,15 @@ impl SentencePieceTokenizer {
     }
 }
 
-const EXTEND: u8 = 1;
-const PREPEND: u8 = 2;
-const CONTROL: u8 = 3;
-const SPACING: u8 = 4;
-const ZWJ: u8 = 5;
-const PICTO: u8 = 6;
-const CONSONANT: u8 = 7;
-const LINKER: u8 = 8;
-const ZWNJ: u8 = 9;
-const L: u8 = 10;
-const V: u8 = 11;
-const T: u8 = 12;
-const RI: u8 = 15;
-
-// Converter side only. The reader needs only the triples, never the dependency.
+/// The ranges of scalars that share a class. A reader finds the classes of ASCII and of the
+/// Hangul syllables without them.
 fn category_ranges() -> Vec<[u32; 3]> {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut scratch = String::with_capacity(16);
-    let mut one = |chars: &[char]| {
-        scratch.clear();
-        scratch.extend(chars);
-        scratch.graphemes(true).nth(1).is_none()
-    };
     let mut ranges: Vec<[u32; 3]> = Vec::new();
-    for c in (128..=0x10ffff).filter_map(char::from_u32) {
-        let class = match c {
-            '\u{ac00}'..='\u{d7a3}' => continue,
-            '\u{200c}' => ZWNJ,
-            '\u{200d}' => ZWJ,
-            _ if !one(&[c, '\u{301}']) => CONTROL,
-            _ if one(&[c, 'a']) => PREPEND,
-            _ if one(&['a', c]) => {
-                if one(&['क', c, 'क']) {
-                    LINKER
-                } else if one(&['©', c, '\u{200d}', '©']) {
-                    EXTEND
-                } else {
-                    SPACING
-                }
-            }
-            _ if one(&['क', '\u{94d}', c]) => CONSONANT,
-            _ if one(&['©', '\u{200d}', c]) => PICTO,
-            _ if one(&['\u{1f1e6}', c]) => RI,
-            _ if one(&[c, '\u{1100}']) => L,
-            _ if one(&['\u{1100}', c]) => V,
-            _ if one(&['\u{11a8}', c]) => T,
-            _ => continue,
-        };
+    for c in '\u{80}'..=char::MAX {
+        let class = super::grapheme::listed(c);
+        if class == 0 {
+            continue;
+        }
         let cp = c as u32;
         if let Some(row) = ranges.last_mut()
             && row[2] == u32::from(class)

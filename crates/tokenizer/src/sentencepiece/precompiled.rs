@@ -2,7 +2,6 @@ use crate::common::JsonValue;
 use lattice_inference_core::InferenceError;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use unicode_segmentation::UnicodeSegmentation;
 
 /// Upper bound on how many output bytes the whole normalizer may produce per input byte.
 const MAX_NORMALIZER_AMPLIFICATION: usize = 1024;
@@ -163,7 +162,7 @@ impl CharMap {
 
     fn normalize(&self, input: &str) -> String {
         let mut output = String::with_capacity(input.len());
-        for grapheme in input.graphemes(true) {
+        for grapheme in super::grapheme::clusters(input) {
             if grapheme.len() < 6
                 && let Some(replacement) = self.transform(grapheme)
             {
