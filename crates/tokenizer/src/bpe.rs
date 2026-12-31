@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
-use unicode_normalization_alignments::{UnicodeNormalization, is_nfc};
 
 mod declared_split;
 pub(crate) mod merge;
@@ -1055,13 +1054,8 @@ impl BpeTokenizer {
         text: &str,
         scratch: &mut TokenizeScratch,
     ) {
-        let composed: String;
-        let text = if self.inner.nfc && !is_nfc(text) {
-            composed = text.nfc().map(|(ch, _)| ch).collect();
-            composed.as_str()
-        } else {
-            text
-        };
+        let normalized = crate::normalization::nfc(text, self.inner.nfc);
+        let text = normalized.as_ref();
         let mut segment_start = 0usize;
         let mut pos = 0usize;
         while pos < text.len() {
@@ -1091,13 +1085,8 @@ impl BpeTokenizer {
     }
 
     fn tokenize_regular_segment_into(&self, text: &str, scratch: &mut TokenizeScratch) {
-        let composed: String;
-        let text = if self.inner.nfc && !is_nfc(text) {
-            composed = text.nfc().map(|(ch, _)| ch).collect();
-            composed.as_str()
-        } else {
-            text
-        };
+        let normalized = crate::normalization::nfc(text, self.inner.nfc);
+        let text = normalized.as_ref();
         let pieces = match &self.inner.pre_tokenize_mode {
             PreTokenizeMode::Gpt4Regex => gpt4_regex_pretokenize(text),
             PreTokenizeMode::Qwen35 => qwen35_pretokenize(text),
@@ -1594,11 +1583,7 @@ fn match_after_normalizing(inner: &mut BpeInner, normalized: &HashSet<String>) {
         .iter()
         .filter_map(|content| {
             let id = *inner.special_tokens.get(content)?;
-            let spelling: String = if inner.nfc {
-                content.as_str().nfc().map(|(ch, _)| ch).collect()
-            } else {
-                content.clone()
-            };
+            let spelling = crate::normalization::nfc(content, inner.nfc).into_owned();
             (!spelling.is_empty()).then_some((spelling, id))
         })
         .collect();
