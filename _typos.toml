@@ -28,12 +28,15 @@ extend-exclude = [
 # misspelled word. Matches only that escaped spelling, in any letter case.
 # `</thi\nnk>`: a Studio chat test splits the `</think>` close tag with an escaped newline to check that a
 # broken tag is not read as a boundary; the checker reads `thi` as a misspelled word. Matches only that split tag.
-extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", '(?i)caf.u.[ce]9.', '</thi\\nnk>']
+# `\u{...}`: a Unicode escape in Rust. The checker reads the letters in its hexadecimal digits as words, as `dbe`
+# in `\u{7dbe}`. Matches only the escape itself.
+extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", '(?i)caf.u.[ce]9.', '</thi\\nnk>', '\\u\{[0-9a-fA-F]{1,6}\}']
 
 [default.extend-words]
 # Domain vocabulary and established abbreviations, not misspellings:
 ot = "ot"       # optimal transport (crates/transport, ADR-035/036/038/039/055)
 wht = "wht"     # Walsh-Hadamard Transform (QuaRot rotation)
+sme = "sme"     # Scalable Matrix Extension, the Arm matrix unit (crates/encoder)
 nax = "nax"     # MLX's own `_nax` GEMM dispatch suffix, quoted in docs/mlx_kernel_study.md
 tpe = "tpe"     # Tree-structured Parzen Estimator (hyperparameter search)
 thw = "thw"     # Qwen vision grid dims (temporal-height-width), the `grid_thw` field
