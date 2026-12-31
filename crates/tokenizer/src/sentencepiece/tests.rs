@@ -778,11 +778,72 @@ fn sentencepiece_precompiled_rejects_unknown_sequence_step() {
 }
 
 #[test]
-fn sentencepiece_without_precompiled_step_keeps_legacy_normalization() {
-    let normalizer = r#"{"type":"Sequence","normalizers":[{"type":"UnknownNormalizer"}]}"#;
-    let tokenizer =
-        SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(normalizer)).unwrap();
-    assert_eq!(tokenizer.normalize("A"), "▁A");
+fn sentencepiece_checks_steps_even_without_a_precompiled_map() {
+    for (normalizer, reason) in [
+        (
+            r#"{"type":"Sequence","normalizers":[{"type":"UnknownNormalizer"}]}"#,
+            "UnknownNormalizer",
+        ),
+        (r#"{"type":"Lowercase"}"#, "Lowercase"),
+        (r#"{"type":"Sequence"}"#, "normalizers array"),
+        (
+            r#"{"type":"Precompiled","precompiled_charsmap":null}"#,
+            "base64 string",
+        ),
+        (
+            r#"{"type":"Replace","pattern":{"String":""},"content":"B"}"#,
+            "pattern must not be empty",
+        ),
+    ] {
+        let error =
+            SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(normalizer))
+                .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn sentencepiece_replace_alone_changes_ids_and_settings() {
+    use crate::common::TokenizerPolicyValue as V;
+    let load =
+        |n| SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(n)).unwrap();
+    let old = load("null");
+    let empty = load(r#"{"type":"Sequence","normalizers":[]}"#);
+    assert_eq!(old.embedding_settings(), empty.embedding_settings());
+    let literal = r#"{"type":"Replace","pattern":{"String":"A"},"content":"B"}"#;
+    let tokenizer = load(literal);
+    assert_eq!(tokenizer.tokenize_to_ids("A"), [5]);
+    assert_eq!(tokenizer.normalize("A\u{85}A"), "▁B\u{85}B");
+    assert_eq!(empty.normalize("A\u{85}A"), "▁A▁A");
+    let settings = tokenizer.embedding_settings().unwrap();
+    assert!(settings.contains(&(
+        "normalizer.kind".into(),
+        V::String("replace-sequence-v1".into())
+    )));
+    assert_ne!(settings, old.embedding_settings().unwrap());
+    let other = literal.replace('B', "A");
+    assert_ne!(settings, load(&other).embedding_settings().unwrap());
+    let sequence = nest_normalizer_sequences(literal.into(), 2);
+    assert_eq!(load(&sequence).embedding_settings().unwrap(), settings);
+    let chain = format!(
+        r#"{{"type":"Sequence","normalizers":[{literal},{{"type":"Replace","pattern":{{"Regex":" {{2,}}"}},"content":"A"}}]}}"#
+    );
+    assert_eq!(load(&chain).normalize("A  A"), "▁BAB");
+}
+
+#[test]
+fn sentencepiece_replace_alone_preserves_regex_gate() {
+    let normalizer = r#"{"type":"Replace","pattern":{"Regex":"A+"},"content":"B"}"#;
+    let loaded = SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(normalizer));
+    #[cfg(feature = "declared-patterns")]
+    assert_eq!(loaded.unwrap().tokenize_to_ids("AAA"), [5]);
+    #[cfg(not(feature = "declared-patterns"))]
+    assert!(
+        loaded
+            .unwrap_err()
+            .to_string()
+            .contains("declared-patterns")
+    );
 }
 
 #[test]

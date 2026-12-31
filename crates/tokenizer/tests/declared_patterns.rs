@@ -190,6 +190,112 @@ fn unigram_refuses_other_metaspace_settings() {
     }
 }
 
+#[test]
+fn wordpiece_rejects_conflicting_normalizers_and_keeps_default_ids() {
+    let mut root: Value =
+        serde_json::from_str(&small_file("WordPiece", Value::Null, Value::Null)).unwrap();
+    root["model"]["vocab"]["apple"] = json!(6);
+    root["model"]["vocab"]["Apple"] = json!(7);
+    assert_eq!(
+        root.as_object_mut().unwrap().remove("normalizer"),
+        Some(Value::Null)
+    );
+    let initial = load("other", &root.to_string())
+        .unwrap()
+        .embedding_settings();
+    for spec in [
+        Value::Null,
+        json!({"type":"BertNormalizer", "strip_accents":null, "lowercase":true}),
+        json!({"type":"BertNormalizer", "clean_text":true, "handle_chinese_chars":true, "strip_accents":true, "lowercase":true}),
+    ] {
+        root["normalizer"] = spec;
+        let tokenizer = load("other", &root.to_string()).unwrap();
+        let input = tokenizer.tokenize("Apple apple Á");
+        assert_eq!(&input.input_ids[..input.real_length], &[2, 6, 6, 5, 3]);
+        assert_eq!(tokenizer.embedding_settings(), initial);
+    }
+    for (key, value, setting) in [
+        ("lowercase", json!(false), "lowercase=false"),
+        ("strip_accents", json!(false), "strip_accents=false"),
+        ("clean_text", json!(false), "clean_text=false"),
+        (
+            "handle_chinese_chars",
+            json!(false),
+            "handle_chinese_chars=false",
+        ),
+        ("lowercase", json!("true"), r#"lowercase="true""#),
+        ("clean_text", Value::Null, "clean_text=null"),
+        ("type", json!("UnknownNormalizer"), "UnknownNormalizer"),
+        ("type", Value::Null, "<untyped>"),
+    ] {
+        root["normalizer"] = json!({"type":"BertNormalizer","strip_accents":null});
+        root["normalizer"][key] = value;
+        let file = root.to_string();
+        let Err(error) = load("other", &file) else {
+            panic!("WordPiece ignored {setting}")
+        };
+        assert!(
+            error.contains("normalizer") && error.contains(setting),
+            "{error}"
+        );
+        assert_eq!(
+            WordPieceTokenizer::from_tokenizer_json_str(&file)
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
+}
+
+#[test]
+fn missing_type_does_not_bypass_wordpiece_settings() {
+    use lattice_tokenizer::common::{load_tokenizer_with_report, load_wordpiece_vocab};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("lattice-bare-bert-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let vocab = dir.join("vocab.txt");
+    fs::write(&vocab, "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\napple\nApple\n").unwrap();
+    let json = dir.join("tokenizer.json");
+    let load_dir = || load_tokenizer_with_report(&dir).map(|(_, r)| r.format);
+    fs::write(&json, r#"{"model":{}}"#).unwrap();
+    assert_eq!(load_dir().unwrap(), "wordpiece-vocab-txt");
+    fs::write(
+        &json,
+        r#"{"model":{}, "pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .unwrap();
+    let unsupported_step = load_dir();
+    fs::write(
+        &json,
+        r#"{"model":{}, "normalizer":{"type":"BertNormalizer","lowercase":false}}"#,
+    )
+    .unwrap();
+    let conflict = load_dir();
+    let input = load_wordpiece_vocab(&dir).unwrap().tokenize("Apple");
+    assert_eq!(&input.input_ids[..input.real_length], &[2, 5, 3]);
+    fs::write(dir.join("merges.txt"), "a a\n").unwrap();
+    fs::write(dir.join("vocab.json"), r#"{"a":0,"aa":1}"#).unwrap();
+    assert_eq!(load_dir().unwrap(), "bpe-vocab-json");
+    fs::remove_file(vocab).unwrap();
+    fs::remove_file(dir.join("merges.txt")).unwrap();
+    fs::write(dir.join("tokenizer.model"), b"\x0a\x07\x0a\x05<unk>").unwrap();
+    assert_eq!(load_dir().unwrap(), "sentencepiece-model");
+    fs::remove_dir_all(dir).unwrap();
+
+    let error = conflict.unwrap_err().to_string();
+    assert!(
+        error.contains("lowercase=false") && error.contains("always lowercases"),
+        "{error}"
+    );
+    assert!(
+        unsupported_step
+            .unwrap_err()
+            .to_string()
+            .contains("Whitespace")
+    );
+}
+
 fn read(path: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

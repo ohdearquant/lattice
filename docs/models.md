@@ -250,6 +250,11 @@ Gemma BPE. The loader decides from the files in the model directory, in this ord
 An unsupported type in `tokenizer.json` is an error. Qwen4 reads `tiktoken.model` through its own
 crate.
 
+When loading a WordPiece vocabulary as a fallback for a missing `model.type`, Lattice still
+checks the JSON normalization and pre-tokenization settings. Before reusing an index built with a
+Unigram file that declares `Replace` without `Precompiled`, read the
+[upgrade notes](../crates/tokenizer/README.md#normalizers-and-existing-embeddings).
+
 ## Adding a New Model
 
 1. Add a crate under `crates/models/` with the parsed and validated `config.json` and the list of

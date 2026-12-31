@@ -290,12 +290,50 @@ impl WordPieceTokenizer {
         Self::from_json(&parse_typed_json(text, "WordPiece")?.root)
     }
 
-    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+    pub(super) fn check_settings(root: &JsonValue) -> Result<(), InferenceError> {
         crate::common::check_pretokenizer(root, |pt| {
             pt.has_type("BertPreTokenizer")
                 .then_some(())
                 .ok_or_else(|| crate::common::describe_pretokenizer(pt))
         })?;
+        let normalizer = match root.get("normalizer") {
+            None | Some(JsonValue::Null) => return Ok(()),
+            Some(step) => step,
+        };
+        if !normalizer.has_type("BertNormalizer") {
+            let name = normalizer
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("<untyped>");
+            return Err(InferenceError::Tokenizer(format!(
+                "tokenizer.json declares WordPiece normalizer {name:?}, but this loader only supports BertNormalizer"
+            )));
+        }
+        for (key, behavior) in [
+            ("lowercase", "lowercases text"),
+            ("strip_accents", "strips accents"),
+            ("clean_text", "cleans text"),
+            ("handle_chinese_chars", "separates Chinese characters"),
+        ] {
+            let Some(value) = normalizer.get(key) else {
+                continue;
+            };
+            // A null strip_accents follows lowercase, which we checked first.
+            if value.as_bool() == Some(true)
+                || (key == "strip_accents" && matches!(value, JsonValue::Null))
+            {
+                continue;
+            }
+            return Err(InferenceError::Tokenizer(format!(
+                "tokenizer.json declares WordPiece normalizer BertNormalizer with {key}={}, but this loader always {behavior}",
+                value.setting_value()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        Self::check_settings(root)?;
         let vocab =
             json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())

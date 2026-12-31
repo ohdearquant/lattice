@@ -561,10 +561,16 @@ fn load_tokenizer_recording(
             Ok(text)
         };
     let tokenizer_json = model_dir.join("tokenizer.json");
+    let mut wordpiece_settings = Ok(());
     if !wordpiece_vocab_only && tokenizer_json.exists() {
         // The text is freed here, before the tokenizer is built.
         let json = parse_tokenizer_json(&read_text("tokenizer.json", observe)?)?;
         let model_type = tokenizer_type(&json.root).to_string();
+        if model_type.is_empty() {
+            // Older BERT files omit model.type. Only enforce these settings if
+            // probing actually selects the WordPiece vocabulary.
+            wordpiece_settings = WordPieceTokenizer::check_settings(&json.root);
+        }
         let max_seq_len =
             infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
@@ -599,6 +605,7 @@ fn load_tokenizer_recording(
         }
     }
     if wordpiece_vocab_only || model_dir.join("vocab.txt").exists() {
+        wordpiece_settings?;
         let vocab = read_text("vocab.txt", observe)?;
         return Ok((
             Box::new(WordPieceTokenizer::from_str(&vocab)?.into_limited(max_seq_len)),
@@ -681,7 +688,10 @@ pub(super) fn check_pretokenizer(
     {
         return Err(InferenceError::Tokenizer(format!(
             "tokenizer.json declares an unsupported {} pre_tokenizer ({reason})",
-            tokenizer_type(root)
+            match tokenizer_type(root) {
+                "" => "WordPiece",
+                kind => kind,
+            }
         )));
     }
     Ok(())
