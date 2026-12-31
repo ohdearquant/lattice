@@ -107,6 +107,8 @@ opening the final PR to `main`. Keep the whole theme path, including nested slas
 `integration/embedding-0.24` uses `bot/readme-refresh-integration/embedding-0.24`. The main bot already owns the
 ref `bot/readme-refresh`, so Git cannot put another ref underneath it.
 
+The job that holds the write token executes no code from the branch.
+
 Check the base commit and the `perf-baselines` commit in the PR. If there is no App token, open the comparison
 from the run summary. If the READMEs are current there is nothing to squash. For an older integration branch,
 merge the updated `main` into it first. A push uses the workflow on the pushed branch. Run it manually on that

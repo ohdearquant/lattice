@@ -5,7 +5,7 @@ name: crate-readme
 #
 # Token. With the repository variable README_BOT_CLIENT_ID and the secret
 # README_BOT_PRIVATE_KEY set (a GitHub App installed on this repository with contents and
-# pull-request write access), the job uses an App installation token: the pull request it
+# pull-request write access), the publish job uses an App installation token: the pull request it
 # opens starts the required workflows. Without them it falls back to GITHUB_TOKEN, which
 # can push the branch but cannot open the pull request (this repository does not let
 # Actions create pull requests, and one opened with GITHUB_TOKEN would start no workflows
@@ -71,36 +71,21 @@ jobs:
               print(f"label={quote(base)}", file=out)
               print(f"compare={quote(base)}...{quote(branch)}", file=out)
 
-  refresh:
-    name: refresh crate READMEs
+  generate:
     needs: route
-    concurrency:
-      group: crate-readme-${{ needs.route.outputs.key }}
-      cancel-in-progress: false
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     runs-on: ubuntu-latest
+    outputs:
+      perf: ${{ steps.render.outputs.perf }}
+      changed: ${{ steps.pack.outputs.changed }}
     env:
-      BASE: ${{ github.ref_name }}
       LABEL: ${{ needs.route.outputs.label }}
-      BRANCH: ${{ needs.route.outputs.branch }}
     steps:
-      - name: GitHub App token
-        id: app
-        if: vars.README_BOT_CLIENT_ID != ''
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.README_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.README_BOT_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
-          token: ${{ steps.app.outputs.token || github.token }}
+          persist-credentials: false
 
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
@@ -114,11 +99,11 @@ jobs:
           cargo --version
 
       - name: Regenerate the READMEs
-        id: generate
+        id: render
         run: |
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
-          git fetch --no-tags origin +refs/heads/perf-baselines:refs/remotes/origin/perf-baselines
+          git fetch --depth=1 --no-tags origin +refs/heads/perf-baselines:refs/remotes/origin/perf-baselines
           PERF=$(git rev-parse --verify 'refs/remotes/origin/perf-baselines^{commit}')
           echo "perf=$PERF" >> "$GITHUB_OUTPUT"
           echo "Source $LABEL at $GITHUB_SHA, perf-baselines at $PERF." >> "$GITHUB_STEP_SUMMARY"
@@ -128,8 +113,155 @@ jobs:
           deno fmt --check crates/*/README.md crates/models/*/README.md
           python3 scripts/crate-readme.py --check --baselines-ref "$PERF"
 
+      - name: Pack only changed READMEs
+        id: pack
+        shell: python3 -I {0}
+        run: |
+          import os, re, stat, subprocess, zipfile
+          from pathlib import Path
+
+          changes = subprocess.check_output(["git", "status", "--porcelain=v1", "-z", "-uall"])
+          if subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip() != os.environ["GITHUB_SHA"]:
+              raise SystemExit("generator moved HEAD")
+          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"]) / "readmes.zip", "x") as bundle:
+              for row in changes.split(b"\0"):
+                  if not row:
+                      continue
+                  name = row[3:].decode()
+                  if row[:3] not in (b" M ", b"?? ") or not re.fullmatch(
+                      r"crates/(?:models/)?[A-Za-z0-9_-]+/README\.md", name
+                  ):
+                      raise SystemExit("expected only modified or new crate READMEs")
+                  path = Path(name)
+                  info = path.lstat()
+                  if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 262144:
+                      raise SystemExit("expected a regular README of 1 to 262144 bytes")
+                  bundle.write(path, name)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("changed=" + ("true" if changes else "false"), file=out)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: readmes.zip
+          path: ${{ runner.temp }}/readmes.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish:
+    name: publish crate READMEs
+    needs: [route, generate]
+    concurrency:
+      group: crate-readme-${{ needs.route.outputs.key }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    env:
+      BASE: ${{ github.ref_name }}
+      LABEL: ${{ needs.route.outputs.label }}
+      BRANCH: ${{ needs.route.outputs.branch }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: readmes.zip
+          path: ${{ runner.temp }}/incoming
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Validate the entire archive before building a bare Git tree
+        id: prepare
+        shell: python3 -I {0}
+        env:
+          PERF: ${{ needs.generate.outputs.perf }}
+          CHANGED: ${{ needs.generate.outputs.changed }}
+        run: |
+          import os, re, stat, subprocess, zipfile
+          from pathlib import Path
+
+          def readmes(archive):
+              info = archive.lstat()
+              if not stat.S_ISREG(info.st_mode) or info.st_size > 8 * 1024 * 1024:
+                  raise ValueError("expected one archive up to 8 MiB")
+              with zipfile.ZipFile(archive) as bundle:
+                  entries = bundle.infolist()
+                  if len(entries) > 128:
+                      raise ValueError("too many READMEs")
+                  names = set()
+                  for entry in entries:
+                      name = entry.orig_filename
+                      if (name != entry.filename or name in names or not re.fullmatch(
+                          r"crates/(?:models/)?[A-Za-z0-9_-]+/README\.md", name
+                      )):
+                          raise ValueError("unexpected README path")
+                      if (not stat.S_ISREG(entry.external_attr >> 16)
+                              or entry.compress_type != zipfile.ZIP_STORED
+                              or not 0 < entry.file_size == entry.compress_size <= 262144):
+                          raise ValueError("expected a regular stored README of 1 to 262144 bytes")
+                      names.add(name)
+                  # Read and verify every member in memory. Nothing is extracted or checked out.
+                  files = {entry.filename: bundle.read(entry) for entry in entries}
+                  for data in files.values():
+                      if b"\0" in data:
+                          raise ValueError("binary README")
+                      data.decode("utf-8")
+                  return files
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          archive, = (temp / "incoming").iterdir()
+          files = readmes(archive)
+          if not re.fullmatch("[0-9a-f]{40}", os.environ["PERF"]):
+              raise SystemExit("invalid perf revision")
+          if os.environ["CHANGED"] != ("true" if files else "false"):
+              raise SystemExit("inconsistent change report")
+
+          repo = temp / "publish.git"
+          sha = os.environ["GITHUB_SHA"]
+          url = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + ".git"
+          subprocess.run(["git", "init", "--quiet", "--bare", repo], check=True)
+
+          def git(*args, data=None):
+              return subprocess.check_output(["git", "-C", repo, *args], input=data).rstrip(b"\n")
+
+          git("remote", "add", "origin", url)
+          git("fetch", "--no-tags", "--filter=blob:none", "origin", sha)
+          git("read-tree", sha)
+          modes = {}
+          for entry in git("ls-files", "--stage", "-z").split(b"\0"):
+              if entry:
+                  meta, path = entry.split(b"\t", 1)
+                  modes[path] = meta.split()[0]
+          for name in files:
+              manifest = name.removesuffix("README.md") + "Cargo.toml"
+              if modes.get(manifest.encode()) != b"100644" or modes.get(name.encode(), b"100644") != b"100644":
+                  raise SystemExit("expected a crate and a regular README destination")
+          for name, data in files.items():
+              oid = git("hash-object", "-w", "--stdin", "--no-filters", data=data).decode()
+              git("update-index", "--add", "--cacheinfo", f"100644,{oid},{name}")
+          tree = git("write-tree").decode()
+          if bool(files) != (tree != git("rev-parse", sha + "^{tree}").decode()):
+              raise SystemExit("inconsistent proposed tree")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("tree=" + tree, file=out)
+
+      - name: GitHub App token
+        id: app
+        if: vars.README_BOT_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.README_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.README_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Commit and push the bot branch
         id: push
+        working-directory: ${{ runner.temp }}/publish.git
+        env:
+          TREE: ${{ steps.prepare.outputs.tree }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
         run: |
           set -euo pipefail
           # A late run must not overwrite or close a newer proposal.
@@ -138,15 +270,6 @@ jobs:
             echo "The base moved or was deleted. Skipping this run." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # The bot only ever proposes README changes; anything else in the diff is a defect.
-          OTHER=$(git status --porcelain --untracked-files=all |
-            awk '$0 !~ /^( M|\?\?) crates\/([^/]+|models\/[^/]+)\/README\.md$/')
-          if [ -n "$OTHER" ]; then
-            echo "::error::expected only modified or new crate READMEs"
-            exit 1
-          fi
-          git add -- 'crates/*/README.md' 'crates/models/*/README.md'
-          TREE=$(git write-tree)
           if [ "$TREE" = "$(git rev-parse "$GITHUB_SHA^{tree}")" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Every crate README on $LABEL is current." >> "$GITHUB_STEP_SUMMARY"
@@ -155,7 +278,7 @@ jobs:
           echo "changed=true" >> "$GITHUB_OUTPUT"
           OLD=$(git ls-remote --refs origin "refs/heads/$BRANCH" | cut -f1)
           if [ -n "$OLD" ]; then
-            git fetch --no-tags origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            git fetch --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
             OLD=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
           fi
           if [ -n "$OLD" ] && [ "$TREE" = "$(git rev-parse "$OLD^{tree}")" ] &&
@@ -172,18 +295,19 @@ jobs:
           export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
           export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
           COMMIT=$(git commit-tree "$TREE" "${PARENTS[@]}" -m "docs: refresh generated crate README sections" -m "Generated by scripts/crate-readme.py from $BASE at $GITHUB_SHA.")
-          git push origin "$COMMIT:refs/heads/$BRANCH"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "$COMMIT:refs/heads/$BRANCH"
           [ "$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)" = "$COMMIT" ]
           echo "head=$COMMIT" >> "$GITHUB_OUTPUT"
           git diff --stat "$GITHUB_SHA" "$COMMIT" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or close the pull request
+        working-directory: ${{ runner.temp }}/publish.git
         if: steps.app.outputs.token != '' && steps.push.outputs.changed != ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GH_REPO: ${{ github.repository }}
           CHANGED: ${{ steps.push.outputs.changed }}
-          PERF: ${{ steps.generate.outputs.perf }}
+          PERF: ${{ needs.generate.outputs.perf }}
           HEAD_SHA: ${{ steps.push.outputs.head }}
         run: |
           set -euo pipefail
