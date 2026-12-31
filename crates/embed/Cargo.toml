@@ -63,15 +63,6 @@ lattice-arch = { version = "0.23.0", path = "../arch", optional = true }
 lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", optional = true }
 lattice-weights = { version = "0.23.0", path = "../weights", optional = true, features = ["f16"] }
 
-# Not `workspace = true`: this workspace's `[workspace.dependencies] tokio` entry sets
-# `features = ["full"]`, and Cargo's workspace-dependency inheritance ADDS a package's
-# `features = [...]` on top of that base list rather than replacing it. `full` pulls in
-# `net` and so `mio`, which does not support wasm32-unknown-unknown, and hands every
-# consumer packages this crate does not use. The library needs `spawn_blocking` and the
-# binaries a current-thread runtime, both in `rt`. Tests, examples and benches take the
-# rest from `[dev-dependencies]`.
-tokio = { version = "1.0", default-features = false, features = ["rt"] }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # JS bindings for the `wasm` feature. Target-gated (this table only applies to
 # wasm32) AND feature-gated (`optional = true`, enabled only by the `wasm`

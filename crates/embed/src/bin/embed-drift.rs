@@ -421,15 +421,8 @@ exit codes:
         ExitCode::SUCCESS
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "no exit code of this tool stands for a missing runtime; 1 to 3 are drift results"
-    )]
     pub(crate) fn main() -> ExitCode {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("Failed building the Runtime")
-            .block_on(run())
+        lattice_embed::service::block_on(run())
     }
 
     async fn run() -> ExitCode {

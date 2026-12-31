@@ -224,15 +224,15 @@ Construction does not load model weights. The first `embed` or `ensure_loaded` r
 this sequence:
 
 1. Check the `OnceLock` for a completed load result.
-2. When absent, clone the shared lock and start the synchronous loader with
-   `tokio::task::spawn_blocking`.
-3. The blocking worker runs `OnceLock::get_or_init`; concurrent callers wait for the same
-   initializer instead of starting independent loads.
+2. When absent, clone the shared lock and start the synchronous loader on a thread of its own.
+   The future waits without blocking the caller's thread and needs no particular async runtime.
+3. That thread runs `OnceLock::get_or_init`; callers that arrive during the load wait for the same
+   thread instead of starting independent loads.
 4. Read the stored success or initialization failure from the lock and proceed or return the
    corresponding `EmbedError`.
 
 The use of `std::sync::OnceLock` is deliberate. A caller may drop its async future while waiting
-for a download or load, but that does not cancel the blocking initializer or clear the result.
+for a download or load, but that does not cancel the initializer or clear the result.
 The model load continues to completion and the service will reuse the stored outcome for its
 remaining lifetime. Conversely, a load failure is also stored in the lock; retrying the same
 service returns that initialization failure rather than silently starting a fresh load.
