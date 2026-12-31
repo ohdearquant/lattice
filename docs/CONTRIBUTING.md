@@ -99,6 +99,19 @@ cargo fmt --all --check && cargo clippy --workspace -- -D warnings
    model, a command, an HTTP route or a benchmark.
 6. Squash fixup commits before requesting review.
 
+### Refresh crate READMEs before merging an integration branch
+
+After the last code change to `integration/<theme>`, check the [README refresh](../.github/workflows/crate-readme.yml).
+Squash its documentation PR from `bot/readme-refresh-integration/<theme>` into that same integration branch before
+opening the final PR to `main`. Keep the whole theme path, including nested slashes. For example, the bot for
+`integration/embedding-0.24` uses `bot/readme-refresh-integration/embedding-0.24`. The main bot already owns the
+ref `bot/readme-refresh`, so Git cannot put another ref underneath it.
+
+Check the base commit and the `perf-baselines` commit in the PR. If there is no App token, open the comparison
+from the run summary. If the READMEs are current there is nothing to squash. For an older integration branch,
+merge the updated `main` into it first. A push uses the workflow on the pushed branch. Run it manually on that
+branch if the latest change missed the path filters.
+
 ### Studio checks on integration branches
 
 [Integration CI](../.github/workflows/integration-ci.yml) runs when a PR targeting `integration/**` opens, updates its head
