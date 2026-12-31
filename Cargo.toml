@@ -191,12 +191,15 @@ missing_safety_doc = "warn"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "allow"
 
-# The test suites of these crates run CPU kernels, tokenization and transport codecs; unoptimized, they dominate
-# Linux test time. Debug assertions and overflow checks stay on.
+# The test suites of these crates run CPU kernels, tokenization, transport codecs and Metal runtime checks;
+# unoptimized, they dominate test time. Debug assertions and overflow checks stay on.
 [profile.dev.package.lattice-compute]
 opt-level = 3
 
 [profile.dev.package.lattice-encoder]
+opt-level = 3
+
+[profile.dev.package.lattice-metal-runtime]
 opt-level = 3
 
 [profile.dev.package.lattice-model-embeddinggemma2]
