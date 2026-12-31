@@ -88,16 +88,16 @@ pub(crate) fn layers<L: Lanes>(
 
     let mut weights = Weights(weights);
     let len = hidden.len();
-    // Bound scores, output projections and activations in whole six-row tiles.
-    let block = if count <= 192 {
-        count
+    // Revisit one head's keys and values more often than the larger projection weights.
+    let [block, projection, feed] = if count <= 192 {
+        [count; 3]
     } else {
-        count.div_ceil(18) * 6
+        [6, 3, 4].map(|passes| count.div_ceil(6 * passes) * 6)
     };
-    let chunk = block * width;
+    let chunk = projection * width;
     let attention = count * head + block * keys + keys * head + block;
     let inner = shape.feed_forward;
-    let mut work = vec![0.0; (len + attention.max(chunk)).max(chunk + block * inner)];
+    let mut work = vec![0.0; (len + attention.max(chunk)).max(feed * (width + inner))];
 
     normalize::<L>(&mut hidden, &work[..len], &mut weights, width, eps);
     for layer in 0..shape.layers {
@@ -129,7 +129,7 @@ pub(crate) fn layers<L: Lanes>(
                 }
             }
             project::<L>(from, matrix, bias, at, &mut context[at..], head);
-            for part in context.chunks_mut(chunk) {
+            for part in context.chunks_mut(block * width) {
                 let scores = &mut scores[..part.len() / width * keys];
                 let queries = rows(&part[at..], width);
                 product::<L>(queries, packed, head, None, scores, keys);
@@ -157,7 +157,7 @@ pub(crate) fn layers<L: Lanes>(
         let (up, first) = (weights.take(size), weights.take(inner));
         let (down, last) = (weights.take(size), weights.take(width));
         let (scale, shift) = (weights.take(width), weights.take(width));
-        for data in hidden.chunks_mut(chunk) {
+        for data in hidden.chunks_mut(feed * width) {
             let (out, wide) = work.split_at_mut(data.len());
             let wide = &mut wide[..data.len() / width * inner];
             product::<L>(rows(data, width), up, width, Some(first), wide, inner);
