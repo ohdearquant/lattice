@@ -107,7 +107,7 @@ opening the final PR to `main`. Keep the whole theme path, including nested slas
 `integration/embedding-0.24` uses `bot/readme-refresh-integration/embedding-0.24`. The main bot already owns the
 ref `bot/readme-refresh`, so Git cannot put another ref underneath it.
 
-The job that holds the write token executes no code from the branch.
+The job that holds the write token checks out nothing from the branch and runs only the steps written in the workflow file. That file is read from the pushed commit, so a change to it on an integration branch is reviewed like a change to it on `main`.
 
 Check the base commit and the `perf-baselines` commit in the PR. If there is no App token, open the comparison
 from the run summary. If the READMEs are current there is nothing to squash. For an older integration branch,
