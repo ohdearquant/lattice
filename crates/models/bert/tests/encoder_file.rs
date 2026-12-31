@@ -255,6 +255,70 @@ fn synthetic_encoder_matches_bert() {
 }
 
 #[test]
+fn strict_encoder_names_the_file_and_accepts_512_tokens() {
+    struct FileHash(Sha256);
+
+    impl lattice_encoder::Sha256 for FileHash {
+        fn update(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+
+        fn finish(self) -> [u8; 32] {
+            self.0.finalize().into()
+        }
+    }
+
+    let dir = synthetic();
+    let path = dir.path().join("toy.lattice");
+    convert::convert(dir.path(), &path, "fixture").unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let digest = |name: &str| Sha256::digest(fs::read(dir.path().join(name)).unwrap()).into();
+    let pin = lattice_encoder::Pin {
+        bytes: bytes.len() as u64,
+        sha256: Sha256::digest(&bytes).into(),
+        weights: digest("model.safetensors"),
+        tokenizer: digest("tokenizer.json"),
+        label: "multilingual-e5-small@fixture mean l2 32 f32 v1",
+        dimension: 32,
+        query_prefix: "query: ",
+        passage_prefix: "passage: ",
+    };
+    let encoder = lattice_encoder::StrictEncoder::open(
+        File::open(&path).unwrap(),
+        pin,
+        lattice_encoder::WordStorage::PrivateFile,
+        FileHash(Sha256::new()),
+    )
+    .unwrap();
+    assert_eq!(
+        encoder.identity().model,
+        format!(
+            "{} lattice-encoder/cpu-v1 mean-f32 l2-ordered-f64-v1 sha256={}",
+            pin.label,
+            lattice_inference_core::hex_lower(&pin.sha256)
+        ),
+        "ENCODER_FILE_ID"
+    );
+
+    // One prefix piece and two marks leave space for 509 words.
+    let text = "hello ".repeat(508) + "hello";
+    let role = Role::Query;
+    assert_eq!(encoder.count(role, &text).unwrap(), 512);
+    let batch = encoder
+        .means(role, &[&text], || false)
+        .expect("ENCODER_512");
+    assert_eq!(batch.rows[0].tokens, 512);
+    assert!(matches!(
+        encoder.means(role, &["hello", &(text + " hello")], || false),
+        Err(lattice_encoder::RequestError::TooLong {
+            index: 1,
+            actual: 513,
+            limit: 512
+        })
+    ));
+}
+
+#[test]
 fn refuses_invalid_revision_and_preserves_existing_output() {
     let source = synthetic();
     let dir = tempfile::tempdir().unwrap();
