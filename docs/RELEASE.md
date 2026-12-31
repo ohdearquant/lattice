@@ -118,6 +118,11 @@ published crates, and must end in `errors=0`. On failure the script names the lo
 missing file by giving the crate its own copy, or by excluding the target from the archive and listing it in
 the script's `LOCAL` table.
 
+The check compiles the packaged tests and does not run them, so `errors=0` does not say that they pass
+outside the repository. Some tests of `lattice-inference`, `lattice-embed`, `lattice-serve`, `lattice-tune`,
+`lattice-model-qwen35` and `lattice-model-ernie45` open another crate's files or the repository's own files
+when they run, and need the checkout.
+
 ## Normal Publish
 
 ```sh

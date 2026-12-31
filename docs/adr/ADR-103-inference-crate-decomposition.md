@@ -250,7 +250,8 @@ moves the configuration parsers only. Recorded:
 4. **Fixtures.** `tests/fixtures/qwen36_config.json` is read only by the moved tests and moves to
    `crates/model-config/tests/fixtures/`. `qwen35_0_8b_config.json` and `gemma4/e2b_config.json` are also read by tests
    that stay in `lattice-inference`, so they stay where they are, and the moved tests read them through a path relative
-   to the workspace, as `lattice-embed`'s tests already read the first of them.
+   to the workspace, as `lattice-embed`'s tests already read the first of them. Amendment 30 withdraws that path: each
+   crate reads its own copy.
 
 ## Amendment 6 (2026-10-25)
 
