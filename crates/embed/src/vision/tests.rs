@@ -601,7 +601,7 @@ fn from_directory_without_checkpoint_reports_actionable_error() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let config_json = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../inference/tests/fixtures/qwen35_0_8b_config.json"
+        "/tests/fixtures/qwen35_0_8b_config.json"
     ));
     std::fs::write(tmp.path().join("config.json"), config_json).expect("write config.json");
     write_tiny_tokenizer_json(tmp.path()).unwrap();

@@ -41,7 +41,9 @@ Pure Rust inference engine. MIT OR Apache-2.0. github.com/ohdearquant/lattice
 - Do not push directly to `main`. All changes go through feature branch → PR →
   review → merge.
 - Internal path dependencies must include a version for crates.io:
-  `lattice-foo = { version = "0.4.2", path = "../foo" }`.
+  `lattice-foo = { version = "0.4.2", path = "../foo" }`. A dev-dependency on a
+  crate that is not published is the exception: give it a path and no version,
+  and Cargo leaves it out of the packaged manifest.
 
 ```rust
 // === BAD — unwrap in library code ===

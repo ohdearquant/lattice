@@ -43,7 +43,8 @@ make publish-dry
 ```
 
 `make publish-dry` validates only the leaf crates. The others need their dependencies published first.
-Run `scripts/package-size-check.sh` before publishing.
+Run `scripts/package-size-check.sh` and, on a Mac,
+`python3 scripts/check-packaged-targets.py /path/outside/the/checkout` before publishing.
 
 ## Publish
 
