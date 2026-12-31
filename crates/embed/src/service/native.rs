@@ -5,11 +5,10 @@
 
 use super::{
     EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity, EmbeddingsWithReport, MAX_TEXT_BYTES,
-    TokenCount, ValidatedTextBatch, VectorSpaceId,
+    ServiceFuture, TokenCount, ValidatedTextBatch, VectorSpaceId,
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
-use async_trait::async_trait;
 use lattice_arch::encoder::Normalization;
 use lattice_model_bert::BertModel;
 use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
@@ -898,53 +897,79 @@ where
     Ok((count, path.to_path_buf()))
 }
 
-#[async_trait]
 impl EmbeddingService for NativeEmbeddingService {
-    async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
-        let texts = ValidatedTextBatch::new(texts)?;
-        self.encode_prevalidated_with_role(texts, model, EmbeddingRole::Generic)
-            .await
+    fn embed<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
+        model: EmbeddingModel,
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let texts = ValidatedTextBatch::new(texts)?;
+            self.encode_prevalidated_with_role(texts, model, EmbeddingRole::Generic)
+                .await
+        })
     }
 
-    async fn embed_with_role(
-        &self,
-        texts: &[String],
+    fn embed_with_role<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
-        let texts = ValidatedTextBatch::new(texts)?;
-        self.encode_prevalidated_with_role(texts, model, role).await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let texts = ValidatedTextBatch::new(texts)?;
+            self.encode_prevalidated_with_role(texts, model, role).await
+        })
     }
 
-    async fn embed_with_role_prevalidated(
-        &self,
-        texts: ValidatedTextBatch<'_>,
+    fn embed_with_role_prevalidated<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: ValidatedTextBatch<'t>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.encode_prevalidated_with_role(texts, model, role).await
+    ) -> ServiceFuture<'f, Vec<Vec<f32>>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move { self.encode_prevalidated_with_role(texts, model, role).await })
     }
 
-    async fn embed_with_identity(
-        &self,
-        texts: &[String],
+    fn embed_with_identity<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithIdentity> {
-        self.embed_with_identity_prevalidated(ValidatedTextBatch::new(texts)?, model, role)
-            .await
+    ) -> ServiceFuture<'f, EmbeddingsWithIdentity>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            self.embed_with_identity_prevalidated(ValidatedTextBatch::new(texts)?, model, role)
+                .await
+        })
     }
 
-    async fn embed_with_identity_prevalidated(
-        &self,
-        texts: ValidatedTextBatch<'_>,
+    fn embed_with_identity_prevalidated<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: ValidatedTextBatch<'t>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithIdentity> {
-        let batch = self.identified_batch(texts, model, role).await?;
-        Ok(EmbeddingsWithIdentity {
-            embeddings: batch.embeddings,
-            identity: batch.identity.into(),
+    ) -> ServiceFuture<'f, EmbeddingsWithIdentity>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let batch = self.identified_batch(texts, model, role).await?;
+            Ok(EmbeddingsWithIdentity {
+                embeddings: batch.embeddings,
+                identity: batch.identity.into(),
+            })
         })
     }
 
@@ -964,35 +989,45 @@ impl EmbeddingService for NativeEmbeddingService {
         false
     }
 
-    async fn count_tokens(
-        &self,
-        texts: &[String],
+    fn count_tokens<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<TokenCount>> {
-        let texts = ValidatedTextBatch::new(texts)?;
-        self.with_prepared(texts, model, role, |loaded, views| {
-            loaded
-                .count_batch(views)
-                .map_err(EmbedError::InferenceFailed)
+    ) -> ServiceFuture<'f, Vec<TokenCount>>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let texts = ValidatedTextBatch::new(texts)?;
+            self.with_prepared(texts, model, role, |loaded, views| {
+                loaded
+                    .count_batch(views)
+                    .map_err(EmbedError::InferenceFailed)
+            })
+            .await
         })
-        .await
     }
 
-    async fn embed_with_report(
-        &self,
-        texts: &[String],
+    fn embed_with_report<'s: 'f, 't: 'f, 'f>(
+        &'s self,
+        texts: &'t [String],
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithReport> {
-        let texts = ValidatedTextBatch::new(texts)?;
-        self.with_prepared(texts, model, role, |loaded, views| {
-            let (embeddings, token_counts) = loaded
-                .encode_batch_with_report(views)
-                .map_err(EmbedError::InferenceFailed)?;
-            Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+    ) -> ServiceFuture<'f, EmbeddingsWithReport>
+    where
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let texts = ValidatedTextBatch::new(texts)?;
+            self.with_prepared(texts, model, role, |loaded, views| {
+                let (embeddings, token_counts) = loaded
+                    .encode_batch_with_report(views)
+                    .map_err(EmbedError::InferenceFailed)?;
+                Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+            })
+            .await
         })
-        .await
     }
 
     fn model_config(&self, model: EmbeddingModel) -> ModelConfig {

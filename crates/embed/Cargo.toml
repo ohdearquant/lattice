@@ -22,8 +22,6 @@ crate-type = ["cdylib", "rlib"]
 features = ["x86-gemm"]
 
 [dependencies]
-async-trait = { workspace = true }
-
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -90,6 +88,7 @@ wasm-bindgen = { version = "=0.2.105", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 lattice-inference = { version = "0.23.0", path = "../inference", default-features = false, features = ["bert", "qwen3", "std", "test-utils", "qwen35"] }
 lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
