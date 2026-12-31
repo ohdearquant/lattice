@@ -209,6 +209,7 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
         Self(sum)
     }
     // For equal lanes the two comparisons below choose +0 as the larger and -0 as the smaller.
+    // They use | and & on purpose: with || and && the x86-64 compiler tests one lane at a time.
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         self.each(other, |a, b| {
