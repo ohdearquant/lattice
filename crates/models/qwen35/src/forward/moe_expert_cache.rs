@@ -102,7 +102,7 @@
 //! side's slots stay unready — before the failure is propagated.
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-use rayon::prelude::*;
+use lattice_inference_core::pool::prelude::*;
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use std::collections::VecDeque;

@@ -337,6 +337,7 @@ fn parallel_scores_match_serial_bits_in_document_order() {
     }
 }
 
+#[cfg(feature = "parallel")]
 #[test]
 fn parallel_batches_bound_the_number_of_active_documents() {
     for width in [1, 2, 4] {

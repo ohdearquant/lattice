@@ -3,7 +3,7 @@ use core::mem::size_of;
 use lattice_compute::attention::flash::{TiledAttentionBuffers, TiledAttentionConfig};
 use lattice_compute::forward::cpu::matmul_bt;
 use lattice_inference_core::InferenceError;
-use rayon::prelude::*;
+use lattice_inference_core::pool::prelude::*;
 use std::sync::{Mutex, PoisonError};
 
 fn checked_float_product(a: usize, b: usize) -> Result<usize, InferenceError> {
@@ -204,7 +204,7 @@ pub(super) fn causal_attention_rows(
                     );
                 }
             };
-            let slot = rayon::current_thread_index()
+            let slot = lattice_inference_core::pool::current_thread_index()
                 .and_then(|thread| workers.slots.get(thread))
                 .and_then(|slot| slot.try_lock().ok());
             match slot {

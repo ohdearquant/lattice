@@ -29,7 +29,7 @@ mod gpu {
 
     fn init_metal() -> Option<MetalState> {
         let device = Device::system_default()?;
-        tracing::info!(
+        lattice_inference_core::info!(
             name = device.name(),
             "Metal GPU initialized for GEMM acceleration"
         );

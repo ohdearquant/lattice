@@ -9,6 +9,10 @@
 //! documented degenerate-input behavior. SIMD is not bit-identical to scalar, so near-tie
 //! ordering is not guaranteed.
 //!
+//! The default features `parallel` and `tracing` turn on the thread pool and log events. Cargo adds
+//! features up, so one dependant that turns one on does so for the whole build; `cargo tree -e
+//! features` shows which.
+//!
 //! See `docs/design.md` for the architecture, service lifecycle, cache identity, and migration
 //! boundaries; use `docs/INDEX.md` to find subsystem references.
 

@@ -163,7 +163,7 @@ impl MetalQwen35State {
         let chunked_requested = self.use_gdn_chunked;
         let chunked_supported = Self::supports_gdn_chunked_prefill(&cfg);
         if chunked_requested && !chunked_supported {
-            tracing::warn!(
+            lattice_inference_core::warn!(
                 "chunked GDN prefill unsupported for this shape (0.8B only); \
                      falling back to serial scan (set LATTICE_GDN_CHUNKED=0 to suppress)"
             );

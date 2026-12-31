@@ -312,7 +312,7 @@ impl ModelInferenceConfig {
                 match serde_json::from_str::<Self>(&text) {
                     Ok(cfg) => cfg,
                     Err(e) => {
-                        tracing::warn!(
+                        lattice_inference_core::warn!(
                             path = %path.display(),
                             error = %e,
                             "failed to parse inference_config.json, using defaults"
@@ -835,7 +835,7 @@ impl LoadedWeights {
                     config.head_dim,
                     config.intermediate_size,
                 )?;
-                tracing::info!(
+                lattice_inference_core::info!(
                     projection_bytes = weights.projection_bytes(),
                     "Qwen3 layer matrices read for the bf16 CPU weight store"
                 );
@@ -1128,7 +1128,7 @@ impl QwenModel {
             // mapping does not stay resident beside the f32 weights.
             LoadedWeights::read(&mut file, &config, store)?
         } else if index_path.exists() {
-            tracing::info!(
+            lattice_inference_core::info!(
                 index = %index_path.display(),
                 "Loading sharded safetensors checkpoint"
             );
@@ -1148,7 +1148,7 @@ impl QwenModel {
         };
 
         let (loaded, cpu_weight_load_report) = loaded;
-        tracing::info!("{cpu_weight_load_report}");
+        lattice_inference_core::info!("{cpu_weight_load_report}");
         let embed_rows = match &loaded {
             LoadedWeights::F32(storage) => storage.assemble_borrowed_weights().embed_tokens.rows(),
             LoadedWeights::Bf16(store) => store.embed_tokens().rows(),
@@ -1163,7 +1163,7 @@ impl QwenModel {
         let metal = if !allow_metal {
             None
         } else if lattice_model_io::env_switch_enabled("LATTICE_NO_GPU") {
-            tracing::info!("Metal GPU disabled by LATTICE_NO_GPU env var");
+            lattice_inference_core::info!("Metal GPU disabled by LATTICE_NO_GPU env var");
             None
         } else if let LoadedWeights::F32(storage) = &loaded {
             // SAFETY: the pass binds `storage`'s projection memory in place. The box
@@ -1172,14 +1172,14 @@ impl QwenModel {
             match unsafe { MetalForwardPass::with_owned_weights(&config, storage, gpu_max_seq_len) }
             {
                 Ok(m) => {
-                    tracing::info!(
+                    lattice_inference_core::info!(
                         max_seq_len = gpu_max_seq_len,
                         "Metal GPU forward pass enabled"
                     );
                     Some(Mutex::new(m))
                 }
                 Err(e) => {
-                    tracing::debug!("Metal GPU not available, using CPU: {e}");
+                    lattice_inference_core::debug!("Metal GPU not available, using CPU: {e}");
                     None
                 }
             }
@@ -1848,7 +1848,7 @@ impl QwenModel {
                     match metal.forward(&hidden_input, seq_len) {
                         Ok(output) => return (output, QwenEmbeddingBackend::Metal),
                         Err(e) => {
-                            tracing::warn!(
+                            lattice_inference_core::warn!(
                                 "Metal forward failed (seq_len={seq_len}), falling back to CPU: {e}"
                             );
                         }
@@ -1892,7 +1892,7 @@ impl QwenModel {
                         .collect();
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    lattice_inference_core::warn!(
                         "Metal packed forward failed ({} tokens), falling back to CPU: {e}",
                         input_ids.len()
                     );

@@ -39,6 +39,7 @@ cargo test -p lattice-model-bert --examples
 cargo clippy -p lattice-tokenizer --all-targets -- -D warnings
 cargo clippy -p lattice-embed -- -D warnings
 cargo test -p lattice-tokenizer
+./scripts/check-embed-minimal.sh
 if [ "$(uname -sm)" = "Linux x86_64" ]; then
     ./scripts/check-encoder-fma.sh
 fi

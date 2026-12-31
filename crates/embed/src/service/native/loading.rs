@@ -118,7 +118,7 @@ impl Wake for Unpark {
 }
 
 /// Runs a future to its end on this thread. For the command-line tools of this crate, which have
-/// no async runtime.
+/// no async runtime. Not part of the public API.
 #[doc(hidden)]
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
@@ -187,6 +187,33 @@ mod tests {
         assert!(lock(&state).waiting.is_empty());
         release.send(()).unwrap();
         ended.recv().unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_load_wakes_the_last_waker_of_each_waiter() {
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let wakers: Vec<_> = (0..3)
+            .map(|_| Arc::new(Count(AtomicUsize::new(0))))
+            .collect();
+        let mut waiter = Attempt::default();
+        let mut other = waiter.clone();
+        let poll = |attempt: &mut Attempt, index: usize| {
+            let waker = Waker::from(wakers[index].clone());
+            Pin::new(attempt).poll(&mut Context::from_waker(&waker))
+        };
+        assert!(poll(&mut waiter, 0).is_pending());
+        assert!(poll(&mut waiter, 1).is_pending());
+        assert!(poll(&mut other, 2).is_pending());
+        waiter.clone().finish(Ok(()));
+        let woken: Vec<_> = wakers.iter().map(|waker| waker.0.load(SeqCst)).collect();
+        assert_eq!(woken, [0, 1, 1]);
+        assert_eq!(poll(&mut waiter, 1), Poll::Ready(Ok(())));
+        assert_eq!(poll(&mut other, 2), Poll::Ready(Ok(())));
     }
 
     #[test]

@@ -21,7 +21,7 @@ test-utils = ["lattice-inference/test-utils"]
 bench-internals = ["lattice-inference/bench-internals"]
 
 [dependencies]
-lattice-inference-core.workspace = true
+lattice-inference-core = { workspace = true, features = ["parallel", "tracing"] }
 lattice-arch.workspace = true
 lattice-lora.workspace = true
 # Exact version: `serving-support` is an unsupported interface that changes
@@ -29,8 +29,8 @@ lattice-lora.workspace = true
 lattice-inference = { version = "=0.23.0", path = "../inference", default-features = false, features = ["bert", "qwen3", "gemma4", "ernie45", "paddleocr-vl", "std", "serving-support", "image", "qwen35"] }
 lattice-model-io = { version = "0.23.0", path = "../model-io", default-features = false }
 lattice-model-inkling2 = { version = "0.23.0", path = "../models/inkling2" }
-lattice-model-qwen35 = { version = "0.23.0", path = "../models/qwen35" }
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", features = ["declared-patterns"] }
+lattice-model-qwen35 = { version = "0.23.0", path = "../models/qwen35", default-features = false }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", default-features = false, features = ["declared-patterns"] }
 lattice-weights = { version = "0.23.0", path = "../weights" }
 lattice-fann = { version = "0.23.0", path = "../fann", optional = true }
 serde.workspace = true

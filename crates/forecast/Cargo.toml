@@ -11,7 +11,7 @@ keywords = ["forecasting", "time-series", "inference", "lattice"]
 categories = ["science", "algorithms"]
 
 [dependencies]
-lattice-compute.workspace = true
+lattice-compute = { workspace = true, features = ["parallel"] }
 lattice-inference-core.workspace = true
 lattice-weights.workspace = true
 serde.workspace = true

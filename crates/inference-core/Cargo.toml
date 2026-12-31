@@ -15,9 +15,18 @@ all-features = true
 
 [features]
 default = []
+# Log events, for this crate and every Lattice crate built on it. Without it they compile to nothing.
+tracing = ["dep:tracing"]
+# Rayon's shared thread pool, for every Lattice crate built on this one. Without it their work runs on the calling thread.
+parallel = ["dep:rayon"]
 
-# Reference for the values of `fx`.
+[dependencies]
+rayon = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
 [dev-dependencies]
+rayon.workspace = true
+# Reference for the values of `fx`.
 rustc-hash.workspace = true
 
 [lints]

@@ -127,10 +127,13 @@ What changes:
 - Callers that arrive during a load wait for the thread that is running. Before, each of them took a
   blocking-pool thread and waited in `get_or_init`.
 - A Tokio runtime that shuts down no longer waits for a load in progress. The thread ends with the load
-  or with the process.
+  or with the process: a load that is still running when the process exits is cut. A program that must
+  not exit during a load awaits `ensure_loaded()` first.
 - If the load panics, the callers waiting for it get `EmbedError::ModelInitialization` with the panic
   message, and the next call starts a new load. This was so before, with other wording.
 - If the system gives no thread, the caller gets `EmbedError::ModelInitialization`.
+- `lattice_embed::service::block_on` is hidden and exists for the two command-line programs of the
+  crate. It is not part of the public API.
 
 ## Consequences
 

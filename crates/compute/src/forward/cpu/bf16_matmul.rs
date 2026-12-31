@@ -101,7 +101,7 @@ fn dot_bf16(a: &[f32], b: &[u16]) -> f32 {
 /// `C = A @ B^T` for a few rows of `A`, one dot product per output, without a widened copy
 /// of `B`. `a` is exactly `m * k` long and `c` at least `m * n`.
 fn matmul_bt_bf16_dot(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize) {
-    use rayon::prelude::*;
+    use lattice_inference_core::pool::prelude::*;
 
     let b = &b[..n * k];
     if m == 1 {
@@ -153,7 +153,7 @@ fn dot_columns(a: &[f32], b: &[u16], mut out: [&mut [f32]; FUSED_MAX_M], k: usiz
         let tail = out
             .each_mut()
             .map(|row| row.split_off_mut(mid..).unwrap_or_default());
-        rayon::join(
+        lattice_inference_core::pool::join(
             || dot_columns(a, left, out, k),
             || dot_columns(a, right, tail, k),
         );

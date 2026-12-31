@@ -1601,7 +1601,6 @@ dependencies = [
  "simsimd",
  "tempfile",
  "tokio",
- "tracing",
  "wasm-bindgen",
 ]
 
@@ -1649,7 +1648,6 @@ dependencies = [
  "lattice-tokenizer",
  "proptest",
  "serde_json",
- "tracing",
 ]
 
 [[package]]
@@ -1697,7 +1695,9 @@ dependencies = [
 name = "lattice-inference-core"
 version = "0.23.0"
 dependencies = [
+ "rayon",
  "rustc-hash 2.1.3",
+ "tracing",
 ]
 
 [[package]]
@@ -1745,7 +1745,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -1827,7 +1826,6 @@ dependencies = [
  "libc",
  "sha2",
  "tempfile",
- "tracing",
  "ureq",
 ]
 
@@ -1877,7 +1875,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tracing",
  "wgpu 24.0.5",
 ]
 
@@ -1904,7 +1901,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -2017,7 +2013,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tracing",
  "unicode-normalization-alignments",
  "unicode-segmentation",
  "unicode_categories",

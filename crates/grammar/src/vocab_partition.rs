@@ -116,7 +116,7 @@ impl VocabPartition {
         let num_states = grammar_states.len();
 
         if num_states > MAX_GRAMMAR_STATES {
-            tracing::warn!(
+            lattice_inference_core::warn!(
                 "grammar has {} states (max {}); first {} will be precomputed",
                 num_states,
                 MAX_GRAMMAR_STATES,

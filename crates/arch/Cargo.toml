@@ -24,7 +24,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", default-features = false }
 tempfile = { workspace = true }
 
 [lints]

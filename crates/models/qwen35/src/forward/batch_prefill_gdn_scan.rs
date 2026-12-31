@@ -13,7 +13,7 @@ use crate::attention::gdn::{
     GatedDeltaNetState, GatedDeltaNetWeightsView, gated_rms_norm, l2_normalize_vec,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
-use rayon::prelude::*;
+use lattice_inference_core::pool::prelude::*;
 
 #[cfg(any(test, feature = "gdn-state-observer"))]
 use super::apply_causal_conv1d_prefill;

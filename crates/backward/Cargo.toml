@@ -17,7 +17,7 @@ test-utils = []
 
 [dependencies]
 lattice-arch.workspace = true
-lattice-compute.workspace = true
+lattice-compute = { workspace = true, features = ["parallel"] }
 
 [dev-dependencies]
 lattice-compute = { workspace = true, features = ["test-utils"] }

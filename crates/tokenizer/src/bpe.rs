@@ -11,10 +11,10 @@ use crate::common::{
     push_eos_preserving_limit, vocab_txt_to_map,
 };
 use lattice_inference_core::InferenceError;
+use lattice_inference_core::warn;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tracing::warn;
 
 #[cfg(feature = "declared-patterns")]
 mod declared_split;

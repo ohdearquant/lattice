@@ -27,13 +27,13 @@ f16 = ["lattice-model-qwen35?/f16"]
 qwen35 = ["dep:lattice-model-qwen35", "dep:lattice-quant", "dep:lattice-compute"]
 
 [dependencies]
-lattice-inference-core.workspace = true
+lattice-inference-core = { workspace = true, features = ["parallel", "tracing"] }
 lattice-lora.workspace = true
-lattice-compute = { version = "0.23.0", path = "../compute", optional = true }
+lattice-compute = { version = "0.23.0", path = "../compute", default-features = false, optional = true }
 lattice-fann = { workspace = true, optional = true }
 lattice-model-qwen35 = { workspace = true, optional = true }
 lattice-quant = { workspace = true, optional = true }
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", default-features = false }
 lattice-weights = { version = "0.23.0", path = "../weights" }
 serde.workspace = true
 serde_json.workspace = true
