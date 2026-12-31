@@ -1,6 +1,6 @@
 use crate::file::widen;
 use crate::forward::{Shape, layers};
-use crate::kernels::{Output, PANEL, Rows, gelu, product, weigh};
+use crate::kernels::{Output, PANEL, Rows, gelu, product, weigh, weigh_turned};
 use crate::lanes::{Lanes, Plain, forward};
 use crate::write::{Dense, Layer, Parts, narrow, write};
 use crate::{Encoder, Error, MAX_PIECES, Role, Tokenizer};
@@ -805,12 +805,46 @@ fn the_score_max_keeps_each_lane_of_the_serial_scan() {
 }
 
 #[test]
+fn softmax_of_turned_rows_gives_the_same_bits() {
+    let mut noise = Noise(3);
+    for columns in [1, 2, 3, 4, 5, 7, 8, 16, 33, 100] {
+        for rows in 1..=PANEL {
+            let mut group = vec![0.0; columns * PANEL];
+            let mut expected = Vec::new();
+            let mut sums = [0.0; PANEL];
+            for row in 0..rows {
+                let mut scores: Vec<f32> = noise.values(columns).iter().map(|x| x * 40.0).collect();
+                for (block, x) in group.chunks_exact_mut(PANEL).zip(&scores) {
+                    block[row] = *x;
+                }
+                let sum = weigh::<Fast>(&mut scores, 0.5);
+                expected.push((scores, sum));
+            }
+            weigh_turned::<Fast>(&mut group, rows, 0.5, &mut sums);
+            for (row, (weights, sum)) in expected.iter().enumerate() {
+                let got: Vec<f32> = group.iter().skip(row).step_by(PANEL).copied().collect();
+                assert_eq!(bits(&got), bits(weights), "row {row} of {rows}, {columns}");
+                assert_eq!(
+                    sums[row].to_bits(),
+                    sum.to_bits(),
+                    "row {row} of {rows}, {columns}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn softmax_and_gelu_are_close_to_their_definitions() {
     let mut noise = Noise(2);
-    for count in [1, 3, 4, 17] {
+    let mut observed = Vec::new();
+    for count in [1, 3, 4, 12, 15, 16, 17, 26, 31, 32, 33, 100, 511, 512] {
         let scores: Vec<f32> = noise.values(count).iter().map(|x| x * 40.0).collect();
         let mut weights = scores.clone();
-        let sum = f64::from(weigh::<Fast>(&mut weights, 0.5));
+        let sum = weigh::<Fast>(&mut weights, 0.5);
+        observed.extend(bits(&weights));
+        observed.push(sum.to_bits());
+        let sum = f64::from(sum);
         let max = scores.iter().copied().fold(f32::MIN, f32::max);
         let exact = scores.iter().map(|x| (f64::from(x - max) * 0.5).exp());
         let total: f64 = exact.clone().sum();
@@ -818,9 +852,11 @@ fn softmax_and_gelu_are_close_to_their_definitions() {
             assert!((f64::from(*x) / sum - exact / total).abs() < 1e-6);
         }
     }
-    let inputs: Vec<f32> = noise.values(4096).iter().map(|x| x * 12.0).collect();
+    let inputs: Vec<f32> = noise.values(4108).iter().map(|x| x * 12.0).collect();
     let mut outputs = inputs.clone();
     gelu::<Fast>(&mut outputs);
+    observed.extend(bits(&outputs));
+    assert_eq!(digest(observed), 0x52f1_90f6_3f07_8241);
     for (x, y) in inputs.iter().zip(outputs) {
         let x = f64::from(*x);
         let exact = x * normal_below(x);
@@ -946,7 +982,7 @@ fn both_kinds_of_lanes_give_the_same_bits() {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn the_matrix_unit_gives_the_bits_of_the_lanes() {
-    use crate::lanes::{Neon, matrix};
+    use crate::lanes::{Layout, Neon, matrix};
 
     if !matrix::present() {
         eprintln!("skipped: this processor has no matrix unit");
@@ -1002,6 +1038,33 @@ fn the_matrix_unit_gives_the_bits_of_the_lanes() {
                         "{count} rows, {inner} terms, {columns} columns, start {}",
                         start.is_some()
                     );
+                    let (mut panels, layout) = (vec![9.0; count * columns], Layout::Panels);
+                    matrix::multiply(&room, &b, inner, start, &mut panels, layout, count);
+                    for (i, row) in lanes.chunks(out_stride).enumerate() {
+                        for (panel, row) in
+                            panels.chunks(count * PANEL).zip(row.chunks_exact(PANEL))
+                        {
+                            let got = &panel[i * PANEL..][..PANEL];
+                            assert!(
+                                got.iter().map(bits).eq(row.iter().map(bits)),
+                                "row {i} of {count}, {inner} terms, {columns} columns in panels"
+                            );
+                        }
+                    }
+                    for columns in columns - 5..=columns {
+                        let group = columns * PANEL;
+                        let mut turned = vec![9.0; count.div_ceil(PANEL) * group];
+                        let layout = Layout::Turned;
+                        matrix::multiply(&room, &b, inner, start, &mut turned, layout, columns);
+                        for (i, row) in lanes.chunks(out_stride).enumerate() {
+                            let from = i / PANEL * group + i % PANEL;
+                            let got = turned[from..].iter().step_by(PANEL);
+                            assert!(
+                                got.zip(&row[..columns]).all(|(x, y)| bits(x) == bits(y)),
+                                "row {i} of {count}, {inner} terms, {columns} columns turned"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1017,6 +1080,7 @@ fn both_paths_of_a_processor_with_a_matrix_unit_agree() {
         eprintln!("skipped: this processor has no matrix unit");
         return;
     }
+    assert!(matrix::free());
     // From 193 pieces on, the two paths divide a text into other blocks.
     let narrow = Shape {
         width: 48,
@@ -1025,7 +1089,7 @@ fn both_paths_of_a_processor_with_a_matrix_unit_agree() {
         ..SHAPE
     };
     for shape in [SHAPE, narrow] {
-        for count in [1, 9, 16, 17, 33, 192, 193, 300, 512] {
+        for count in [1, 9, 12, 16, 17, 26, 33, 100, 192, 193, 300, 512] {
             let mut noise = Noise(count as u32);
             let hidden = noise.values(count * shape.width);
             let weights = noise.values(shape.weights());

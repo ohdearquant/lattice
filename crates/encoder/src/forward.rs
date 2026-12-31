@@ -1,7 +1,9 @@
 //! The layers of the encoder, for one text.
 
-use crate::kernels::{Output, PANEL, Rows, add_and_normalize, gelu, pool, product, weigh};
-use crate::lanes::Lanes;
+use crate::kernels::{
+    Output, PANEL, Rows, add_and_normalize, gelu, pool, product, weigh, weigh_turned,
+};
+use crate::lanes::{Lanes, Layout};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {
@@ -55,7 +57,7 @@ fn project<L: Lanes>(
     let panels = &matrix[at * width..][..head * width];
     let bias = Some(&bias[at..]);
     if L::MATRIX {
-        return L::multiply(turned, panels, width, bias, out, width);
+        return L::multiply(turned, panels, width, bias, out, Layout::Rows, width);
     }
     product::<L>(from, panels, width, bias, out, width, &mut []);
 }
@@ -102,14 +104,19 @@ pub(crate) fn layers<L: Lanes>(
         [6, 3, 4].map(|passes| count.div_ceil(step * passes) * step)
     };
     let chunk = projection * width;
-    let attention = count * head + block * keys + keys * head + block;
+    // A matrix unit writes scores and sums for whole groups of [`PANEL`] rows.
+    let queries = if L::MATRIX {
+        block.next_multiple_of(PANEL)
+    } else {
+        block
+    };
+    let attention = count * head + queries * keys + keys * head + queries;
     let inner = shape.feed_forward;
     let mut work = vec![0.0; (len + attention.max(chunk)).max(feed * (width + inner))];
     let mut room = Vec::new();
     if L::MATRIX {
-        let [block, feed] = [block, feed].map(|rows| rows.next_multiple_of(PANEL));
-        let feed = feed * inner.max(width);
-        room.resize((keys * width + block * count.max(head)).max(feed), 0.0);
+        let feed = feed.next_multiple_of(PANEL) * inner.max(width);
+        room.resize((keys * width + queries * head).max(feed), 0.0);
     }
     let turned = if L::MATRIX { keys * width } else { 0 };
 
@@ -120,7 +127,7 @@ pub(crate) fn layers<L: Lanes>(
         }
         let (context, buffer) = work.split_at_mut(len);
         let (values, rest) = buffer.split_at_mut(count * head);
-        let (scores, extra) = rest.split_at_mut(block * keys);
+        let (scores, extra) = rest.split_at_mut(queries * keys);
         let (packed, sums) = extra.split_at_mut(keys * head);
         let (matrix, bias) = (weights.take(3 * width * width), weights.take(3 * width));
         // A head's output columns can hold K and V until packed, then Q until its scores are ready.
@@ -128,48 +135,78 @@ pub(crate) fn layers<L: Lanes>(
         let (turned, spare) = room.split_at_mut(turned);
         L::turn(from, count, width, turned);
         for at in (0..width).step_by(head) {
-            project::<L>(
-                from,
-                turned,
-                matrix,
-                bias,
-                width + at,
-                &mut context[at..],
-                head,
-            );
-            for (i, key) in context.chunks_exact(width).enumerate() {
-                let panel = &mut packed[i / PANEL * PANEL * head..][..PANEL * head];
-                for (lanes, x) in panel.chunks_exact_mut(PANEL).zip(&key[at..]) {
-                    lanes[i % PANEL] = *x;
+            if L::MATRIX {
+                let project = |first: usize, out: &mut [f32], layout, size| {
+                    let columns = &matrix[first * width..][..head * width];
+                    L::multiply(
+                        turned,
+                        columns,
+                        width,
+                        Some(&bias[first..]),
+                        out,
+                        layout,
+                        size,
+                    );
+                };
+                project(width + at, packed, Layout::Turned, head);
+                project(2 * width + at, values, Layout::Panels, count);
+            } else {
+                project::<L>(
+                    from,
+                    turned,
+                    matrix,
+                    bias,
+                    width + at,
+                    &mut context[at..],
+                    head,
+                );
+                for (i, key) in context.chunks_exact(width).enumerate() {
+                    let panel = &mut packed[i / PANEL * PANEL * head..][..PANEL * head];
+                    for (lanes, x) in panel.chunks_exact_mut(PANEL).zip(&key[at..]) {
+                        lanes[i % PANEL] = *x;
+                    }
                 }
-            }
-            project::<L>(
-                from,
-                turned,
-                matrix,
-                bias,
-                2 * width + at,
-                &mut context[at..],
-                head,
-            );
-            for (i, value) in context.chunks_exact(width).enumerate() {
-                for (panel, x) in values
-                    .chunks_exact_mut(PANEL * count)
-                    .zip(value[at..].chunks_exact(PANEL))
-                {
-                    panel[i * PANEL..][..PANEL].copy_from_slice(x);
+                project::<L>(
+                    from,
+                    turned,
+                    matrix,
+                    bias,
+                    2 * width + at,
+                    &mut context[at..],
+                    head,
+                );
+                for (i, value) in context.chunks_exact(width).enumerate() {
+                    for (panel, x) in values
+                        .chunks_exact_mut(PANEL * count)
+                        .zip(value[at..].chunks_exact(PANEL))
+                    {
+                        panel[i * PANEL..][..PANEL].copy_from_slice(x);
+                    }
                 }
             }
             project::<L>(from, turned, matrix, bias, at, &mut context[at..], head);
             for part in context.chunks_mut(block * width) {
-                let scores = &mut scores[..part.len() / width * keys];
                 let queries = rows(&part[at..], width);
-                product::<L>(queries, packed, head, None, scores, keys, spare);
-                for (row, sum) in scores.chunks_exact_mut(keys).zip(sums.iter_mut()) {
-                    *sum = weigh::<L>(&mut row[..count], scale);
+                let part_rows = part.len() / width;
+                if L::MATRIX {
+                    let scores = &mut scores[..part_rows.next_multiple_of(PANEL) * count];
+                    L::turn(queries, part_rows, head, spare);
+                    L::multiply(spare, packed, head, None, scores, Layout::Turned, count);
+                    let groups = scores.chunks_exact_mut(count * PANEL);
+                    for (i, (group, sums)) in groups.zip(sums.as_chunks_mut().0).enumerate() {
+                        weigh_turned::<L>(group, part_rows - i * PANEL, scale, sums);
+                    }
+                    let to = &mut part[at..];
+                    L::multiply(scores, values, count, None, to, Layout::Rows, width);
+                } else {
+                    let scores = &mut scores[..part_rows * keys];
+                    product::<L>(queries, packed, head, None, scores, keys, spare);
+                    for (row, sum) in scores.chunks_exact_mut(keys).zip(sums.iter_mut()) {
+                        *sum = weigh::<L>(&mut row[..count], scale);
+                    }
+                    let factors = rows(scores, keys);
+                    product::<L>(factors, values, count, None, &mut part[at..], width, spare);
                 }
-                let factors = rows(scores, keys);
-                product::<L>(factors, values, count, None, &mut part[at..], width, spare);
                 for (row, sum) in part.chunks_exact_mut(width).zip(sums.iter()) {
                     for x in &mut row[at..at + head] {
                         *x /= sum;

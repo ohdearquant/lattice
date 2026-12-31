@@ -79,7 +79,7 @@ Apple processors from the M4 on have a matrix unit (SME2) that adds 256 products
 single rounding. On macOS the crate gives it the matrix products, in the order of the lanes, so the bits stay the same.
 Everything else runs on the lanes. The crate asks for the unit at each text. It takes the lanes for all of a text when
 the vectors of the unit do not hold 16 values, or when the calling thread has work of its own in the unit. The memory of
-a call grows by the rows that the unit reads as columns, about 1 MB for 512 pieces.
+a call grows by the rows that the unit reads as columns, about 0.8 MB for 512 pieces.
 
 The exponential and the GELU are computed in the crate, because the mathematical library of a system may
 round in its own way. The name of the vector space (D9) therefore names no processor.
