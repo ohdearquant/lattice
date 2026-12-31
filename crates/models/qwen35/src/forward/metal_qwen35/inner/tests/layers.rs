@@ -204,7 +204,9 @@ fn engine_format_first_weight(format: QuantFormat, block: &[f32]) -> f32 {
     match format {
         QuantFormat::Q8_0 => {
             let packed = quantize_row_q8_0(block).expect("finite fixture block");
-            let scale = half::f16::from_bits(u16::from_ne_bytes([packed[0], packed[1]])).to_f32();
+            let scale =
+                lattice_weights::f16_weights::F16(u16::from_ne_bytes([packed[0], packed[1]]))
+                    .to_f32();
             f32::from(packed[2] as i8) * scale
         }
         QuantFormat::Q4_0 => {

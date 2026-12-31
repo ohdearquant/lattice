@@ -1249,7 +1249,7 @@ fn flat_config_with_only_num_hidden_layers_refuses() {
 fn qwen35_0_8b_fixture_keeps_nested_rope_values() {
     let json = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../inference/tests/fixtures/qwen35_0_8b_config.json"
+        "/tests/fixtures/qwen35_0_8b_config.json"
     ));
     let cfg = Qwen35Config::from_config_json_str(json).expect("fixture parses");
     assert_eq!(cfg.rope_theta, 10_000_000.0);
@@ -1420,7 +1420,7 @@ fn test_qwen35_0_8b_config_json_fixture_parses() {
     // from_config_json handles the 0.8B checkpoint, not just my transcription.
     let json = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../inference/tests/fixtures/qwen35_0_8b_config.json"
+        "/tests/fixtures/qwen35_0_8b_config.json"
     ));
     let cfg = Qwen35Config::from_config_json_str(json).expect("Qwen3.5-0.8B config.json parses");
 
@@ -1950,7 +1950,7 @@ fn from_model_dir_loads_a_real_config_json() {
     let tmp = tempfile::tempdir().unwrap();
     let json = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../inference/tests/fixtures/qwen35_0_8b_config.json"
+        "/tests/fixtures/qwen35_0_8b_config.json"
     ));
     std::fs::write(tmp.path().join("config.json"), json).unwrap();
 
@@ -2189,7 +2189,7 @@ fn configs_of_other_families_are_refused_by_their_model_type() {
     ));
     let gemma = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../inference/tests/fixtures/gemma4/e2b_config.json"
+        "/tests/fixtures/gemma4/e2b_config.json"
     ));
     for (json, found) in [(inkling, "inkling2_loop"), (gemma, "gemma4")] {
         let err = model_type_refusal(json);

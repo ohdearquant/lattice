@@ -12,9 +12,12 @@ set -e
 # that fails partway therefore leaves an unrepublishable partial release, so
 # this script dry-runs the WHOLE release first and only starts real publishes
 # once every package packs and every gate (native prepublishOnly test) passes.
-# A mid-flight network failure during the real pass still requires a manual
-# version bump -- npm has no atomic multi-package publish -- but every
-# deterministic failure is caught before the first upload.
+# npm has no atomic multi-package publish, so a network or registry failure
+# during the real pass can still stop it partway. Run the script again to
+# finish: a package npm already has at this version is left as it is when it
+# was published from the same source (published_from_same_source below), and
+# the rest is published. A package from any other source stops the release,
+# and then the version has to be bumped.
 #
 # Provenance: each package's publishConfig sets access=public. Sigstore
 # provenance requires an OIDC-capable publish environment (e.g. GitHub Actions
@@ -336,14 +339,25 @@ platform_matrix_guard() {
     done
 }
 
+# Take the platform packages out of $NATIVE_DIR/node_modules. Once npm has them
+# at this version, `npm ci` installs the one for this machine, and Node looks
+# there before NODE_PATH. The main package's test would then load the copy from
+# the registry and not the binary this release built, which guard-artifacts.mjs
+# refuses. `npm ci` puts them back. Reads EXPECTED_PLATFORMS as a global.
+remove_installed_platform_packages() {
+    for platform in $EXPECTED_PLATFORMS; do
+        rm -rf "$NATIVE_DIR/node_modules/@khive-ai/lattice-embed-$platform"
+    done
+}
+
 # Build a temporary NODE_PATH root so the native main package's own
 # prepublishOnly test can load its platform binary during `npm publish` in
 # the release job. binding.js loads either a .node file next to itself or the
 # platform package @khive-ai/lattice-embed-<suffix>. In the release job
 # neither resolves: the binaries live under $NATIVE_DIR/npm/<platform>/, and
-# the platform packages are not installed into any node_modules (at the
-# dry-run stage they are not published yet, and a publish never installs
-# them locally). The observed failure was:
+# no node_modules holds the platform packages (on a first run they are not
+# published yet, and remove_installed_platform_packages takes out the ones a
+# later run installed). The observed failure was:
 #   FL_EMBED_NATIVE_LOAD_FAILED ... Cannot find module '@khive-ai/lattice-embed-linux-x64-gnu'.
 #
 # The root holds one symlink per platform directory,
@@ -387,10 +401,56 @@ build_native_node_path() {
     fi
 }
 
-# Guard: verify none of the packages we're about to publish already exist on
-# npm. name@version tuples are immutable, so a collision discovered
-# mid-publish (after some platform packages already went out) is unrecoverable
-# without a version bump. Fail closed here instead.
+# Package directories (no trailing slash, each followed by a space) that
+# check_version_available found on npm from the same source as this checkout.
+# They are neither dry-run nor published again.
+ALREADY_PUBLISHED=""
+
+is_already_published() {  # $1=pkgdir
+    case " $ALREADY_PUBLISHED" in
+        *" ${1%/} "*) return 0 ;;
+    esac
+    return 1
+}
+
+# git on the release checkout, as a function so that tests can replace it.
+release_git() {
+    git -C "$ROOT" "$@"
+}
+
+# Probe: succeed only if the package version npm already has was published by a
+# release run from the same source as this checkout. npm records the commit in
+# gitHead, and the provenance statement shows that a workflow run published the
+# package rather than somebody's working copy. The release job checks out one
+# commit, so the published commit is fetched if it is absent. Nothing may differ
+# between the two commits except docs/ and this script with its self-test, which
+# do not enter any package: a fix to the release procedure must not force a new
+# version. A missing field or a failed command counts as a different source.
+published_from_same_source() {  # $1=name@version
+    published_meta=$(npm view "$1" --json 2>/dev/null) || return 1
+    published_commit=$(printf '%s' "$published_meta" | node -e '
+        let input = ""
+        process.stdin.on("data", c => input += c)
+        process.stdin.on("end", () => {
+            let meta = JSON.parse(input)
+            if (Array.isArray(meta) && meta.length === 1) meta = meta[0]
+            const provenance = meta.dist?.attestations?.provenance?.predicateType || ""
+            const commit = meta.gitHead || ""
+            const valid = provenance.startsWith("https://slsa.dev/provenance/") && /^[0-9a-f]{40}$/.test(commit)
+            process.stdout.write(valid ? commit : "")
+        })
+    ' 2>/dev/null) || return 1
+    [ -n "$published_commit" ] || return 1
+    release_git cat-file -e "$published_commit^{commit}" 2>/dev/null ||
+        release_git fetch --quiet --depth=1 origin "$published_commit" 2>/dev/null || return 1
+    release_git diff --quiet "$published_commit" HEAD -- . ':(exclude)docs' \
+        ':(exclude)scripts/publish-npm.sh' ':(exclude)scripts/publish-npm-preflight-selftest.sh'
+}
+
+# Guard: a package we're about to publish must not exist on npm at this
+# version, unless an earlier run of the same release put it there from the same
+# source. name@version tuples are immutable, so any other collision needs a
+# version bump. Fail closed here, before the first upload.
 check_version_available() {
     pkgdir="$1"
     name=$(node -p "require('$pkgdir/package.json').name")
@@ -401,7 +461,13 @@ check_version_available() {
     # under set -e, so the failure has to land inside an `if` condition
     # instead, where errexit does not apply.
     if view_out=$(npm view "$name@$version" version --json 2>/dev/null); then
+        if published_from_same_source "$name@$version"; then
+            ALREADY_PUBLISHED="$ALREADY_PUBLISHED${pkgdir%/} "
+            echo "npm already has $name@$version from the same source; it will not be published again."
+            return 0
+        fi
         echo "ERROR: $name@$version is already published on npm and cannot be republished." >&2
+        echo "       It was not shown to come from the same source as this checkout." >&2
         echo "       npm name@version tuples are immutable. Bump the version in" >&2
         echo "       $pkgdir/package.json (and every sibling package that must move in" >&2
         echo "       lockstep) before publishing -- this is a coordinated release decision," >&2
@@ -445,12 +511,14 @@ check_version_available() {
 # readable on the registry would leave installers on that platform without
 # their binary. A platform publish that exits zero is not that evidence; the
 # registry answering with the version is. Each package is read up to
-# PLATFORM_READBACK_ATTEMPTS times, PLATFORM_READBACK_WAIT seconds apart, to
-# allow for indexing; a package still unreadable after the last attempt stops
-# the script before the main package or the wasm package is published.
+# PLATFORM_READBACK_ATTEMPTS times, PLATFORM_READBACK_WAIT seconds apart. The
+# defaults allow ten minutes, because the registry can go on serving the answer
+# it gave before the publish for about five. A package still unreadable after
+# the last attempt stops the script before the main package or the wasm package
+# is published; running the release again then continues from there.
 # Reads PLATFORM_DIRS as a global, like run_version_checks below.
 platform_registry_readback() {
-    readback_attempts="${PLATFORM_READBACK_ATTEMPTS:-10}"
+    readback_attempts="${PLATFORM_READBACK_ATTEMPTS:-40}"
     readback_wait="${PLATFORM_READBACK_WAIT:-15}"
     for pkgdir in $PLATFORM_DIRS; do
         name=$(node -p "require('$pkgdir/package.json').name")
@@ -558,11 +626,18 @@ dryrun_publish_checked() {  # $1=pkgdir $2=NODE_PATH value, or "-" for the ambie
 full_dryrun_guard() {
     native_node_path="${1:-}"
     TRUSTED_PUBLISHER_MISSING=""
-    dryrun_publish_checked "$WASM_DIR" -
+    # npm refuses even a dry-run of a version it already has.
+    if ! is_already_published "$WASM_DIR"; then
+        dryrun_publish_checked "$WASM_DIR" -
+    fi
     for pkgdir in $PLATFORM_DIRS; do
-        dryrun_publish_checked "$pkgdir" -
+        if ! is_already_published "$pkgdir"; then
+            dryrun_publish_checked "$pkgdir" -
+        fi
     done
-    dryrun_publish_checked "$NATIVE_DIR" "$native_node_path"
+    if ! is_already_published "$NATIVE_DIR"; then
+        dryrun_publish_checked "$NATIVE_DIR" "$native_node_path"
+    fi
     if [ -n "$TRUSTED_PUBLISHER_MISSING" ]; then
         echo "ERROR: the npm registry answered \"package not found\" to the trusted-publishing" >&2
         echo "       token exchange for:$TRUSTED_PUBLISHER_MISSING" >&2
@@ -725,11 +800,12 @@ main() {
     # against the same real load a user would hit. The PATH value is threaded
     # to the native publish as an explicit argument so each call site's need
     # for it (and its absence elsewhere) is visible at that call.
+    remove_installed_platform_packages
     native_node_path=$(build_native_node_path)
     node_path_tmp=${native_node_path%%:*}
 
-    # ---- Preflight: verify none of the packages we're about to publish
-    # already exist on npm.
+    # ---- Preflight: every version is free on npm, or was put there from this
+    # source by an earlier run of the release.
     echo "=== Preflight (version-exists check against the npm registry) ==="
     run_version_checks
     echo "Preflight OK: no version collisions."
@@ -751,17 +827,29 @@ main() {
     for pkgdir in $PLATFORM_DIRS; do
         platform=$(basename "$pkgdir")
         echo "--- @khive-ai/lattice-embed-$platform ---"
-        ( cd "$pkgdir" && npm publish $PROV )
+        if is_already_published "$pkgdir"; then
+            echo "already on npm"
+        else
+            ( cd "$pkgdir" && npm publish $PROV )
+        fi
     done
 
     echo "=== Registry read-back: every platform package before the main package ==="
     platform_registry_readback
 
     echo "--- @khive-ai/lattice-embed (native main) ---"
-    ( cd "$NATIVE_DIR" && NODE_PATH="$native_node_path" npm publish $PROV )
+    if is_already_published "$NATIVE_DIR"; then
+        echo "already on npm"
+    else
+        ( cd "$NATIVE_DIR" && NODE_PATH="$native_node_path" npm publish $PROV )
+    fi
 
     echo "--- @khive-ai/lattice-embed-wasm (portable wasm) ---"
-    ( cd "$WASM_DIR" && npm publish $PROV )
+    if is_already_published "$WASM_DIR"; then
+        echo "already on npm"
+    else
+        ( cd "$WASM_DIR" && npm publish $PROV )
+    fi
 
     echo
     echo "NOTE: on a platform whose native binary was not published, npm resolves"

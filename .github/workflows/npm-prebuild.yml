@@ -3,13 +3,11 @@ name: npm-prebuild
 on:
   pull_request:
     branches: [main]
-    paths:
+    paths: &npm-inputs
       - 'Cargo.toml'
       - 'crates/embed/**'
       - 'crates/simd/**'
-      - 'crates/inference/**'
       - 'crates/inference-core/**'
-      - 'crates/metal-runtime/**'
       - 'crates/tokenizer/**'
       - 'crates/grammar/**'
       - 'crates/weights/**'
@@ -17,34 +15,23 @@ on:
       - 'crates/arch/**'
       - 'crates/compute/**'
       - 'crates/model-io/**'
+      - 'crates/lora/**'
+      - 'crates/models/bert/**'
+      - 'crates/models/embeddinggemma2/**'
+      - 'crates/models/qwen3-embedding/**'
+      - 'crates/models/qwen35/**'
       - 'npm/lattice-embed-native/**'
       - 'npm/lattice-embed-wasm/**'
       - 'scripts/publish-npm.sh'
       - 'scripts/publish-npm-preflight-selftest.sh'
       - 'Makefile'
       - '.github/workflows/npm-prebuild.yml'
+      # Cargo package documentation. Keep both npm trees and nested fixtures.
+      - '!crates/*/README.md'
+      - '!crates/models/*/README.md'
   push:
     branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'crates/embed/**'
-      - 'crates/simd/**'
-      - 'crates/inference/**'
-      - 'crates/inference-core/**'
-      - 'crates/metal-runtime/**'
-      - 'crates/tokenizer/**'
-      - 'crates/grammar/**'
-      - 'crates/weights/**'
-      - 'crates/quant/**'
-      - 'crates/arch/**'
-      - 'crates/compute/**'
-      - 'crates/model-io/**'
-      - 'npm/lattice-embed-native/**'
-      - 'npm/lattice-embed-wasm/**'
-      - 'scripts/publish-npm.sh'
-      - 'scripts/publish-npm-preflight-selftest.sh'
-      - 'Makefile'
-      - '.github/workflows/npm-prebuild.yml'
+    paths: *npm-inputs
   workflow_dispatch:
     inputs:
       publish:

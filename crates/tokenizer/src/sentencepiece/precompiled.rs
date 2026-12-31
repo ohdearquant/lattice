@@ -1,5 +1,4 @@
 use crate::common::JsonValue;
-use base64::Engine as _;
 use lattice_inference_core::InferenceError;
 use regex::{NoExpand, Regex};
 use sha2::{Digest, Sha256};
@@ -65,8 +64,8 @@ struct CharMap {
 
 impl CharMap {
     fn from_base64(encoded: &str) -> Result<Self, InferenceError> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
+        let mut bytes = Vec::new();
+        crate::base64::decode(encoded, &mut bytes)
             .map_err(|error| invalid(format!("invalid base64: {error}")))?;
         let size = bytes
             .get(..4)

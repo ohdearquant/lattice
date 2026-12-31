@@ -310,7 +310,7 @@ fn materialized_lm_head_diverges_from_embed_tokens_after_pipeline() {
 fn output_config_flip_updates_all_hf_tie_flags_and_reparses_untied() {
     let fixture_json = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../inference/tests/fixtures/qwen35_0_8b_config.json"
+        "/tests/fixtures/qwen35_0_8b_config.json"
     ));
 
     let original: serde_json::Value = serde_json::from_str(fixture_json).unwrap();

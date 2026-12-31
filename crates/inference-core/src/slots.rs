@@ -1,5 +1,7 @@
-//! Slots for the prefix cache. Bucket chains and recency links share one key.
-use rustc_hash::FxHasher;
+//! Fixed-capacity table with least-recently-used eviction. Bucket chains and recency links share
+//! one key.
+
+use crate::fx::FxHasher;
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 
@@ -15,7 +17,7 @@ struct Slot<K, V> {
 }
 
 /// Each key lives in one slot, linked in both bucket and recency order.
-pub(super) struct Slots<K, V> {
+pub struct Slots<K, V> {
     buckets: Vec<usize>,
     slots: Vec<Slot<K, V>>,
     capacity: usize,
@@ -25,7 +27,7 @@ pub(super) struct Slots<K, V> {
 
 impl<K: Eq + Hash, V> Slots<K, V> {
     /// Zero capacity disables retention.
-    pub(super) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         let slots = Vec::with_capacity(capacity);
         Self {
             buckets: Vec::with_capacity(capacity.next_power_of_two()),
@@ -69,12 +71,12 @@ impl<K: Eq + Hash, V> Slots<K, V> {
     }
 
     /// Number of retained entries.
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.slots.len()
     }
 
     /// Whether the cache retains no entries.
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
 
@@ -100,7 +102,8 @@ impl<K: Eq + Hash, V> Slots<K, V> {
         }
     }
 
-    pub(super) fn locate(&self, key: &K) -> Option<(usize, &V)> {
+    /// Find a key without changing the recency order.
+    pub fn locate(&self, key: &K) -> Option<(usize, &V)> {
         if self.buckets.is_empty() {
             return None;
         }
@@ -108,14 +111,15 @@ impl<K: Eq + Hash, V> Slots<K, V> {
         Some((i, &self.slots[i].value))
     }
 
-    // The caller checks token identity before committing the hit.
-    pub(super) fn touch(&mut self, i: usize) -> &mut V {
+    /// Mark a slot from [`Self::locate`] as the most recently used. The two steps are separate so
+    /// that a caller can reject the value first.
+    pub fn touch(&mut self, i: usize) -> &mut V {
         self.promote(i);
         &mut self.slots[i].value
     }
 
     /// Return only the previous value for the same key. Drop capacity victims.
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if self.capacity == 0 {
             return None;
         }
@@ -170,19 +174,19 @@ impl<K: Eq + Hash, V> Slots<K, V> {
         self.slots.swap_remove(i).value
     }
 
-    #[cfg(test)]
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+    /// Take the value stored for a key.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         let (i, _) = self.locate(key)?;
         Some(self.remove_index(i))
     }
 
     /// Take the least recently used value, if any.
-    pub(super) fn pop_lru(&mut self) -> Option<V> {
+    pub fn pop_lru(&mut self) -> Option<V> {
         (self.first != END).then(|| self.remove_index(self.first))
     }
 
     /// Release keys and values while retaining storage for reuse.
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.buckets.clear();
         self.slots.clear();
         self.first = END;
@@ -193,8 +197,8 @@ impl<K: Eq + Hash, V> Slots<K, V> {
         std::iter::successors(self.slots.get(self.first), |s| self.slots.get(s.next))
     }
 
-    #[cfg(test)]
-    pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
+    /// Keys from least to most recently used.
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.ordered().map(|s| &s.key)
     }
 }

@@ -271,8 +271,8 @@ SHA-256 output is uniformly distributed for this purpose, so the mask spreads
 keys across the shards. The shard count must remain a power of two because the
 implementation uses a bit mask rather than a general modulo operation.
 
-Each shard owns an `LruCache` behind its own `RwLock` plus its own atomic
-hit/miss counters. A lookup takes the write lock, not a read lock, because a
+Each shard owns a fixed-capacity `Slots` table with least-recently-used eviction
+behind its own `RwLock`, plus its own atomic hit/miss counters. A lookup takes the write lock, not a read lock, because a
 hit changes LRU recency. This is why sharding is important: independent keys
 usually contend only with work that lands in the same shard rather than with
 all cache traffic.

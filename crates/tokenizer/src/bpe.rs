@@ -4,6 +4,7 @@
 //! byte-level pre-tokenization, merge-rank driven BPE, a per-word LRU cache,
 //! and `tokenizer.json` / `vocab.json` + `merges.txt` loading.
 
+use crate::category;
 use crate::common::{
     JsonValue, TokenCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
     json_path, known_special_id, pad_ids, parse_added_token_ids, parse_added_tokens, parse_json,
@@ -16,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
-use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::{UnicodeNormalization, is_nfc};
 
 mod declared_split;
@@ -1871,7 +1871,7 @@ fn is_regex_letter_non_ascii(c: char) -> bool {
     static LETTER: OnceLock<Option<UnicodeRanges>> = OnceLock::new();
     match LETTER.get_or_init(|| unicode_class_ranges(r"\p{L}")) {
         Some(ranges) => in_ranges(ranges, c),
-        None => !c.is_numeric() && !c.is_mark() && !c.is_symbol_other(),
+        None => !c.is_numeric() && !category::is_mark(c) && !category::is_symbol_other(c),
     }
 }
 
@@ -1922,7 +1922,7 @@ fn is_regex_letter_or_mark_non_ascii(c: char) -> bool {
     static LETTER_OR_MARK: OnceLock<Option<UnicodeRanges>> = OnceLock::new();
     match LETTER_OR_MARK.get_or_init(|| unicode_class_ranges(r"[\p{L}\p{M}]")) {
         Some(ranges) => in_ranges(ranges, c),
-        None => is_regex_letter_non_ascii(c) || c.is_mark(),
+        None => is_regex_letter_non_ascii(c) || category::is_mark(c),
     }
 }
 

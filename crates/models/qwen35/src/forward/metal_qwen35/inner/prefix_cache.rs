@@ -209,7 +209,7 @@ impl MetalQwen35State {
         &self,
         tokenizer: &BpeTokenizer,
     ) -> lattice_compute::kv_cache::CrossTurnPrefixMetadata {
-        use rustc_hash::FxHasher;
+        use lattice_inference_core::fx::FxHasher;
         use std::hash::{Hash, Hasher};
 
         let cfg = &self.engine.config;

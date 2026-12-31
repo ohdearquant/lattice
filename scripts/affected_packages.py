@@ -4,19 +4,18 @@
 Usage: scripts/affected_packages.py <base> <head> [--contract-tests]
 
 Prints one line:
-  "-p a -p b ..."  every workspace package that owns a changed file, plus every workspace
-                   package that depends on one of those through a path dependency of any
-                   kind (normal, dev or build), to closure;
+  "-p a -p b ..."  owners, their transitive normal and build dependents, and the direct
+                   dev consumers of those packages (workspace path dependencies only);
   "--workspace"    when a changed file sits outside every package and is not on the
                    no-build list below (a manifest, the lockfile, the toolchain file,
-                   root tests/ fixtures, ...);
+                   root tests/ fixtures, the scope selector or its gate, ...);
   "STUDIO"         for an integration/studio PR limited to Studio sources, tests, scripts and guides;
   "NONE"           when every changed file is on the no-build list.
 
 With --contract-tests it prints instead the `--test <name>` arguments for the
 lattice-inference integration tests that read source outside their own crate (named
-*contract*, or holding a "../" path themselves or through tests/support). Those tests
-see every crate's source, so a scoped run includes them whatever the scope is. A test
+*contract*, scanning tracked files for retired APIs, or holding a "../" path directly
+or through tests/support). A scoped build always includes these tests. A test
 whose required-features are not all enabled by the package's default features is left
 out and named on stderr: `cargo test -p lattice-inference` skips it too, and naming it
 with --test makes cargo refuse the whole run.
@@ -27,6 +26,12 @@ import os
 import subprocess
 import sys
 
+SCOPE_INPUTS = {
+    "scripts/affected_packages.py",
+    "scripts/ci-scoped.sh",
+    "scripts/ci-scoped-selftest.sh",
+    ".github/workflows/integration-ci.yml",
+}
 NO_BUILD_DIRS = ("docs/", ".github/", "asks/", "decisions/", "npm/", "scripts/")
 NO_BUILD_FILES = {
     "README.md",
@@ -63,10 +68,9 @@ def studio_input(path: str) -> bool:
 
 
 def changed_files(base: str, head: str) -> list[str]:
-    # Both paths must be Studio inputs, including when Git recognizes a rename.
-    flags = ["--no-renames"] if studio_pr() else []
+    # A move can cross package boundaries or remove an input to the gate.
     out = subprocess.run(
-        ["git", "diff", "--name-only", *flags, base, head], check=True, capture_output=True, text=True
+        ["git", "diff", "--name-only", "--no-renames", base, head], check=True, capture_output=True, text=True
     ).stdout
     return [line for line in out.splitlines() if line]
 
@@ -82,7 +86,7 @@ def cargo_metadata() -> dict:
     )
 
 
-def workspace_graph() -> tuple[dict[str, str], dict[str, set[str]]]:
+def workspace_graph() -> tuple[dict[str, str], dict[str, set[str]], list[tuple[str, str]]]:
     meta = cargo_metadata()
     root = meta["workspace_root"]
     members = set(meta["workspace_members"])
@@ -92,23 +96,29 @@ def workspace_graph() -> tuple[dict[str, str], dict[str, set[str]]]:
         if p["id"] in members
     }
     dependents: dict[str, set[str]] = {name: set() for name in dirs}
+    dev: list[tuple[str, str]] = []
     for package in meta["packages"]:
         if package["name"] not in dirs:
             continue
         for dep in package["dependencies"]:
             if dep.get("path") and dep["name"] in dirs:
-                dependents[dep["name"]].add(package["name"])
-    return dirs, dependents
+                if dep.get("kind") == "dev":
+                    dev.append((dep["name"], package["name"]))
+                else:
+                    dependents[dep["name"]].add(package["name"])
+    return dirs, dependents, dev
 
 
-def scope(files: list[str], dirs: dict[str, str], dependents: dict[str, set[str]]) -> str:
+def scope(
+    files: list[str], dirs: dict[str, str], dependents: dict[str, set[str]], dev: list[tuple[str, str]]
+) -> str:
     owners: set[str] = set()
     wide: list[str] = []
     for path in files:
         candidates = [n for n, d in dirs.items() if d != "." and (path + "/").startswith(d + "/")]
         if candidates:
             owners.add(max(candidates, key=lambda n: len(dirs[n])))
-        elif not (path.startswith(NO_BUILD_DIRS) or path in NO_BUILD_FILES):
+        elif path in SCOPE_INPUTS or not (path.startswith(NO_BUILD_DIRS) or path in NO_BUILD_FILES):
             wide.append(path)
     if wide:
         if studio_pr() and all(map(studio_input, files)):
@@ -121,6 +131,8 @@ def scope(files: list[str], dirs: dict[str, str], dependents: dict[str, set[str]
             if dependent not in seen:
                 seen.add(dependent)
                 todo.append(dependent)
+    # Add dev consumers once, after the closure. Their tests and examples are terminal targets.
+    seen |= {user for dep, user in dev if dep in seen}
     print(
         f"changed packages: {', '.join(sorted(owners)) or '(none)'}; "
         f"checked: {len(seen)} of {len(dirs)}",
@@ -169,7 +181,12 @@ def contract_tests() -> str:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
         uses_support = "mod support" in text or "#[path" in text
-        if "contract" in entry or '"../' in text or (support_reads and uses_support):
+        if (
+            entry == "legacy_generate_removed.rs"
+            or "contract" in entry
+            or '"../' in text
+            or (support_reads and uses_support)
+        ):
             names.append(entry[:-3])
     needing = tests_needing_features("lattice-inference")
     for name in names:
@@ -193,8 +210,7 @@ def main() -> int:
     if not files:
         print("NONE")
         return 0
-    dirs, dependents = workspace_graph()
-    print(scope(files, dirs, dependents))
+    print(scope(files, *workspace_graph()))
     return 0
 
 

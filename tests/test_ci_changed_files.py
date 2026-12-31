@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -735,6 +737,49 @@ class ChangedFilesTests(_GitRepoTestCase):
             result.stdout.splitlines(),
             ["crates/fann/src/change.rs", "docs/followup.md"],
         )
+
+    def test_dev_consumers_stop_after_one_edge(self) -> None:
+        graph = {
+            "encoder": [],
+            "bert": [("encoder", "dev")],
+            "build": [("bert", "dev"), ("bert", "build")],
+            "app": [("build", None)],
+            "example": [("app", "dev")],
+            "other": [("example", None)],
+            "lattice-inference": [],
+        }
+        packages = [
+            dict(name=name, id=name, manifest_path=f"crates/{name}/Cargo.toml", features={}, targets=[],
+                 dependencies=[dict(name=dep, path=dep, kind=kind) for dep, kind in edges])
+            for name, edges in graph.items()
+        ]
+        meta = dict(workspace_root=".", workspace_members=list(graph), packages=packages)
+        (self.repo / "metadata.json").write_text(json.dumps(meta))
+        cargo = self.repo / "cargo"
+        cargo.write_text("#!/bin/sh\ncat metadata.json\n")
+        cargo.chmod(0o755)
+
+        def select(*args):
+            result = subprocess.run(
+                [sys.executable, _ROOT / "scripts/affected_packages.py", *args],
+                cwd=self.repo, capture_output=True, text=True, check=True,
+                env={**os.environ, "PATH": f"{self.repo}:{os.environ['PATH']}"},
+            )
+            return result.stdout.strip()
+
+        base = self._commit("README.md", "base")
+        encoder = self._commit("crates/encoder/src/lib.rs", "encoder")
+        self.assertEqual(select(base, encoder), "-p bert -p encoder")
+        both = self._commit("crates/bert/src/lib.rs", "bert")
+        self.assertEqual(select(base, both), "-p app -p bert -p build -p encoder -p example")
+        gate = self._commit("scripts/affected_packages.py", "code")
+        self.assertEqual(select(both, gate), "--workspace")
+        self.assertEqual(select(base, gate), "--workspace")
+        self._git("mv", "crates/bert/src/lib.rs", "crates/encoder/src/moved.rs")
+        moved = self._commit("README.md", "move")
+        self.assertEqual(select(gate, moved), select(base, both))
+        self._commit("crates/inference/tests/legacy_generate_removed.rs", "scan tracked files")
+        self.assertEqual(select("--contract-tests"), "--test legacy_generate_removed")
 
     def test_studio_member_scope_and_retired_api_scan(self) -> None:
         scripts = self.repo / "scripts"

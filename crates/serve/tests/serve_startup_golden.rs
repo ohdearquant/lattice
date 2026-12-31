@@ -623,14 +623,11 @@ enum UnknownTokenizer {
 fn valid_unknown_config(identity: &str) -> Vec<u8> {
     match identity {
         "gemma4" => gemma_config(),
-        "qwen3_5" => {
-            include_bytes!("../../inference/tests/fixtures/qwen35_0_8b_config.json").to_vec()
-        }
+        "qwen3_5" => include_bytes!("fixtures/qwen35_0_8b_config.json").to_vec(),
         "absent" => {
-            let mut config: serde_json::Value = serde_json::from_slice(include_bytes!(
-                "../../inference/tests/fixtures/qwen35_0_8b_config.json"
-            ))
-            .expect("valid Qwen config fixture");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(include_bytes!("fixtures/qwen35_0_8b_config.json"))
+                    .expect("valid Qwen config fixture");
             config
                 .as_object_mut()
                 .expect("Qwen config object")
@@ -1074,10 +1071,9 @@ fn standalone_unknown_absent_valid_config_valid_tokenizer_preload_vision() {
 #[test]
 fn standalone_unclaimed_identity_falls_back_to_the_qwen_route() {
     let dir = tempfile::tempdir().expect("temporary model directory");
-    let mut config: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../inference/tests/fixtures/qwen35_0_8b_config.json"
-    ))
-    .expect("valid Qwen config fixture");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/qwen35_0_8b_config.json"))
+            .expect("valid Qwen config fixture");
     config["model_type"] = serde_json::Value::String("unregistered_architecture".into());
     std::fs::write(
         dir.path().join("config.json"),

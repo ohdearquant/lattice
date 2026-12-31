@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Shared Metal buffer and pipeline helpers for Lattice"
 keywords = ["inference", "metal", "lattice"]
 categories = ["science", "algorithms"]
+exclude = ["/tests/tensorops_gemm_timing.rs"]
 
 [package.metadata.docs.rs]
 default-target = "aarch64-apple-darwin"
@@ -25,7 +26,7 @@ metal-gpu = [
 measurement = ["dep:serde", "dep:serde_json", "dep:libc"]
 
 [dependencies]
-lattice-inference-core = { version = "0.22.0", path = "../inference-core" }
+lattice-inference-core = { version = "0.23.0", path = "../inference-core" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.33", optional = true }

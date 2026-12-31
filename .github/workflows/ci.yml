@@ -435,14 +435,18 @@ jobs:
       # so a lib test that panicked on every run still passed it (#1375). Keep
       # it for its compile coverage and run the lib tests in the next step,
       # same as the `mixture` and `simulated-teacher` steps below.
+      # ADR-064 preserves the Linux check on PRs. Merge groups and main also run these steps on macOS.
       - name: tune — safetensors + inference-hook + serde (compile tests)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo test -p lattice-tune --features safetensors,inference-hook,serde --no-run
       - name: tune — safetensors + inference-hook + serde (run lib tests)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo test -p lattice-tune --features safetensors,inference-hook,serde --lib
       # The PEFT/MLX codec lives in lattice-lora behind its own `safetensors`
       # feature; the tune step above enables that feature but runs only tune's
       # tests, so the codec tests need their own invocation.
       - name: lora — safetensors codec (run lib tests)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo test -p lattice-lora --features safetensors --lib
       # `LoraConfig::validate` (the check `LoraAdapter::new` runs on every
       # construction path) deliberately does not enforce a known-module-name
@@ -454,6 +458,7 @@ jobs:
       # below, so a rename or deletion could not hide behind an
       # otherwise-passing aggregate count.
       - name: tune — LoRA validate_against rejection tests (build + run)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           log="${RUNNER_TEMP:-/tmp}/lora-validate-against-tests.log"
           if cargo test -p lattice-tune --lib --features inference-hook \
@@ -476,6 +481,7 @@ jobs:
       - name: tune — train-backward (run lib tests)
         run: cargo test -p lattice-tune --features train-backward --lib
       - name: tune — train_grad_full argument tests
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           log="${RUNNER_TEMP:-/tmp}/train-grad-full-argument-tests.log"
           if cargo test --locked -p lattice-tune --features train-backward \
@@ -507,6 +513,7 @@ jobs:
       # no checkpoint, no filesystem) and executed in 0.00s locally, so what
       # this adds to the job is the assertions below, not build time.
       - name: tune — GDN module selection guards (build + run)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           log="${RUNNER_TEMP:-/tmp}/gdn-module-selection-tests.log"
           if cargo test -p lattice-tune --lib --features train-backward \
@@ -555,6 +562,7 @@ jobs:
       # required `ci` job never compiles or runs it. Build AND run here so the
       # opt-in API cannot rot silently.
       - name: tune — simulated-teacher (build + run tests)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo test -p lattice-tune --features simulated-teacher --lib
       # lattice-fann's OWN test module behind `online-router` was run by NOTHING.
       # The step two above enables the feature (tune's `mixture` maps to
@@ -683,6 +691,7 @@ jobs:
             exit 1
           }
       - name: inference — mixture-only LoRA list reports the served router
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           set -euo pipefail
           run_one() {
@@ -700,8 +709,10 @@ jobs:
             cargo test --locked -p lattice-serve --features mixture --bin lattice \
             serve::tests::lora_orchestration::lora_list_wrapper_preserves_served_router_report -- --exact
       - name: inference — mixture clippy
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo clippy -p lattice-inference --all-targets --features mixture -- -D warnings
       - name: serve — mixture clippy
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo clippy -p lattice-serve --all-targets --features mixture -- -D warnings
       # Bin-linked fixtures need test-utils; mixture also changes which fixture
       # fields compile, so lint the portable surface with and without it.
@@ -747,6 +758,7 @@ jobs:
             }
           done
       - name: router — storage and selection (CPU, no default features)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           log="${RUNNER_TEMP:-/tmp}/router-storage-tests.log"
           if cargo test --locked -p lattice-router --no-default-features --lib state:: \
@@ -776,6 +788,7 @@ jobs:
             exit 1
           fi
       - name: inference — image decoding compiled out (CPU, no default features but qwen35)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           log="${RUNNER_TEMP:-/tmp}/inference-image-off-tests.log"
           if cargo test --locked -p lattice-inference --no-default-features --features qwen35 --lib \
@@ -811,6 +824,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy --locked -p lattice-grammar --features lazy-mask --all-targets -- -D warnings
       - name: router — bootstrap publication (CPU, mixture)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           log="${RUNNER_TEMP:-/tmp}/router-bootstrap-tests.log"
           if cargo test --locked -p lattice-router --no-default-features --features mixture --lib init:: \
@@ -832,16 +846,20 @@ jobs:
             exit 1
           fi
       - name: inference — router storage clippy (no default features)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo clippy --locked -p lattice-inference --no-default-features --lib -- -D warnings
       - name: router — clippy (no default features, mixture)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           cargo clippy --locked -p lattice-router --all-targets --no-default-features -- -D warnings
           cargo clippy --locked -p lattice-router --all-targets --features mixture -- -D warnings
       - name: inference and router — router-learning clippy
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           cargo clippy --locked -p lattice-inference --all-targets --features router-learning -- -D warnings
           cargo clippy --locked -p lattice-router --all-targets --features qwen35,serving-support,router-learning -- -D warnings
       - name: inference and router — router-learning without serving
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           cargo clippy --locked -p lattice-inference --lib --no-default-features --features router-learning -- -D warnings
           cargo clippy --locked -p lattice-router --lib --no-default-features --features router-learning -- -D warnings
@@ -907,6 +925,7 @@ jobs:
             -D rustdoc::private_intra_doc_links
         run: cargo doc --locked --no-deps -p lattice-model-qwen35 --features metal-gpu --document-private-items
       - name: Router trainer artifact probe unit tests
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: python3 tests/test_router_learning_artifacts.py -v
       - name: Router trainer feature isolation in emitted artifacts
         run: python3 scripts/check-router-learning-artifacts.py
@@ -932,6 +951,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: cargo test --locked -p lattice-inference --features metal-gpu,f16 --test pipeline_boundary_contract -- --nocapture
       - name: fann — no default features
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo build -p lattice-fann --no-default-features
       # qwen2-audio-stem gates the synthetic Qwen2-Audio stem, encoder layer and encoder
       # modules and their fixture examples. No other step enables it, so without this
@@ -960,6 +980,7 @@ jobs:
         run: cargo clippy --locked -p lattice-inference --features bench-internals,test-utils --bench inference_perf -- -D warnings
       # The control target runs without libtest and exits non-zero unless all of its controls pass.
       - name: inference allocation sampler controls
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo test --locked -p lattice-inference --no-default-features --features bench-internals --test inference_perf_allocation_gate
       # Counted samples run on a one-thread pool, so the allocation gate holds on a multicore host; the bench prints
       # the pool widths it saw.
@@ -1037,6 +1058,7 @@ jobs:
       # the allocation arm calls into changes under `f16`, so linting one arm says
       # nothing about the other.
       - name: inference — R03 golden gate and allocation-arm lint (excluded from --all-targets by test = false)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           cargo clippy -p lattice-inference --test cpu_pre_migration_greedy_golden -- -D warnings
           cargo clippy -p lattice-inference --test cpu_pre_migration_greedy_golden --features f16 -- -D warnings
@@ -1055,6 +1077,7 @@ jobs:
       # change that removes a control lowers this number; one that adds a control
       # raises it. A failing run prints its output before exiting with cargo's status.
       - name: inference — R03 golden gate controls (no checkpoint required)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           set -euo pipefail
           out=$(cargo test -p lattice-inference --test cpu_pre_migration_greedy_golden -- controls:: 2>&1) || {
@@ -1085,6 +1108,7 @@ jobs:
       # renders here as a green step, so the step reads the number it got. A
       # failing run prints its output before exiting with cargo's status.
       - name: inference — R03 row D allocation-arm controls (no checkpoint required)
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           set -euo pipefail
           out=$(cargo test -p lattice-inference --test decoder_allocation_arm -- controls:: 2>&1) || {
@@ -1220,6 +1244,7 @@ jobs:
           cat "$scratch/stdout"
       # The target is excluded from default tests because its other cases load checkpoints.
       - name: inference - CPU logprobs golden comparator controls
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/serve-cpu-logprobs-contract.log"
@@ -1242,6 +1267,7 @@ jobs:
           grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log"
       # This filter names exactly one test. Refuse a successful empty selection.
       - name: quant — QuaRot rotated+Q4 composed forward gate
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/quarot-rotated-q4-forward-test.log"
@@ -2253,6 +2279,8 @@ jobs:
         run: python3 tests/test_lint_docs_modes.py -v
       - name: merge-queue config tests
         run: python3 tests/test_ci_changed_files.py -v
+      - name: feature matrix coverage tests
+        run: python3 tests/test_ci_feature_matrix.py -v
       - name: tune module scope tests
         run: python3 tests/test_ci_tune_scope.py -v
       - name: service module scope tests
@@ -2280,6 +2308,8 @@ jobs:
         run: python3 tests/test_embedding_st_adapter.py -v
       - name: embedding paired producer tests
         run: python3 tests/test_embedding_lattice_pair.py -v
+      - name: standalone library dependencies
+        run: python3 tests/test_library_dependencies.py -v
       # The fixture generator builds tiny local crates with `cargo rustdoc` to
       # produce the rustdoc JSON the listing tests read, so this step needs the
       # pinned Rust toolchain installed above.

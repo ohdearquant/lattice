@@ -630,10 +630,10 @@ fn decode_attention_partition_sweep_dispatch(
                 let k_dst = std::slice::from_raw_parts_mut(k_buf.contents() as *mut u16, kv_elems);
                 let v_dst = std::slice::from_raw_parts_mut(v_buf.contents() as *mut u16, kv_elems);
                 for (dst, src) in k_dst.iter_mut().zip(&k_host) {
-                    *dst = half::f16::from_f32(*src).to_bits();
+                    *dst = lattice_weights::f16_weights::F16::from_f32(*src).0;
                 }
                 for (dst, src) in v_dst.iter_mut().zip(&v_host) {
-                    *dst = half::f16::from_f32(*src).to_bits();
+                    *dst = lattice_weights::f16_weights::F16::from_f32(*src).0;
                 }
             } else {
                 write_buffer(&k_buf, &k_host);
@@ -644,7 +644,7 @@ fn decode_attention_partition_sweep_dispatch(
             let round_kv = |data: Vec<f32>| -> Vec<f32> {
                 if kv_f16 {
                     data.into_iter()
-                        .map(|x| half::f16::from_f32(x).to_f32())
+                        .map(|x| lattice_weights::f16_weights::F16::from_f32(x).to_f32())
                         .collect()
                 } else {
                     data

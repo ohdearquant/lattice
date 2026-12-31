@@ -5,6 +5,7 @@
 //! kept in separate tries for greedy-longest WordPiece segmentation, with
 //! whole-word unknown fallback and the configured per-word character limit.
 
+use crate::category;
 pub use crate::common::{TokenizedInput, Tokenizer};
 
 use crate::common::{
@@ -18,7 +19,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
-use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::UnicodeNormalization;
 
 const DEFAULT_WORDPIECE_CACHE_CAPACITY: usize = 8_192;
@@ -932,7 +932,7 @@ fn is_punctuation(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_punctuation();
     }
-    ch.is_punctuation()
+    category::is_punctuation(ch)
 }
 
 /// BERT-style basic pre-tokenization.
@@ -976,7 +976,7 @@ fn pre_tokenize_into(
             }
             continue;
         }
-        if ch == '\u{fffd}' || ch.is_other() {
+        if ch == '\u{fffd}' || category::is_other(ch) {
             continue;
         }
         let ch = if ch.is_whitespace() { ' ' } else { ch };
@@ -1019,7 +1019,7 @@ fn normalize_unicode_span(text: &str, normalized: &mut String) {
     for (ch, _) in text.nfd() {
         if ch.is_ascii() {
             push_normalized_ascii(ch, normalized);
-        } else if !ch.is_mark_nonspacing() {
+        } else if !category::is_mark_nonspacing(ch) {
             for lower in ch.to_lowercase() {
                 push_normalized(lower, normalized);
             }
