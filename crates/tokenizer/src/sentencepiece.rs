@@ -5,8 +5,8 @@
 //! performs Viterbi decoding with optional byte fallback.
 
 use crate::common::{
-    JsonValue, TokenCache, TokenizedInput, Tokenizer, json_path, pad_ids, parse_added_tokens,
-    parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
+    JsonValue, TokenCache, TokenizedInput, Tokenizer, TokenizerJson, json_path, pad_ids,
+    parse_added_tokens, parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
 };
 use lattice_inference_core::InferenceError;
 use std::collections::HashMap;
@@ -103,50 +103,69 @@ impl ByteTrie {
     /// Builds the trie from `(piece, id)` pairs. When a piece occurs more than once, the
     /// last pair wins.
     fn build(entries: &[(&str, u32)]) -> Self {
-        let mut order: Vec<usize> = (0..entries.len()).collect();
-        // Stable, so equal pieces keep their input order and the last one is written last.
-        order.sort_by(|&x, &y| entries[x].0.as_bytes().cmp(entries[y].0.as_bytes()));
+        let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+        // Equal pieces keep their input order, so the last one is written last.
+        order.sort_unstable_by(|&x, &y| {
+            let (a, b) = (entries[x as usize].0, entries[y as usize].0);
+            a.as_bytes().cmp(b.as_bytes()).then(x.cmp(&y))
+        });
+        let common =
+            |prev: &[u8], bytes: &[u8]| prev.iter().zip(bytes).take_while(|(x, y)| x == y).count();
 
-        // Walk the sorted pieces, sharing each piece's common prefix with the previous one, and
-        // record every new edge as (parent, byte, child). Siblings arrive in byte order.
-        let mut terminal = vec![NO_PIECE];
-        let mut edges: Vec<(u32, u8, u32)> = Vec::new();
-        let mut path: Vec<u32> = vec![0];
+        // Count the nodes first. These arrays are most of the tokenizer's memory, and growing
+        // them step by step would hold two copies at once.
+        let mut nodes = 1;
         let mut prev: &[u8] = &[];
         for &i in &order {
-            let (piece, id) = entries[i];
+            let bytes = entries[i as usize].0.as_bytes();
+            nodes += bytes.len() - common(prev, bytes);
+            prev = bytes;
+        }
+
+        // Walk the sorted pieces, sharing each piece's common prefix with the previous one.
+        // Every new edge makes one node, so edge `e` leads to node `e + 1`. Siblings arrive in
+        // byte order.
+        let mut terminal = Vec::with_capacity(nodes);
+        terminal.push(NO_PIECE);
+        let mut edges: (Vec<u32>, Vec<u8>) =
+            (Vec::with_capacity(nodes - 1), Vec::with_capacity(nodes - 1));
+        let mut path: Vec<u32> = vec![0];
+        prev = &[];
+        for &i in &order {
+            let (piece, id) = entries[i as usize];
             let bytes = piece.as_bytes();
-            let common = prev.iter().zip(bytes).take_while(|(x, y)| x == y).count();
+            let common = common(prev, bytes);
             path.truncate(common + 1);
             for &byte in &bytes[common..] {
-                let parent = path[path.len() - 1];
-                let child = terminal.len() as u32;
+                edges.0.push(path[path.len() - 1]);
+                edges.1.push(byte);
+                path.push(terminal.len() as u32);
                 terminal.push(NO_PIECE);
-                edges.push((parent, byte, child));
-                path.push(child);
             }
             terminal[path[path.len() - 1] as usize] = id;
             prev = bytes;
         }
+        drop(order);
 
-        // Group the edges by parent; a stable counting sort keeps each parent's edges in byte order.
-        let nodes = terminal.len();
-        let mut child_start = vec![0u32; nodes + 1];
-        for &(parent, _, _) in &edges {
-            child_start[parent as usize + 1] += 1;
+        // Group the edges by parent; a stable counting sort keeps each parent's edges in byte
+        // order. `child_start[p + 1]` is the next free slot of parent `p` while the slots fill,
+        // and ends as the start of `p + 1`.
+        let mut child_start = vec![0u32; nodes + 2];
+        for &parent in &edges.0 {
+            child_start[parent as usize + 2] += 1;
         }
-        for i in 0..nodes {
+        for i in 0..=nodes {
             child_start[i + 1] += child_start[i];
         }
-        let mut next = child_start.clone();
-        let mut edge_byte = vec![0u8; edges.len()];
-        let mut edge_child = vec![0u32; edges.len()];
-        for (parent, byte, child) in edges {
-            let slot = next[parent as usize] as usize;
-            next[parent as usize] += 1;
-            edge_byte[slot] = byte;
-            edge_child[slot] = child;
+        let mut edge_byte = vec![0u8; nodes - 1];
+        let mut edge_child = vec![0u32; nodes - 1];
+        for (edge, (&parent, &byte)) in edges.0.iter().zip(&edges.1).enumerate() {
+            let next = &mut child_start[parent as usize + 1];
+            edge_byte[*next as usize] = byte;
+            edge_child[*next as usize] = edge as u32 + 1;
+            *next += 1;
         }
+        child_start.truncate(nodes + 1);
         Self {
             child_start,
             edge_byte,
@@ -197,6 +216,32 @@ struct ParsedSentencePieceModel {
     added_tokens: HashMap<String, u32>,
 }
 
+/// `model.vocab` from the tree, for a file whose entries are not all plain pairs.
+fn scored_vocab_from_tree(root: &JsonValue) -> Result<Vec<(String, f64)>, InferenceError> {
+    let entries = json_path(root, &["model", "vocab"])
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| InferenceError::Tokenizer("tokenizer.json missing model.vocab".into()))?;
+    let mut vocab = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let values = entry
+            .as_array()
+            .ok_or_else(|| InferenceError::Tokenizer("invalid SentencePiece vocab entry".into()))?;
+        if values.len() < 2 {
+            return Err(InferenceError::Tokenizer(
+                "invalid SentencePiece vocab entry length".into(),
+            ));
+        }
+        let piece = values[0].as_str().ok_or_else(|| {
+            InferenceError::Tokenizer("invalid SentencePiece piece string".into())
+        })?;
+        let score = values[1]
+            .as_f64()
+            .ok_or_else(|| InferenceError::Tokenizer("invalid SentencePiece score".into()))?;
+        vocab.push((piece.to_string(), score));
+    }
+    Ok(vocab)
+}
+
 impl Default for ParsedSentencePieceModel {
     fn default() -> Self {
         Self {
@@ -241,23 +286,23 @@ impl SentencePieceTokenizer {
     ///
     /// Load from a Hugging Face `tokenizer.json` file.
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, InferenceError> {
-        let text = crate::common::read_text_file(path)?;
-        Self::from_tokenizer_json_str(&text)
+        let json = parse_typed_json(&crate::common::read_text_file(path)?, "Unigram")?;
+        Self::from_json(json)
     }
 
     /// **Unstable**: load from HF tokenizer.json string; JSON schema assumptions may change.
     ///
     /// Load from a Hugging Face `tokenizer.json` payload.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        Self::from_json(&parse_typed_json(text, "Unigram")?)
+        Self::from_json(parse_typed_json(text, "Unigram")?)
     }
 
-    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
-        let vocab_entries = json_path(root, &["model", "vocab"])
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| {
-                InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
-            })?;
+    pub(super) fn from_json(json: TokenizerJson) -> Result<Self, InferenceError> {
+        let root = &json.root;
+        let vocab = match json.scored_vocab {
+            Some(vocab) => vocab,
+            None => scored_vocab_from_tree(root)?,
+        };
 
         // SentencePiece serializes a model-level `byte_fallback` flag in
         // tokenizer.json. Shape-inference of `<0xNN>` pieces is the recovery
@@ -269,39 +314,24 @@ impl SentencePieceTokenizer {
             .and_then(JsonValue::as_bool)
             != Some(false);
 
-        let mut pieces = Vec::with_capacity(vocab_entries.len());
-        for entry in vocab_entries {
-            let values = entry.as_array().ok_or_else(|| {
-                InferenceError::Tokenizer("invalid SentencePiece vocab entry".into())
-            })?;
-            if values.len() < 2 {
-                return Err(InferenceError::Tokenizer(
-                    "invalid SentencePiece vocab entry length".into(),
-                ));
-            }
-            let piece = values[0].as_str().ok_or_else(|| {
-                InferenceError::Tokenizer("invalid SentencePiece piece string".into())
-            })?;
-            let score = values[1]
-                .as_f64()
-                .ok_or_else(|| InferenceError::Tokenizer("invalid SentencePiece score".into()))?
-                as f32;
+        let to_entry = |(piece, score): (String, f64)| {
             // tokenizer.json does not carry SentencePiece piece-type tags, so a
             // `<0xNN>` byte-fallback piece would otherwise be loaded as Normal and
             // inserted into the trie as literal text — leaving byte_fallback_ids
             // empty and breaking OOV byte fallback in viterbi_encode. Recover the
             // Byte type from the `<0xNN>` shape, mirroring the .model loader (#255).
-            let kind = if byte_fallback_enabled && parse_byte_piece(piece).is_some() {
+            let kind = if byte_fallback_enabled && parse_byte_piece(&piece).is_some() {
                 SentencePieceType::Byte
             } else {
                 SentencePieceType::Normal
             };
-            pieces.push(SentencePieceEntry {
-                piece: piece.to_string(),
-                score,
+            SentencePieceEntry {
+                piece,
+                score: score as f32,
                 kind,
-            });
-        }
+            }
+        };
+        let pieces: Vec<_> = vocab.into_iter().map(to_entry).collect();
 
         // Prefer the first alias, but the last row for a repeated piece, as in the trie.
         let special_id = |names: &[&str]| {
@@ -406,10 +436,11 @@ impl SentencePieceTokenizer {
         }
         let mut added_tokens_sorted: Vec<String> = model.added_tokens.keys().cloned().collect();
         added_tokens_sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        let mut trie_entries = Vec::with_capacity(model.pieces.len());
+        let pieces: Arc<[SentencePieceEntry]> = model.pieces.into();
+        let mut trie_entries = Vec::with_capacity(pieces.len());
         let mut byte_fallback_ids = vec![None; 256];
 
-        for (idx, piece) in model.pieces.iter().enumerate() {
+        for (idx, piece) in pieces.iter().enumerate() {
             let id = idx as u32;
             match piece.kind {
                 SentencePieceType::Normal | SentencePieceType::UserDefined => {
@@ -431,7 +462,7 @@ impl SentencePieceTokenizer {
 
         let inner = SentencePieceInner {
             normalizer: model.normalizer,
-            pieces: model.pieces.into(),
+            pieces,
             vocab_size,
             trie: Arc::new(trie),
             min_score,

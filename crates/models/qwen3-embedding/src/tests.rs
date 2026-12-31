@@ -2145,13 +2145,14 @@ fn qwen_full_report_records_successful_sharded_load() {
     assert_eq!(report.sharded.as_ref().unwrap().shards.len(), 2);
     assert!(report.single.is_none());
     assert_eq!(model.effective_inference_config().eos_token_id, 1);
-    assert!(
-        report
-            .tokenizer
-            .inputs
-            .iter()
-            .any(|input| input.logical_identifier == "vocab.txt")
-    );
+    let vocab = std::fs::read(root.join("vocab.txt")).unwrap();
+    let (_, input) = report
+        .tokenizer_inputs
+        .iter()
+        .find(|(name, _)| name == "vocab.txt")
+        .unwrap();
+    assert_eq!(input.size(), vocab.len() as u64);
+    assert_eq!(input.digest(), <[u8; 32]>::from(Sha256::digest(&vocab)));
 }
 
 #[test]

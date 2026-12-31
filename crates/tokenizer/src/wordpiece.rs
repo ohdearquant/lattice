@@ -287,7 +287,7 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a `tokenizer.json` string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        Self::from_json(&parse_typed_json(text, "WordPiece")?)
+        Self::from_json(&parse_typed_json(text, "WordPiece")?.root)
     }
 
     pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
