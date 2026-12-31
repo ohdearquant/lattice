@@ -30,7 +30,7 @@ lattice-inference = { version = "=0.23.0", path = "../inference", default-featur
 lattice-model-io = { version = "0.23.0", path = "../model-io", default-features = false }
 lattice-model-inkling2 = { version = "0.23.0", path = "../models/inkling2" }
 lattice-model-qwen35 = { version = "0.23.0", path = "../models/qwen35" }
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", features = ["declared-patterns"] }
 lattice-weights = { version = "0.23.0", path = "../weights" }
 lattice-fann = { version = "0.23.0", path = "../fann", optional = true }
 serde.workspace = true

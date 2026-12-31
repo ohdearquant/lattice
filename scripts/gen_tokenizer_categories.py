@@ -30,7 +30,7 @@ def main(path):
     data = Path(path).read_bytes()
     if sha256(data).hexdigest() != "38b17e1118206489a7e0ab5d29d7932212d38838df7d3ec025ecb58e8798ec20":
         raise ValueError("expected the Unicode 8.0.0 data file")
-    tags = {"Cc": 1, "Cf": 1, "Co": 1, "Mn": 2, "Mc": 3, "Me": 3, "So": 4}
+    tags = {"Cc": 1, "Cf": 1, "Co": 1, "Mn": 2}
     # The only relevant First/Last range in planes 0 and 1 is private use.
     values = bytearray(0x20000)
     values[0xE000:0xF900] = b"\x01" * 0x1900
@@ -38,7 +38,7 @@ def main(path):
         point, _, category, _ = line.split(";", 3)
         index = int(point, 16)
         if index < len(values):
-            values[index] = 5 if category.startswith("P") else tags.get(category, 0)
+            values[index] = 3 if category.startswith("P") else tags.get(category, 0)
     blocks, digits = groups(values)
     pages, rows = groups(blocks)
     words = ["0x" + "".join(map(str, reversed(group))) for group in digits]

@@ -4,7 +4,6 @@
 //! byte-level pre-tokenization, merge-rank driven BPE, a per-word LRU cache,
 //! and `tokenizer.json` / `vocab.json` + `merges.txt` loading.
 
-use crate::category;
 use crate::common::{
     JsonValue, TokenCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
     json_path, known_special_id, pad_ids, parse_added_token_ids, parse_added_tokens, parse_json,
@@ -12,16 +11,22 @@ use crate::common::{
     push_eos_preserving_limit, vocab_txt_to_map,
 };
 use lattice_inference_core::InferenceError;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
 
+#[cfg(feature = "declared-patterns")]
 mod declared_split;
+mod letters;
 pub(crate) mod merge;
+#[cfg(not(feature = "declared-patterns"))]
+mod refused_split;
 mod tiktoken;
+#[cfg(feature = "declared-patterns")]
 use declared_split::DeclaredSplit;
+#[cfg(not(feature = "declared-patterns"))]
+use refused_split::DeclaredSplit;
 
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
 pub(crate) const DEFAULT_BPE_MAX_SEQ_LEN: usize = 4_096;
@@ -46,7 +51,8 @@ enum PreTokenizeMode {
     /// splits the same way, but its lazy automaton builds states on each new thread
     /// and on text a thread has not seen, which the first encodes pay for.
     Qwen35,
-    /// Any other declared regex `Split`, run as declared.
+    /// Any other declared regex `Split`, run as declared. Needs the
+    /// `declared-patterns` feature.
     Declared(Arc<DeclaredSplit>),
 }
 
@@ -1413,7 +1419,7 @@ pub fn byte_decode_token(token_str: &str) -> String {
 /// declares one (#2911).
 ///
 /// The hand-written splitter runs only the exact pattern it implements; any
-/// other pattern runs as declared, and one this tokenizer cannot run is refused
+/// other pattern runs as declared, and one this build cannot run is refused
 /// rather than split by a different pattern. The `Split` must be `Isolated` and
 /// not inverted, and a `Sequence` may hold one regex `Split`.
 fn declared_pretokenize_mode(root: &JsonValue) -> Result<Option<PreTokenizeMode>, InferenceError> {
@@ -1850,47 +1856,7 @@ fn is_regex_letter(c: char) -> bool {
 /// inlines into the per-character pre-tokenizer loops.
 #[inline(never)]
 fn is_regex_letter_non_ascii(c: char) -> bool {
-    if !c.is_alphabetic() {
-        return false;
-    }
-    static LETTER: OnceLock<Option<UnicodeRanges>> = OnceLock::new();
-    match LETTER.get_or_init(|| unicode_class_ranges(r"\p{L}")) {
-        Some(ranges) => in_ranges(ranges, c),
-        None => !c.is_numeric() && !category::is_mark(c) && !category::is_symbol_other(c),
-    }
-}
-
-/// Inclusive character ranges of a Unicode class, sorted and non-overlapping.
-type UnicodeRanges = Box<[(char, char)]>;
-
-/// The ranges of a Unicode class, from the `regex-syntax` tables the `regex`
-/// crate compiles the same class from, so that one lookup answers what a match
-/// of the class against one character would.
-fn unicode_class_ranges(class: &str) -> Option<UnicodeRanges> {
-    let hir = regex_syntax::Parser::new().parse(class).ok()?;
-    match hir.kind() {
-        regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(set)) => Some(
-            set.ranges()
-                .iter()
-                .map(|range| (range.start(), range.end()))
-                .collect(),
-        ),
-        _ => None,
-    }
-}
-
-fn in_ranges(ranges: &[(char, char)], c: char) -> bool {
-    ranges
-        .binary_search_by(|&(start, end)| {
-            if end < c {
-                Ordering::Less
-            } else if start > c {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        })
-        .is_ok()
+    letters::is_letter(c)
 }
 
 /// `[\p{L}\p{M}]`, read from the same Unicode tables as [`is_regex_letter`].
@@ -1904,11 +1870,7 @@ fn is_regex_letter_or_mark(c: char) -> bool {
 
 #[inline(never)]
 fn is_regex_letter_or_mark_non_ascii(c: char) -> bool {
-    static LETTER_OR_MARK: OnceLock<Option<UnicodeRanges>> = OnceLock::new();
-    match LETTER_OR_MARK.get_or_init(|| unicode_class_ranges(r"[\p{L}\p{M}]")) {
-        Some(ranges) => in_ranges(ranges, c),
-        None => is_regex_letter_non_ascii(c) || category::is_mark(c),
-    }
+    letters::is_letter_or_mark(c)
 }
 
 /// `[^\r\n\p{L}\p{N}]?` followed by one or more `word` characters.

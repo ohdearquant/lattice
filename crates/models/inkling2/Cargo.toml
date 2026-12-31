@@ -19,7 +19,7 @@ test-utils = []
 [dependencies]
 lattice-arch.workspace = true
 lattice-inference-core.workspace = true
-lattice-tokenizer.workspace = true
+lattice-tokenizer = { workspace = true, features = ["declared-patterns"] }
 lattice-weights.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

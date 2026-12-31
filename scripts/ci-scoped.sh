@@ -77,6 +77,11 @@ if in_scope lattice-model-bert; then
     cargo test -p lattice-model-bert --examples
 fi
 
+if in_scope lattice-tokenizer; then
+    # On its own, without the `declared-patterns` feature other packages turn on.
+    cargo test -p lattice-tokenizer
+fi
+
 if in_scope lattice-encoder && [ "$(uname -sm)" = "Linux x86_64" ]; then
     ./scripts/check-encoder-fma.sh
 fi

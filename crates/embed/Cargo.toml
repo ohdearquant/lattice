@@ -133,6 +133,10 @@ native = [
 # without it, and `VisionEmbeddingModel::embed_image` then returns an error
 # instead of decoding the image.
 image = ["native", "lattice-model-qwen35/image", "lattice-model-embeddinggemma2/image"]
+# Loads a tokenizer file whose regex `Split` or `Replace` is not one the listed models declare.
+# Off by default: it brings in the `regex` packages, and no model in `EmbeddingModel` needs it.
+# Without it such a file is refused at load with an error that names this feature.
+declared-patterns = ["native", "lattice-tokenizer/declared-patterns"]
 # First-use model downloads for the native `embed` binary (its `--download-only`
 # flag and the implicit fetch inside `BertModel::from_pretrained`). Implies
 # `native` (downloads need the model crates) and forwards model I/O, BERT and Qwen3

@@ -1,6 +1,5 @@
 use crate::common::JsonValue;
 use lattice_inference_core::InferenceError;
-use regex::{NoExpand, Regex};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use unicode_segmentation::UnicodeSegmentation;
@@ -181,6 +180,68 @@ impl CharMap {
     }
 }
 
+/// The Replace regex the E5 and BGE-M3 tokenizer files declare: every run of two or more spaces.
+const SPACE_RUN: &str = " {2,}";
+
+#[derive(Debug, Clone)]
+enum Matcher {
+    /// [`SPACE_RUN`], matched by hand.
+    SpaceRun,
+    #[cfg(feature = "declared-patterns")]
+    Declared(regex::Regex),
+}
+
+impl Matcher {
+    fn compile(pattern: &str) -> Result<Self, InferenceError> {
+        if pattern == SPACE_RUN {
+            return Ok(Self::SpaceRun);
+        }
+        Self::declared(pattern)
+    }
+
+    #[cfg(feature = "declared-patterns")]
+    fn declared(pattern: &str) -> Result<Self, InferenceError> {
+        let regex = regex::Regex::new(pattern)
+            .map_err(|error| invalid(format!("Replace regex {pattern:?}: {error}")))?;
+        if regex.is_match("") {
+            return Err(invalid(format!(
+                "Replace regex {pattern:?} must not match the empty string"
+            )));
+        }
+        Ok(Self::Declared(regex))
+    }
+
+    #[cfg(not(feature = "declared-patterns"))]
+    fn declared(pattern: &str) -> Result<Self, InferenceError> {
+        Err(crate::common::needs_declared_patterns(
+            "SentencePiece Replace",
+            pattern,
+        ))
+    }
+
+    fn replace_all(&self, text: &str, content: &str) -> String {
+        match self {
+            Self::SpaceRun => replace_space_runs(text, content),
+            #[cfg(feature = "declared-patterns")]
+            Self::Declared(regex) => regex
+                .replace_all(text, regex::NoExpand(content))
+                .into_owned(),
+        }
+    }
+}
+
+fn replace_space_runs(text: &str, content: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("  ") {
+        output.push_str(&rest[..start]);
+        output.push_str(content);
+        rest = rest[start..].trim_start_matches(' ');
+    }
+    output.push_str(rest);
+    output
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Precompiled(CharMap),
@@ -190,7 +251,7 @@ enum Step {
     },
     Regex {
         pattern: String,
-        compiled: Regex,
+        matcher: Matcher,
         content: String,
     },
 }
@@ -253,7 +314,7 @@ impl Pipeline {
                 "encoder requires Precompiled followed by one Replace regex",
             ));
         };
-        if pattern != " {2,}" {
+        if pattern != SPACE_RUN {
             return Err(invalid("encoder requires the Replace regex ' {2,}'"));
         }
         if content != " " {
@@ -332,16 +393,9 @@ impl Pipeline {
                     });
                 } else if let Some(pattern) = pattern.get("Regex").and_then(JsonValue::as_str) {
                     validate_regex_pattern(pattern)?;
-                    let compiled = Regex::new(pattern)
-                        .map_err(|error| invalid(format!("Replace regex {pattern:?}: {error}")))?;
-                    if compiled.is_match("") {
-                        return Err(invalid(format!(
-                            "Replace regex {pattern:?} must not match the empty string"
-                        )));
-                    }
                     steps.push(Step::Regex {
                         pattern: pattern.to_owned(),
-                        compiled,
+                        matcher: Matcher::compile(pattern)?,
                         content,
                     });
                 } else {
@@ -364,8 +418,8 @@ impl Pipeline {
                 Step::Precompiled(map) => map.normalize(&value),
                 Step::Literal { pattern, content } => value.replace(pattern, content),
                 Step::Regex {
-                    compiled, content, ..
-                } => compiled.replace_all(&value, NoExpand(content)).into_owned(),
+                    matcher, content, ..
+                } => matcher.replace_all(&value, content),
             };
         }
         value

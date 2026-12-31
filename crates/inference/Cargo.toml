@@ -136,7 +136,7 @@ lattice-model-embeddinggemma2 = { workspace = true, optional = true }
 lattice-model-ernie45 = { workspace = true, optional = true }
 lattice-quant = { version = "0.23.0", path = "../quant" }
 lattice-router = { version = "0.23.0", path = "../router" }
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", features = ["declared-patterns"] }
 lattice-weights = { version = "0.23.0", path = "../weights" }
 
 
