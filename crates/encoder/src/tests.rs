@@ -916,7 +916,15 @@ fn both_kinds_of_lanes_give_the_same_bits() {
         ..SHAPE
     };
     let cases = [1, 2, 6, 7, 8, 15, 16, 17, 61].map(|count| (count, SHAPE));
-    for (count, shape) in cases.into_iter().chain([(17, wide)]) {
+    // Above 192 pieces this shape makes the feed-forward slice set the workspace size.
+    let split = Shape {
+        width: 16,
+        heads: 1,
+        feed_forward: 320,
+        layers: 1,
+        ..SHAPE
+    };
+    for (count, shape) in cases.into_iter().chain([(17, wide), (193, split)]) {
         let mut noise = Noise(count as u32);
         let hidden = noise.values(count * shape.width);
         let weights = noise.values(shape.weights());
