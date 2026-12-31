@@ -67,7 +67,7 @@ Other tracked files (the README excluded):
 
 | Extension | Files | Size  |
 | --------- | ----- | ----- |
-| `.toml`   | 1     | 675 B |
+| `.toml`   | 1     | 706 B |
 
 <!-- generated:stats:end -->
 
@@ -91,7 +91,7 @@ The manifest declares no features.
 
 ### Workspace dependencies
 
-- Depends on: `lattice-compute`, `lattice-inference-core`, `lattice-weights`
+- Depends on: `lattice-compute` (no default features; features `parallel`), `lattice-inference-core`, `lattice-weights`
 - Used by: `lattice-inference`
 
 <!-- generated:dependencies:end -->
