@@ -13,8 +13,14 @@
 //! a BPE tokenizer or in the `Replace` of a SentencePiece normalizer. The crate
 //! implements the ones that Qwen, GPT-style and E5 files use. A file with any
 //! other expression there is refused at load unless the `declared-patterns`
-//! feature is on, which adds the `regex` crate. A `Split` declared by a
-//! WordPiece or Unigram file is not run and gives no error.
+//! feature is on, which adds the `regex` crate.
+//!
+//! WordPiece accepts `BertPreTokenizer`. Unigram accepts `Metaspace` alone or
+//! after `WhitespaceSplit`. The supported Metaspace settings are `▁` (U+2581),
+//! `prepend_scheme = "always"`, `add_prefix_space = true` and `split = true`.
+//! Omitted settings use these defaults. Both loaders accept a missing or null
+//! `pre_tokenizer`. They reject other steps, including `Split`, and incompatible
+//! settings even with `declared-patterns` enabled.
 
 mod base64;
 pub mod bpe;

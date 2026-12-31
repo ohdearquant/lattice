@@ -27,8 +27,16 @@ BPE tokenizer or in the `Replace` of a SentencePiece normalizer. This crate
 implements the ones that Qwen, GPT-style and E5 files use. The
 `declared-patterns` feature, off by default, runs any other expression with the
 `regex` crate. Without it, such a file is refused at load, and the error names
-the feature. A `Split` declared by a WordPiece or Unigram file is not run and
-gives no error, with or without the feature.
+the feature.
+
+## Pre-tokenizers
+
+WordPiece accepts `BertPreTokenizer`. Unigram accepts `Metaspace` alone or
+after `WhitespaceSplit`. The supported Metaspace settings are `▁` (U+2581),
+`prepend_scheme = "always"`, `add_prefix_space = true` and `split = true`.
+Omitted settings use these defaults. Both loaders accept a missing or null
+`pre_tokenizer`. They reject other steps, including `Split`, and incompatible
+settings even with `declared-patterns` enabled.
 
 ## Crate reference
 
