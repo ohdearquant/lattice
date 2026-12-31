@@ -122,7 +122,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch` (optional, enabled by `paddleocr-vl`), `lattice-compute`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-tokenizer` (optional, enabled by `paddleocr-vl`), `lattice-weights`
+- Depends on: `lattice-arch` (optional, enabled by `paddleocr-vl`), `lattice-compute` (no default features; features `parallel`), `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-tokenizer` (optional, enabled by `paddleocr-vl`; no default features), `lattice-weights`
 - Used by: `lattice-inference` (optional)
 
 <!-- generated:dependencies:end -->

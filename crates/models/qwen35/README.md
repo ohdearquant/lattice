@@ -355,10 +355,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code   | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ------ | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 222   | 112167 | 21003   | 9296  | 1633  | 543         | 195      |
+| `src/`      | 222   | 112169 | 21003   | 9296  | 1633  | 543         | 195      |
 | `tests/`    | 3     | 262    | 7       | 16    | 7     | 0           | 0        |
 | `examples/` | 2     | 167    | 4       | 10    | 1     | 0           | 0        |
-| total       | 227   | 112596 | 21014   | 9322  | 1641  | 543         | 195      |
+| total       | 227   | 112598 | 21014   | 9322  | 1641  | 543         | 195      |
 
 Other tracked files (the README excluded):
 
@@ -366,7 +366,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | --------- |
 | `.json`   | 4     | 28.2 KiB  |
 | `.metal`  | 10    | 195.6 KiB |
-| `.toml`   | 1     | 1.8 KiB   |
+| `.toml`   | 1     | 2.0 KiB   |
 
 <!-- generated:stats:end -->
 
@@ -382,7 +382,7 @@ No Markdown files besides this README.
 
 ### Features
 
-Default set: empty. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
+Default set: `parallel`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
 - `bench-internals`: Enables `lattice-compute/bench-internals`.
 - `f16`: Enables `lattice-weights/f16`.
@@ -390,6 +390,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 - `gdn-state-observer`: Experimental CPU GDN state-health observations, compiled out by default. Enables nothing.
 - `image`: Enables `dep:image`.
 - `metal-gpu`: Enables `dep:metal`, `dep:objc`, `dep:lattice-fann`, `dep:lattice-metal-runtime`, `lattice-metal-runtime/metal-gpu`, `lattice-lora/safetensors`.
+- `parallel` (default): Runs large work on Rayon's shared thread pool. Enables `lattice-inference-core/parallel`.
 - `router-learning`: Enables nothing.
 - `serving-support`: Enables nothing.
 - `signpost`: Enables nothing.
@@ -402,8 +403,8 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-compute`, `lattice-fann` (optional, enabled by `metal-gpu`), `lattice-grammar`, `lattice-inference-core`, `lattice-lora`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`), `lattice-model-io` (no default features), `lattice-quant`, `lattice-tokenizer`, `lattice-weights`
-- Dev-depends on: `lattice-compute` (features `test-utils`), `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
+- Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-fann` (optional, enabled by `metal-gpu`), `lattice-grammar`, `lattice-inference-core`, `lattice-lora`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`), `lattice-model-io` (no default features), `lattice-quant`, `lattice-tokenizer` (no default features), `lattice-weights`
+- Dev-depends on: `lattice-compute` (no default features; features `test-utils`), `lattice-inference-core` (features `parallel`), `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional), `lattice-router` (optional), `lattice-serve`, `lattice-tune` (optional)
 - Used in tests by: `lattice-backward`, `lattice-inference`, `lattice-router`
 

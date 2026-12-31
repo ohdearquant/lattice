@@ -357,7 +357,7 @@ Other tracked files (the README excluded):
 | `.md`     | 4     | 94.6 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
-| `.toml`   | 2     | 21.3 KiB  |
+| `.toml`   | 2     | 21.4 KiB  |
 | `.txt`    | 2     | 452.9 KiB |
 
 <!-- generated:stats:end -->
@@ -413,8 +413,8 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-backward` (optional, enabled by `train-backward`), `lattice-compute`, `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`, `router-learning`), `lattice-forecast`, `lattice-grammar`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`, `wgpu-gpu`), `lattice-model-bert` (optional, enabled by `bert`; no default features), `lattice-model-embeddinggemma2` (optional, enabled by `embeddinggemma2`), `lattice-model-ernie45` (optional, enabled by `ernie45`), `lattice-model-gemma4` (optional, enabled by `gemma4`; no default features), `lattice-model-io` (no default features), `lattice-model-qwen3-embedding` (optional, enabled by `qwen3`, `wgpu-gpu`; no default features), `lattice-model-qwen35` (optional, enabled by `gdn-state-observer`, `qwen35`), `lattice-quant`, `lattice-router`, `lattice-tokenizer`, `lattice-weights`
-- Dev-depends on: `lattice-model-gemma4` (no default features; features `test-utils`), `lattice-model-io` (no default features; features `test-utils`), `lattice-model-qwen35` (features `test-utils`), `lattice-weights` (features `test-utils`)
+- Depends on: `lattice-arch`, `lattice-backward` (optional, enabled by `train-backward`), `lattice-compute` (no default features), `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`, `router-learning`), `lattice-forecast`, `lattice-grammar`, `lattice-inference-core` (features `parallel`, `tracing`), `lattice-metal-runtime` (optional, enabled by `metal-gpu`, `wgpu-gpu`), `lattice-model-bert` (optional, enabled by `bert`; no default features), `lattice-model-embeddinggemma2` (optional, enabled by `embeddinggemma2`; no default features), `lattice-model-ernie45` (optional, enabled by `ernie45`), `lattice-model-gemma4` (optional, enabled by `gemma4`; no default features), `lattice-model-io` (no default features), `lattice-model-qwen3-embedding` (optional, enabled by `qwen3`, `wgpu-gpu`; no default features), `lattice-model-qwen35` (optional, enabled by `gdn-state-observer`, `qwen35`; no default features), `lattice-quant`, `lattice-router`, `lattice-tokenizer` (no default features; features `declared-patterns`), `lattice-weights`
+- Dev-depends on: `lattice-model-gemma4` (no default features; features `test-utils`), `lattice-model-io` (no default features; features `test-utils`), `lattice-model-qwen35` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
 - Used by: `lattice-serve`, `lattice-tune` (optional)
 - Used in tests by: `lattice-embed`, `lattice-serve`
 
@@ -517,37 +517,37 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 
 The newest Criterion point estimates `bench-update.yml` stored on the `perf-baselines` branch, from the `elementwise_cpu_bench` target. They come from GitHub-hosted runners and serve as trend data between commits, not as a performance claim; a claim needs a paired A/B (`make bench-compare`).
 
-- `aarch64-linux`: commit `cded3e83b408`, recorded 2026-12-30T16:50:52+00:00
-- `x86_64-linux`: commit `cded3e83b408`, recorded 2026-12-30T16:52:45+00:00
+- `aarch64-linux`: commit `72e07c8ab1bf`, recorded 2026-12-31T04:27:25+00:00
+- `x86_64-linux`: commit `72e07c8ab1bf`, recorded 2026-12-31T04:26:57+00:00
 
 <details>
 <summary>23 benchmarks</summary>
 
 | Benchmark                                          | `aarch64-linux` | `x86_64-linux` |
 | -------------------------------------------------- | --------------- | -------------- |
-| `add_bias_gelu/4096`                               | 6.88 µs         | 2.15 µs        |
-| `add_bias_gelu/896`                                | 1.50 µs         | 443.5 ns       |
-| `elementwise_mul/4096`                             | 328.9 ns        | 245.2 ns       |
-| `gelu/4096`                                        | 6.53 µs         | 2.38 µs        |
-| `gelu/896`                                         | 1.43 µs         | 406.2 ns       |
-| `l2_normalize/dispatched/1024`                     | 125.9 ns        | 100.4 ns       |
-| `l2_normalize/dispatched/384`                      | 54.1 ns         | 40.9 ns        |
-| `l2_normalize/dispatched/4096`                     | 472.5 ns        | 421.3 ns       |
-| `l2_normalize/ordered_f64_v1/1024`                 | 986.8 ns        | 1.07 µs        |
-| `l2_normalize/ordered_f64_v1/384`                  | 369.5 ns        | 403.0 ns       |
-| `l2_normalize/ordered_f64_v1/4096`                 | 4.01 µs         | 4.27 µs        |
-| `layer_norm/4096`                                  | 2.20 µs         | 718.9 ns       |
-| `layer_norm/896`                                   | 488.7 ns        | 169.5 ns       |
-| `residual_add_layer_norm/fused/hidden384_seq128`   | 29.78 µs        | 14.07 µs       |
-| `residual_add_layer_norm/fused/hidden768_seq128`   | 57.92 µs        | 25.47 µs       |
-| `residual_add_layer_norm/unfused/hidden384_seq128` | 62.06 µs        | 39.71 µs       |
-| `residual_add_layer_norm/unfused/hidden768_seq128` | 122.44 µs       | 75.36 µs       |
-| `rms_norm/4096`                                    | 653.7 ns        | 31.41 µs       |
-| `rms_norm/896`                                     | 151.6 ns        | 7.46 µs        |
-| `silu_inplace/4096`                                | 5.25 µs         | 8.46 µs        |
-| `silu_inplace/896`                                 | 1.15 µs         | 1.79 µs        |
-| `softmax_attention/128`                            | 19.92 µs        | 7.69 µs        |
-| `softmax_attention/512`                            | 315.36 µs       | 120.42 µs      |
+| `add_bias_gelu/4096`                               | 6.37 µs         | 1.79 µs        |
+| `add_bias_gelu/896`                                | 1.40 µs         | 381.4 ns       |
+| `elementwise_mul/4096`                             | 378.3 ns        | 178.1 ns       |
+| `gelu/4096`                                        | 6.12 µs         | 1.59 µs        |
+| `gelu/896`                                         | 1.34 µs         | 346.7 ns       |
+| `l2_normalize/dispatched/1024`                     | 139.4 ns        | 61.7 ns        |
+| `l2_normalize/dispatched/384`                      | 62.0 ns         | 27.6 ns        |
+| `l2_normalize/dispatched/4096`                     | 522.6 ns        | 218.0 ns       |
+| `l2_normalize/ordered_f64_v1/1024`                 | 2.19 µs         | 974.1 ns       |
+| `l2_normalize/ordered_f64_v1/384`                  | 823.4 ns        | 368.6 ns       |
+| `l2_normalize/ordered_f64_v1/4096`                 | 8.72 µs         | 3.97 µs        |
+| `layer_norm/4096`                                  | 2.05 µs         | 642.8 ns       |
+| `layer_norm/896`                                   | 463.9 ns        | 143.7 ns       |
+| `residual_add_layer_norm/fused/hidden384_seq128`   | 27.56 µs        | 10.64 µs       |
+| `residual_add_layer_norm/fused/hidden768_seq128`   | 55.01 µs        | 19.61 µs       |
+| `residual_add_layer_norm/unfused/hidden384_seq128` | 68.02 µs        | 33.70 µs       |
+| `residual_add_layer_norm/unfused/hidden768_seq128` | 134.63 µs       | 64.57 µs       |
+| `rms_norm/4096`                                    | 573.9 ns        | 394.2 ns       |
+| `rms_norm/896`                                     | 136.7 ns        | 116.8 ns       |
+| `silu_inplace/4096`                                | 4.91 µs         | 5.86 µs        |
+| `silu_inplace/896`                                 | 1.08 µs         | 1.29 µs        |
+| `softmax_attention/128`                            | 19.44 µs        | 5.67 µs        |
+| `softmax_attention/512`                            | 307.28 µs       | 88.92 µs       |
 
 </details>
 
