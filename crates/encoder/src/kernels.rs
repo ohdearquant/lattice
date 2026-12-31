@@ -30,7 +30,8 @@ pub(crate) struct Rows<'a> {
 /// `out = start + a · b` for as many rows of `a` as `out` has, which start `out_stride` values apart.
 ///
 /// `b` holds its columns in panels of [`PANEL`], `[columns / PANEL][inner][PANEL]`. `start` is one
-/// row that is added to every row of the product.
+/// row that is added to every row of the product. A matrix unit needs `room` for the rows of `a`, up
+/// to the next multiple of [`PANEL`] rows.
 #[inline(always)]
 pub(crate) fn product<L: Lanes>(
     a: Rows<'_>,
@@ -39,8 +40,13 @@ pub(crate) fn product<L: Lanes>(
     start: Option<&[f32]>,
     out: &mut [f32],
     out_stride: usize,
+    room: &mut [f32],
 ) {
     let count = out.len().div_ceil(out_stride);
+    if L::MATRIX {
+        L::turn(a, count, inner, room);
+        return L::multiply(room, b, inner, start, out, out_stride);
+    }
     for (p, panel) in b.chunks_exact(inner * PANEL).enumerate() {
         let start = start.map_or([[0.0; 4]; 4], |row| blocks(row)[p]);
         let panel = blocks(panel);

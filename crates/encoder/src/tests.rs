@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Write;
 
 #[cfg(target_arch = "aarch64")]
-type Fast = crate::lanes::Neon;
+type Fast = crate::lanes::Neon<false>;
 #[cfg(not(target_arch = "aarch64"))]
 type Fast = Plain;
 
@@ -750,7 +750,7 @@ fn a_product_is_the_sum_of_its_terms() {
             data: &a,
             stride: a_stride,
         };
-        product::<Fast>(rows, &b, inner, Some(&start), &mut out, out_stride);
+        product::<Fast>(rows, &b, inner, Some(&start), &mut out, out_stride, &mut []);
         for (r, out) in out.chunks(out_stride).enumerate() {
             for (c, x) in out[..columns].iter().enumerate() {
                 let terms = (0..inner).map(|k| {
@@ -937,6 +937,111 @@ fn both_kinds_of_lanes_give_the_same_bits() {
                 ),
                 "{count} pieces, feed-forward width {}",
                 shape.feed_forward
+            );
+        }
+    }
+}
+
+/// Every size of a product, and every value that rounding, zeros and overflow treat in a special way.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn the_matrix_unit_gives_the_bits_of_the_lanes() {
+    use crate::lanes::{Neon, matrix};
+
+    if !matrix::present() {
+        eprintln!("skipped: this processor has no matrix unit");
+        return;
+    }
+    assert!(matrix::free());
+    let special = [
+        -0.0,
+        0.0,
+        1e-40,
+        -1e-45,
+        3e38,
+        -3e38,
+        f32::MIN_POSITIVE,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let bits = |x: &f32| if x.is_nan() { u32::MAX } else { x.to_bits() };
+    let mut noise = Noise(11);
+    for inner in [1, 2, 3, 4, 5, 15, 16, 17, 37, 64, 384] {
+        for columns in [1, 2, 3, 5].map(|panels| panels * PANEL) {
+            for count in (1..=35).chain([64, 65]) {
+                let (stride, out_stride) = (inner + 3, columns + 5);
+                let mut a = noise.values(count * stride);
+                let mut b = noise.values(inner * columns);
+                let start = noise.values(columns);
+                // Thirds use all the bits, so that every sum is rounded.
+                a.iter_mut().chain(&mut b).for_each(|x| *x /= 3.0);
+                for (i, x) in special.into_iter().enumerate() {
+                    if count % 3 == 0 {
+                        let at = (i * 31 + count) % a.len();
+                        a[at] = x;
+                    }
+                    if count % 5 == 0 {
+                        let at = (i * 47 + count) % b.len();
+                        b[at] = x;
+                    }
+                }
+                // The last row of both ends with its last value.
+                let a = &a[..a.len() - 3];
+                let rows = Rows { data: a, stride };
+                let size = count * out_stride - 5;
+                for start in [None, Some(&start[..])] {
+                    let (mut lanes, mut unit) = (vec![9.0; size], vec![9.0; size]);
+                    let mut room = vec![f32::NAN; count.next_multiple_of(PANEL) * inner];
+                    let to = &mut lanes;
+                    product::<Neon<false>>(rows, &b, inner, start, to, out_stride, &mut []);
+                    let to = &mut unit;
+                    product::<Neon<true>>(rows, &b, inner, start, to, out_stride, &mut room);
+                    assert!(
+                        lanes.iter().map(bits).eq(unit.iter().map(bits)),
+                        "{count} rows, {inner} terms, {columns} columns, start {}",
+                        start.is_some()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn both_paths_of_a_processor_with_a_matrix_unit_agree() {
+    use crate::lanes::{Neon, matrix};
+
+    if !matrix::present() {
+        eprintln!("skipped: this processor has no matrix unit");
+        return;
+    }
+    // From 193 pieces on, the two paths divide a text into other blocks.
+    let narrow = Shape {
+        width: 48,
+        heads: 3,
+        feed_forward: 32,
+        ..SHAPE
+    };
+    for shape in [SHAPE, narrow] {
+        for count in [1, 9, 16, 17, 33, 192, 193, 300, 512] {
+            let mut noise = Noise(count as u32);
+            let hidden = noise.values(count * shape.width);
+            let weights = noise.values(shape.weights());
+            let run = |hidden, unit: bool| {
+                let (output, stop) = (Output::Unit, &mut || false);
+                if unit {
+                    layers::<Neon<true>>(shape, &weights, hidden, output, stop)
+                } else {
+                    layers::<Neon<false>>(shape, &weights, hidden, output, stop)
+                }
+            };
+            let (unit, lanes) = (run(hidden.clone(), true), run(hidden, false));
+            assert_eq!(
+                bits(&unit.unwrap()),
+                bits(&lanes.unwrap()),
+                "{count} pieces"
             );
         }
     }

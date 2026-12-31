@@ -39,10 +39,12 @@ fn rows(data: &[f32], stride: usize) -> Rows<'_> {
 // On x86-64 `project` and `normalize` must be inlined, see `lanes::forward`. Arm does not need it,
 // and with both inlined a text took 4 to 7 percent longer on an Apple M5 Pro.
 
-/// The `head` output columns of `matrix` from `at` on, for every row of `from`.
+/// The `head` output columns of `matrix` from `at` on, for every row of `from`. A matrix unit reads
+/// the rows from `turned`.
 #[cfg_attr(not(target_arch = "aarch64"), inline(always))]
 fn project<L: Lanes>(
     from: Rows<'_>,
+    turned: &[f32],
     matrix: &[f32],
     bias: &[f32],
     at: usize,
@@ -51,7 +53,11 @@ fn project<L: Lanes>(
 ) {
     let width = from.stride;
     let panels = &matrix[at * width..][..head * width];
-    product::<L>(from, panels, width, Some(&bias[at..]), out, width);
+    let bias = Some(&bias[at..]);
+    if L::MATRIX {
+        return L::multiply(turned, panels, width, bias, out, width);
+    }
+    product::<L>(from, panels, width, bias, out, width, &mut []);
 }
 
 /// Adds `change` to `hidden` and normalizes with the next two weights.
@@ -92,12 +98,20 @@ pub(crate) fn layers<L: Lanes>(
     let [block, projection, feed] = if count <= 192 {
         [count; 3]
     } else {
-        [6, 3, 4].map(|passes| count.div_ceil(6 * passes) * 6)
+        let step = if L::MATRIX { 2 * PANEL } else { 6 };
+        [6, 3, 4].map(|passes| count.div_ceil(step * passes) * step)
     };
     let chunk = projection * width;
     let attention = count * head + block * keys + keys * head + block;
     let inner = shape.feed_forward;
     let mut work = vec![0.0; (len + attention.max(chunk)).max(feed * (width + inner))];
+    let mut room = Vec::new();
+    if L::MATRIX {
+        let [block, feed] = [block, feed].map(|rows| rows.next_multiple_of(PANEL));
+        let feed = feed * inner.max(width);
+        room.resize((keys * width + block * count.max(head)).max(feed), 0.0);
+    }
+    let turned = if L::MATRIX { keys * width } else { 0 };
 
     normalize::<L>(&mut hidden, &work[..len], &mut weights, width, eps);
     for layer in 0..shape.layers {
@@ -111,15 +125,33 @@ pub(crate) fn layers<L: Lanes>(
         let (matrix, bias) = (weights.take(3 * width * width), weights.take(3 * width));
         // A head's output columns can hold K and V until packed, then Q until its scores are ready.
         let from = rows(&hidden, width);
+        let (turned, spare) = room.split_at_mut(turned);
+        L::turn(from, count, width, turned);
         for at in (0..width).step_by(head) {
-            project::<L>(from, matrix, bias, width + at, &mut context[at..], head);
+            project::<L>(
+                from,
+                turned,
+                matrix,
+                bias,
+                width + at,
+                &mut context[at..],
+                head,
+            );
             for (i, key) in context.chunks_exact(width).enumerate() {
                 let panel = &mut packed[i / PANEL * PANEL * head..][..PANEL * head];
                 for (lanes, x) in panel.chunks_exact_mut(PANEL).zip(&key[at..]) {
                     lanes[i % PANEL] = *x;
                 }
             }
-            project::<L>(from, matrix, bias, 2 * width + at, &mut context[at..], head);
+            project::<L>(
+                from,
+                turned,
+                matrix,
+                bias,
+                2 * width + at,
+                &mut context[at..],
+                head,
+            );
             for (i, value) in context.chunks_exact(width).enumerate() {
                 for (panel, x) in values
                     .chunks_exact_mut(PANEL * count)
@@ -128,16 +160,16 @@ pub(crate) fn layers<L: Lanes>(
                     panel[i * PANEL..][..PANEL].copy_from_slice(x);
                 }
             }
-            project::<L>(from, matrix, bias, at, &mut context[at..], head);
+            project::<L>(from, turned, matrix, bias, at, &mut context[at..], head);
             for part in context.chunks_mut(block * width) {
                 let scores = &mut scores[..part.len() / width * keys];
                 let queries = rows(&part[at..], width);
-                product::<L>(queries, packed, head, None, scores, keys);
+                product::<L>(queries, packed, head, None, scores, keys, spare);
                 for (row, sum) in scores.chunks_exact_mut(keys).zip(sums.iter_mut()) {
                     *sum = weigh::<L>(&mut row[..count], scale);
                 }
                 let factors = rows(scores, keys);
-                product::<L>(factors, values, count, None, &mut part[at..], width);
+                product::<L>(factors, values, count, None, &mut part[at..], width, spare);
                 for (row, sum) in part.chunks_exact_mut(width).zip(sums.iter()) {
                     for x in &mut row[at..at + head] {
                         *x /= sum;
@@ -149,7 +181,15 @@ pub(crate) fn layers<L: Lanes>(
         let norm = weights.take(2 * width);
         for (data, part) in hidden.chunks_mut(chunk).zip(context.chunks(chunk)) {
             let change = &mut buffer[..data.len()];
-            product::<L>(rows(part, width), matrix, width, Some(bias), change, width);
+            product::<L>(
+                rows(part, width),
+                matrix,
+                width,
+                Some(bias),
+                change,
+                width,
+                &mut room,
+            );
             normalize::<L>(data, change, &mut Weights(norm), width, eps);
         }
 
@@ -160,9 +200,25 @@ pub(crate) fn layers<L: Lanes>(
         for data in hidden.chunks_mut(feed * width) {
             let (out, wide) = work.split_at_mut(data.len());
             let wide = &mut wide[..data.len() / width * inner];
-            product::<L>(rows(data, width), up, width, Some(first), wide, inner);
+            product::<L>(
+                rows(data, width),
+                up,
+                width,
+                Some(first),
+                wide,
+                inner,
+                &mut room,
+            );
             gelu::<L>(wide);
-            product::<L>(rows(wide, inner), down, inner, Some(last), out, width);
+            product::<L>(
+                rows(wide, inner),
+                down,
+                inner,
+                Some(last),
+                out,
+                width,
+                &mut room,
+            );
             add_and_normalize::<L>(data, out, scale, shift, eps);
         }
     }
