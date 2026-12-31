@@ -247,8 +247,9 @@ The multilingual-e5-small sentence encoder on the CPU with the standard library 
 that accept no outside packages. Stability tier: Unstable.
 
 Modules: `file` (the converted model file), `tokenizer` (word pieces), `forward` and `kernels` (the
-layers), `lanes` (NEON and plain Rust, with the same bits), `strict` (the entry for stored vectors, which
-checks the file against a pin and refuses long text), `write` (the writer, behind a feature).
+layers), `lanes` (NEON, the matrix unit of Apple processors and plain Rust, with the same bits), `strict`
+(the entry for stored vectors, which checks the file against a pin and refuses long text), `write` (the
+writer, behind a feature).
 
 Key design: one file and one text give the same vector on every processor. The decision record is
 [EMB0001](decisions/EMB-embedding/0001-encoder-without-packages/ADR.md).

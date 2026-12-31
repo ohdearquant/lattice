@@ -73,7 +73,15 @@ with one order for all additions and with products that are added in a single ro
 instructions, and in plain Rust for every other processor. On x86-64 the plain form is compiled a second time for AVX2
 and FMA, which changes the speed and not the bits. An x86-64 processor without these two runs the plain form as it is.
 Each product with a single rounding is then computed in software, which is slow. The crate accepts such a processor and
-does not warn. The exponential and the GELU are computed in the crate, because the mathematical library of a system may
+does not warn.
+
+Apple processors from the M4 on have a matrix unit (SME2) that adds 256 products at a time, each to its own sum and in a
+single rounding. On macOS the crate gives it the matrix products, in the order of the lanes, so the bits stay the same.
+Everything else runs on the lanes. The crate asks for the unit at each text. It takes the lanes for all of a text when
+the vectors of the unit do not hold 16 values, or when the calling thread has work of its own in the unit. The memory of
+a call grows by the rows that the unit reads as columns, about 1 MB for 512 pieces.
+
+The exponential and the GELU are computed in the crate, because the mathematical library of a system may
 round in its own way. The name of the vector space (D9) therefore names no processor.
 
 The promise is about numbers, not about the bits inside a NaN, and it does not cover a process that has changed how its
@@ -160,8 +168,8 @@ Violated when: a text can be encoded without a role, or a call returns a vector 
 
 ### D10: Unsafe code in one file
 
-`lanes.rs` holds the NEON instructions and the call of the AVX2 build, and all unsafe code of the crate. The compiler
-refuses unsafe code in every other file.
+`lanes.rs` holds the NEON instructions, the call of the AVX2 build, the assembly for the matrix unit with the system call
+that asks for it, and all unsafe code of the crate. The compiler refuses unsafe code in every other file.
 
 Violated when: another file of the crate allows unsafe code.
 
@@ -207,6 +215,8 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 - **Map the file into memory.** It saves the copy of the layers. It needs unsafe code, and a file that gets shorter
   while it is mapped ends the process.
 - **Weights in full precision.** The file took 481,444,351 bytes instead of 246,827,263, with the same vectors.
+- **The matrix products of the Accelerate library.** It uses the same unit and comes with macOS. It does not promise
+  equal bits on another processor or system.
 - **Weights in 8 bits.** They would make the file smaller and the matrix products faster. They change the vectors, so
   they need a measurement of quality of their own. The file has a version, so they can come later.
 - **The vectors of the existing encoder.** For equal bits this crate would need its matrix kernel of each system. Its
@@ -240,6 +250,9 @@ CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manua
 - D2 appendix 04
 - D3 test `crates/encoder/src/tests.rs::a_vector_has_the_recorded_bits`
 - D3 test `crates/encoder/src/tests.rs::both_kinds_of_lanes_give_the_same_bits`
+- D3 test `crates/encoder/src/tests.rs::the_matrix_unit_gives_the_bits_of_the_lanes`
+- D3 test `crates/encoder/src/tests.rs::both_paths_of_a_processor_with_a_matrix_unit_agree`
+- D3 test `crates/encoder/src/lanes.rs::a_thread_that_uses_the_matrix_unit_gets_the_lanes`
 - D4 test `crates/encoder/src/tests.rs::a_model_file_has_the_recorded_bytes`
 - D4 test `crates/encoder/src/tests.rs::half_precision_holds_a_weight_or_the_writer_refuses_it`
 - D4 test `crates/encoder/src/tests.rs::the_writer_refuses_an_id_without_a_word_row`
@@ -260,6 +273,7 @@ CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manua
 - D3: the time of one text against the existing encoder, on Linux on arm64. `lattice-encoder`.
 - D3: the time of one text on an x86-64 processor without AVX2 and FMA. `lattice-encoder`.
 - D3: a run of the recorded texts on Linux on arm64 itself. `lattice-encoder`.
+- D3: a machine of the hosted checks with a matrix unit. Without one its three tests say so and pass. `lattice-encoder`.
 - D6: word rows of 768 bytes from a slow disk. `lattice-encoder`.
 
 ## References
