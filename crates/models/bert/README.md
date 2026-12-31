@@ -67,7 +67,7 @@ Targets declared by the manifest, including the ones Cargo discovers by director
 
 - lib (1): `lattice_model_bert`
 - example (4): `convert_encoder`, `embedding_pair_producer`, `encoder_cost`, `retrieval_quality`
-- test (3): `bert_cross_encoder_pooler`, `encoder_file`, `packed_attention_allocations`
+- test (4): `bert_cross_encoder_pooler`, `encoder_file`, `load_memory`, `packed_attention_allocations`
 
 <!-- generated:layout:end -->
 
@@ -79,10 +79,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 26    | 6471 | 737     | 537   | 100   | 66          | 1        |
-| `tests/`    | 4     | 946  | 20      | 58    | 17    | 2           | 9        |
-| `examples/` | 5     | 706  | 37      | 42    | 2     | 0           | 0        |
-| total       | 35    | 8123 | 794     | 637   | 119   | 68          | 10       |
+| `src/`      | 26    | 6542 | 744     | 540   | 101   | 66          | 1        |
+| `tests/`    | 5     | 1045 | 30      | 71    | 18    | 2           | 16       |
+| `examples/` | 5     | 896  | 42      | 52    | 6     | 0           | 0        |
+| total       | 36    | 8483 | 816     | 663   | 125   | 68          | 17       |
 
 Other tracked files (the README excluded):
 
