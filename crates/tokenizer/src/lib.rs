@@ -16,6 +16,7 @@ mod category;
 pub mod common;
 mod detokenize;
 pub mod gemma_bpe;
+mod normalization;
 pub mod prompt;
 pub mod sentencepiece;
 pub mod wordpiece;

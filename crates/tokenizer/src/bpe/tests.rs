@@ -1975,6 +1975,18 @@ fn bpe_matches_a_normalized_added_token_in_the_normalized_text() {
 }
 
 #[test]
+fn raw_spelling_precedes_nfc_added_tokens() {
+    let added = r#"[{"id":50,"content":"A\u030a","special":false,"normalized":false},{"id":51,"content":"\u00c5","special":false,"normalized":true}]"#;
+    for normalizer in NFC_NORMALIZERS {
+        let bpe =
+            BpeTokenizer::from_tokenizer_json_str(&added_token_json(normalizer, added)).unwrap();
+        assert_eq!(bpe.tokenize_to_ids("A\u{30a}"), [50]);
+        assert_eq!(bpe.tokenize_to_ids("\u{c5}"), [51]);
+        assert_eq!(bpe.tokenize_to_ids("A\u{30a}\u{c5}"), [50, 51]);
+    }
+}
+
+#[test]
 fn bpe_matches_raw_added_tokens_before_normalized_ones() {
     let added = r#"[{"id":60,"content":"ab","special":false,"normalized":true},{"id":61,"content":"bc","special":false,"normalized":false}]"#;
     let tokenizer =
