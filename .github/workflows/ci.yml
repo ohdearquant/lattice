@@ -174,31 +174,16 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
             echo "→ docs-only change: full matrix skipped"
           fi
-      # `ci` has no macOS leg. Its macOS work (`scripts/ci.sh` and the steps
-      # after it) runs as the first steps of the macOS leg of `feature-matrix`,
-      # so one macOS runner builds the workspace once and the feature steps
-      # reuse that build, instead of two macOS jobs each restoring a cache and
-      # compiling the workspace on their own. Measured on one run before the
-      # fold: `CI (macos-latest)` 25.9 min and `feature-matrix (macos-latest)`
-      # 37.8 min. A draft PR cannot merge, so paying the macOS leg on every
-      # draft push buys nothing the ready-flip does not buy again, while the
-      # runs that CAN merge queue behind it.
+      # feature-matrix runs scripts/ci.sh first to reuse its workspace build.
+      # Before the fold, one run took 25.9 min in CI (macos-latest) and
+      # 37.8 min in feature-matrix (macos-latest). Keep a single workspace build.
+      # ios-cross runs host checks after its iOS artifact check and host setup.
       #
-      # The matrix is computed here rather than guarded with a job-level `if`
-      # because `jobs.<id>.if` is evaluated BEFORE matrix expansion and cannot
-      # see `matrix.os`. A job-level condition would therefore skip the whole
-      # matrix, taking the Linux legs with it — and those must keep running on
-      # drafts, since they are what catches ordinary compile breakage early.
-      #
-      # Dropping a combination is safe for branch protection because the
-      # required context is `ci-gate`, not the matrix-expanded names; see the
-      # rollout note at the top of this file. `ci-gate` fails closed on drafts
-      # so a draft is never reported as fully verified.
-      #
-      # `= "true"` against an empty default rather than a `== false`
-      # comparison: on push, merge_group and workflow_dispatch there is no
-      # pull_request object at all, so the value arrives empty and the full
-      # matrix must run. Empty is the arm that must not be skipped.
+      # Job conditions run before matrix expansion. Select the OS list here
+      # so drafts still test Linux and ready_for_review restores macOS.
+      # Only an explicit draft defers macOS. Push and merge_group omit the flag.
+      # Keep ios-cross in sync. The required ci-gate checks both jobs and
+      # rejects draft code changes even when every Linux leg passes.
       - id: oslist
         env:
           IS_DRAFT: ${{ github.event.pull_request.draft }}
@@ -381,10 +366,10 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
       - name: ERNIE4.5 — PaddleOCR-VL tests (macOS)
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-latest' && github.event.action == 'reopened'
         run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
       - name: ERNIE4.5 — Metal and PaddleOCR-VL tests
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-latest' && github.event.action == 'reopened'
         run: cargo test --locked -p lattice-model-ernie45 --lib --features f16,image,metal-gpu,paddleocr-vl
       # Compiles and links every lattice-inference bench target the bench
       # features select, in the bench profile, without running one. The
@@ -908,16 +893,16 @@ jobs:
             exit 1
           fi
       - name: inference router admission Metal integration clippy
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event.action == 'reopened'
         run: |
           cargo clippy --locked -p lattice-inference --all-targets --features serving-support,f16,metal-gpu,router-learning -- -D warnings
           cargo clippy --locked -p lattice-router --all-targets --features qwen35,serving-support,f16,metal-gpu,router-learning -- -D warnings
           cargo clippy --locked -p lattice-serve --all-targets --features f16,metal-gpu,router-learning -- -D warnings
       - name: qwen35 model crate — f16 + metal-gpu clippy, isolated (no workspace unification)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event.action == 'reopened'
         run: cargo clippy --locked -p lattice-model-qwen35 --all-targets --features f16,metal-gpu -- -D warnings
       - name: qwen35 model crate — private Metal rustdoc
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event.action == 'reopened'
         env:
           RUSTDOCFLAGS: >-
             -D warnings
@@ -948,7 +933,7 @@ jobs:
       # this job's OS matrix is not always macOS (see `featureoslist` above), so
       # a plain, unguarded invocation would fail to build on an ubuntu leg.
       - name: inference — ADR-092 pipeline boundary contract (metal-gpu)
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-latest' && github.event.action == 'reopened'
         run: cargo test --locked -p lattice-inference --features metal-gpu,f16 --test pipeline_boundary_contract -- --nocapture
       - name: fann — no default features
         if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
@@ -2182,6 +2167,33 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
           grep -Fq '[METAL_F16_KV_CAPABILITY] supported=true' "$log"
+      # Trial only, reverse order. The reopened event runs these checks in feature-matrix, all other events here.
+      - name: ERNIE4.5 — PaddleOCR-VL tests (macOS)
+        if: github.event.action != 'reopened'
+        run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
+      - name: ERNIE4.5 — Metal and PaddleOCR-VL tests
+        if: github.event.action != 'reopened'
+        run: cargo test --locked -p lattice-model-ernie45 --lib --features f16,image,metal-gpu,paddleocr-vl
+      - name: inference router admission Metal integration clippy
+        if: github.event.action != 'reopened'
+        run: |
+          cargo clippy --locked -p lattice-inference --all-targets --features serving-support,f16,metal-gpu,router-learning -- -D warnings
+          cargo clippy --locked -p lattice-router --all-targets --features qwen35,serving-support,f16,metal-gpu,router-learning -- -D warnings
+          cargo clippy --locked -p lattice-serve --all-targets --features f16,metal-gpu,router-learning -- -D warnings
+      - name: qwen35 model crate — f16 + metal-gpu clippy, isolated (no workspace unification)
+        if: github.event.action != 'reopened'
+        run: cargo clippy --locked -p lattice-model-qwen35 --all-targets --features f16,metal-gpu -- -D warnings
+      - name: qwen35 model crate — private Metal rustdoc
+        if: github.event.action != 'reopened'
+        env:
+          RUSTDOCFLAGS: >-
+            -D warnings
+            -D rustdoc::broken_intra_doc_links
+            -D rustdoc::private_intra_doc_links
+        run: cargo doc --locked --no-deps -p lattice-model-qwen35 --features metal-gpu --document-private-items
+      - name: inference — ADR-092 pipeline boundary contract (metal-gpu)
+        if: github.event.action != 'reopened'
+        run: cargo test --locked -p lattice-inference --features metal-gpu,f16 --test pipeline_boundary_contract -- --nocapture
 
   # Supply-chain gate. licenses/bans/sources are deterministic and REQUIRED:
   # a green main cannot turn red without a manifest/lockfile change. Advisories

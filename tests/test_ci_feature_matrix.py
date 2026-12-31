@@ -11,6 +11,14 @@ else:
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 DEFER = "github.event_name != 'pull_request' || matrix.os != 'macos-latest'"
+MACOS_HOST = (
+    "ERNIE4.5 — PaddleOCR-VL tests (macOS)",
+    "ERNIE4.5 — Metal and PaddleOCR-VL tests",
+    "inference router admission Metal integration clippy",
+    "qwen35 model crate — f16 + metal-gpu clippy, isolated (no workspace unification)",
+    "qwen35 model crate — private Metal rustdoc",
+    "inference — ADR-092 pipeline boundary contract (metal-gpu)",
+)
 PORTABLE = (
     "tune — safetensors + inference-hook + serde (compile tests)",
     "tune — safetensors + inference-hook + serde (run lib tests)",
@@ -51,11 +59,29 @@ class FeatureMatrixTests(unittest.TestCase):
         # An extra restriction written another way must also be reviewed.
         other = Counter(s["if"] for s in steps if "if" in s and s["if"] != DEFER)
         self.assertEqual(other, {
-            "matrix.os == 'macos-latest'": 12,
+            "matrix.os == 'macos-latest'": 9,
             "matrix.os == 'ubuntu-latest'": 3,
-            "runner.os == 'macOS'": 3,
+            "matrix.os == 'macos-latest' && github.event.action == 'reopened'": 3,
+            "runner.os == 'macOS' && github.event.action == 'reopened'": 3,
             "runner.os == 'Linux'": 9,
         })
+
+    def test_macos_host_checks(self):
+        jobs = _parse_workflow(WORKFLOW.read_text(encoding="utf-8"), WORKFLOW.name)["jobs"]
+        host = jobs["ios-cross"]
+        self.assertEqual(host["runs-on"], "macos-latest")
+        moved = [s for s in host["steps"] if s.get("name") in MACOS_HOST]
+        self.assertCountEqual([s["name"] for s in moved], MACOS_HOST)
+        for step in moved:
+            self.assertEqual(step["if"], "github.event.action != 'reopened'")
+            self.assertNotIn("continue-on-error", step)
+            self.assertTrue(step["run"].startswith("cargo "), step["name"])
+
+        controls = [s for s in jobs["feature-matrix"]["steps"] if s.get("name") in MACOS_HOST]
+        self.assertCountEqual([s["name"] for s in controls], MACOS_HOST)
+        for control, candidate in zip(controls, moved):
+            self.assertTrue(control["if"].endswith(" && github.event.action == 'reopened'"))
+            self.assertEqual({**control, "if": candidate["if"]}, candidate)
 
 
 if __name__ == "__main__":
