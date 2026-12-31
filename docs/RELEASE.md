@@ -105,7 +105,7 @@ comfortably small crate. Neither refusal is an absence of a problem.
 ### Packaged targets
 
 The workspace build cannot show that a published archive compiles on its own, because a test may read a
-file that only the workspace has. Run this on a Mac with Python 3.11 or later, from a clean checkout of
+file that only the workspace has. Run this on a Mac with Python 3.11.4 or later, from a clean checkout of
 the release commit, with an output directory that does not exist yet:
 
 ```sh
@@ -113,9 +113,10 @@ python3 scripts/check-packaged-targets.py /path/outside/the/checkout
 ```
 
 It packages the published crates, unpacks each one and compiles all its targets against the other
-unpacked archives, offline. The last line must read `27 packages, default + applicable Apple features,
-errors=0`. On failure it names the log of each failed crate. Fix a missing file by giving the crate its own
-copy, or by excluding the target from the archive and listing it in the script's `LOCAL` table.
+unpacked archives, offline. The last line gives the number of packages, which must be the number of
+published crates, and must end in `errors=0`. On failure the script names the log of each failed crate. Fix a
+missing file by giving the crate its own copy, or by excluding the target from the archive and listing it in
+the script's `LOCAL` table.
 
 ## Normal Publish
 

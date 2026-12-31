@@ -1,4 +1,4 @@
-"""Run from the workspace root with Python 3.11+ and a warm offline Cargo cache.
+"""Run from the workspace root with Python 3.11.4+ and a warm offline Cargo cache.
 
     python3 scripts/check-packaged-targets.py /new/output/dir
 Use --default-only for a partial check on hosts without macOS.
