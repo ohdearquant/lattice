@@ -114,6 +114,26 @@ fn tile<L: Lanes, const R: usize>(
     }
 }
 
+// Shared with the eight-lane loops in lanes.
+pub(crate) const EXP: [f32; 5] = [
+    0.041_458_607,
+    0.167_909_07,
+    0.500_043_6,
+    0.999_963_4,
+    0.999_999_3,
+];
+pub(crate) const GELU: [f32; 9] = [
+    -2.9588153e-07,
+    7.4795475e-06,
+    -6.0257604e-05,
+    3.4294928e-05,
+    1.5043626e-03,
+    -6.719559e-04,
+    -3.1928077e-02,
+    -9.145741e-02,
+    9.17004e-01,
+];
+
 /// `e^x` for `x` from minus infinity to 0, never below `e^-87.33`.
 #[inline(always)]
 fn exp<L: Lanes>(x: L) -> L {
@@ -128,11 +148,10 @@ fn exp<L: Lanes>(x: L) -> L {
         .plus_product(n, L::splat(-0.693_145_75))
         .plus_product(n, L::splat(-1.428_606_8e-6));
     // The polynomial of degree 4 with the smallest relative error for |r| <= ln(2) / 2.
-    [0.167_909_07, 0.500_043_6, 0.999_963_4, 0.999_999_3]
+    let [start, terms @ ..] = EXP;
+    terms
         .into_iter()
-        .fold(L::splat(0.041_458_607), |p, c| {
-            L::splat(c).plus_product(p, r)
-        })
+        .fold(L::splat(start), |p, c| L::splat(c).plus_product(p, r))
         .mul(n.power_of_two())
 }
 
@@ -175,8 +194,8 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
     let lanes = score_max::<L>(blocks, &last);
     let [a, b, c, d] = lanes.map(L::splat);
     let max = a.max(b).max(c.max(d));
+    let (mut sum, blocks) = L::weigh_pairs(blocks, max, scale);
     let scale = L::splat(scale);
-    let mut sum = L::splat(0.0);
     for x in blocks {
         let e = weight(x, max, scale);
         e.store(x);
@@ -258,27 +277,17 @@ fn weigh_fours<L: Lanes, const N: usize>(columns: &mut [Block], scale: f32, sums
 #[inline(always)]
 pub(crate) fn gelu<L: Lanes>(values: &mut [f32]) {
     let zero = L::splat(0.0);
-    for x in values.as_chunks_mut::<4>().0 {
+    for x in L::gelu_pairs(values.as_chunks_mut::<4>().0) {
         let v = L::load(x);
         // With `a = |x|` this is `max(x, 0) - a * above(a)`, where `above(a)` is the chance of a
         // value above `a`. From 5.5 on that product is at most 1.1e-7, so `a` stops there.
         let a = v.max(zero.sub(v)).min(L::splat(5.5));
         // The eighth root of `above(a)`, as the polynomial of degree 8 with the smallest error of the
         // product.
-        let root = [
-            7.4795475e-06,
-            -6.0257604e-05,
-            3.4294928e-05,
-            1.5043626e-03,
-            -6.719559e-04,
-            -3.1928077e-02,
-            -9.145741e-02,
-            9.17004e-01,
-        ]
-        .into_iter()
-        .fold(L::splat(-2.9588153e-07), |p, c| {
-            L::splat(c).plus_product(p, a)
-        });
+        let [start, terms @ ..] = GELU;
+        let root = terms
+            .into_iter()
+            .fold(L::splat(start), |p, c| L::splat(c).plus_product(p, a));
         let square = root.mul(root);
         let fourth = square.mul(square);
         let above = fourth.mul(fourth);
