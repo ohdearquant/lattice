@@ -79,6 +79,8 @@ fi
 
 if in_scope lattice-tokenizer; then
     # On its own, without the `declared-patterns` feature other packages turn on.
+    cargo clippy -p lattice-tokenizer --all-targets -- -D warnings
+    cargo clippy -p lattice-embed -- -D warnings
     cargo test -p lattice-tokenizer
 fi
 
