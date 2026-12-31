@@ -109,7 +109,7 @@ fn sha(path: &Path) -> String {
     lattice_model_io::download::sha256_reader(file).unwrap().1
 }
 
-fn identical(a: &Path, b: &Path) -> String {
+fn identical(a: &Path, b: &Path) -> (usize, String) {
     let mut h = Sha256::new();
     let mut a = File::open(a).unwrap();
     let mut b = File::open(b).unwrap();
@@ -128,7 +128,7 @@ fn identical(a: &Path, b: &Path) -> String {
         at += n;
     }
     assert!(at > 0);
-    lattice_inference_core::hex_lower(&h.finalize())
+    (at, lattice_inference_core::hex_lower(&h.finalize()))
 }
 
 #[derive(serde::Deserialize)]
@@ -139,13 +139,13 @@ struct Reference {
     embedding: Vec<f32>,
 }
 
-fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) {
+fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) -> (usize, String) {
     let outputs = tempfile::tempdir().unwrap();
     let a = outputs.path().join("a");
     let b = outputs.path().join("b");
     convert::convert(dir, &a, revision).unwrap();
     convert::convert(dir, &b, revision).unwrap();
-    let file_sha = identical(&a, &b);
+    let (bytes, file_sha) = identical(&a, &b);
     let sources = format!(
         "model.safetensors sha256={}\ntokenizer.json sha256={}",
         sha(&dir.join("model.safetensors")),
@@ -210,6 +210,7 @@ fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) {
         max_error <= 1e-6,
         "ENCODER_VECTOR max={max_error:e} row={worst_row} component={worst_index}"
     );
+    (bytes, file_sha)
 }
 
 #[test]
@@ -313,5 +314,10 @@ fn real_encoder_matches_published() {
     let rows: Vec<Reference> = serde_json::from_slice(&data).unwrap();
     assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|r| r.prompt_prefix == "passage: "));
-    compare(dir, "614241f6", 384, rows);
+    let (bytes, sha256) = compare(dir, "614241f6", 384, rows);
+    assert_eq!(bytes, 246_827_263);
+    assert_eq!(
+        sha256,
+        "3bb5914710e9ad4b10d5b97ce579fdd05bc49cf869b46675847b8e5307c80c1e"
+    );
 }
