@@ -1668,6 +1668,10 @@ case "\$1" in
       echo "UNEXPECTED PUBLISH ARGV in NODE_PATH stub: \$*" >&2
       exit 98
     fi
+    # npm runs prepublishOnly first; the arm that copies the real guard in needs it.
+    if [ -f scripts/guard-artifacts.mjs ]; then
+      node scripts/guard-artifacts.mjs || exit 1
+    fi
     # A live publish makes the package readable on the stub registry below.
     if [ "\${2:-}" != "--dry-run" ]; then
       node -p "require('./package.json').name + '@' + require('./package.json').version" >> "$NPCS/published.list"
@@ -1930,9 +1934,27 @@ fi
 
 # (rs9) the platform package is on npm, the main and wasm packages are not:
 #       only the missing two are dry-run and published, after a read-back.
+#       `npm ci` has installed the published platform package, as it does in
+#       the release job, and the real prepublishOnly guard runs on both publishes.
 printf '%s\n' "$platform_ref" > "$NPCS/published.list"
+rs9_installed="$NPC_NATIVE/node_modules/@khive-ai/lattice-embed-darwin-arm64"
+mkdir -p "$NPC_NATIVE/node_modules/@khive-ai" "$NPC_NATIVE/node_modules/typescript"
+cp -R "$NPC_NATIVE/npm/darwin-arm64" "$rs9_installed"
+cp "$REPO/npm/lattice-embed-native/scripts/guard-artifacts.mjs" "$NPC_NATIVE/scripts/"
 run_resume "$RSM_GOOD" "" 'main ""'
 check "(rs9) a resumed release completes" 0 $?
+rs9_guarded="$(printf '%s\n' "$OUT" | grep -cF 'skipping `napi artifacts`')"
+if [ "$rs9_guarded" -eq 2 ]; then
+  echo "  PASS:   -> both publishes of the main package passed the prepublishOnly guard"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> the guard ran $rs9_guarded times, expected 2: $(printf '%s' "$OUT" | grep -F 'Error:')"; fail=$((fail+1))
+fi
+if [ ! -e "$rs9_installed" ] && [ -d "$NPC_NATIVE/node_modules/typescript" ]; then
+  echo "  PASS:   -> only the installed platform package was removed"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> node_modules holds: $(cd "$NPC_NATIVE/node_modules" 2>/dev/null && find . | tr '\n' ' ')"; fail=$((fail+1))
+fi
+rm -rf "$NPC_NATIVE/node_modules" "$NPC_NATIVE/scripts/guard-artifacts.mjs"
 rs9_calls="$(grep '^publish ' "$NPCS/calls.log" | sed 's/ -- NODE_PATH=.* -- / /' | tr '\n' '|')"
 if [ "$rs9_calls" = "publish --dry-run lattice-embed-wasm|publish --dry-run lattice-embed-native|publish  lattice-embed-native|publish  lattice-embed-wasm|" ]; then
   echo "  PASS:   -> only the main and wasm packages were dry-run and published"; pass=$((pass+1))

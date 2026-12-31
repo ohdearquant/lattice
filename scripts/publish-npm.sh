@@ -339,14 +339,25 @@ platform_matrix_guard() {
     done
 }
 
+# Take the platform packages out of $NATIVE_DIR/node_modules. Once npm has them
+# at this version, `npm ci` installs the one for this machine, and Node looks
+# there before NODE_PATH. The main package's test would then load the copy from
+# the registry and not the binary this release built, which guard-artifacts.mjs
+# refuses. `npm ci` puts them back. Reads EXPECTED_PLATFORMS as a global.
+remove_installed_platform_packages() {
+    for platform in $EXPECTED_PLATFORMS; do
+        rm -rf "$NATIVE_DIR/node_modules/@khive-ai/lattice-embed-$platform"
+    done
+}
+
 # Build a temporary NODE_PATH root so the native main package's own
 # prepublishOnly test can load its platform binary during `npm publish` in
 # the release job. binding.js loads either a .node file next to itself or the
 # platform package @khive-ai/lattice-embed-<suffix>. In the release job
 # neither resolves: the binaries live under $NATIVE_DIR/npm/<platform>/, and
-# the platform packages are not installed into any node_modules (at the
-# dry-run stage they are not published yet, and a publish never installs
-# them locally). The observed failure was:
+# no node_modules holds the platform packages (on a first run they are not
+# published yet, and remove_installed_platform_packages takes out the ones a
+# later run installed). The observed failure was:
 #   FL_EMBED_NATIVE_LOAD_FAILED ... Cannot find module '@khive-ai/lattice-embed-linux-x64-gnu'.
 #
 # The root holds one symlink per platform directory,
@@ -789,6 +800,7 @@ main() {
     # against the same real load a user would hit. The PATH value is threaded
     # to the native publish as an explicit argument so each call site's need
     # for it (and its absence elsewhere) is visible at that call.
+    remove_installed_platform_packages
     native_node_path=$(build_native_node_path)
     node_path_tmp=${native_node_path%%:*}
 
