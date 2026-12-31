@@ -254,10 +254,12 @@ jobs:
           path: ~/Library/Caches/pip
           key: layer23-golden-pip-${{ runner.os }}-py311-v1
 
-      - name: Cache HF model weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &qwen-restore
+        name: Restore Qwen3.5-0.8B weights
+        id: weights
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
+          path: &qwen-path ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
           # Derived from the provisioning action so the cache cannot outlive the
           # thing it caches: bump the pinned revision or the expected digests and
           # this key changes with them. A hand-bumped key is a step someone
@@ -268,7 +270,8 @@ jobs:
       - name: Install model downloader
         run: pip install "huggingface_hub==1.20.1"
 
-      - name: Provision Qwen3.5-0.8B
+      - &qwen-provision
+        name: Provision Qwen3.5-0.8B
         id: provision
         uses: ./.github/actions/provision-qwen35-0-8b
 
@@ -300,6 +303,16 @@ jobs:
           path: ${{ runner.temp }}/layer23-golden-report.txt
           if-no-files-found: error
 
+      # Another job may have filled the cache during the tests. A miss still saves on success.
+      - &qwen-save
+        name: Recheck Qwen3.5-0.8B weights before saving
+        if: steps.weights.outputs.cache-hit != 'true' && steps.weights.outputs.cache-primary-key != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *qwen-path
+          key: ${{ steps.weights.outputs.cache-primary-key }}
+          lookup-only: true
+
   parity:
     name: e2e parity
     needs: changes
@@ -327,16 +340,7 @@ jobs:
           path: ~/Library/Caches/pip
           key: e2e-pip-${{ runner.os }}-py311-v1
 
-      - name: Cache HF model weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
-          # Derived from the provisioning action so the cache cannot outlive the
-          # thing it caches: bump the pinned revision or the expected digests and
-          # this key changes with them. A hand-bumped key is a step someone
-          # forgets, and a stale snapshot restored under a still-matching key is
-          # exactly what the exact-set check would then report as tampering.
-          key: hf-qwen35-0.8b-${{ hashFiles('.github/actions/provision-qwen35-0-8b/action.yml') }}
+      - *qwen-restore
 
       # Step 1: install reference framework (HF transformers + torch CPU).
       # Pinned to the known-green reference set — the exact versions that
@@ -351,9 +355,7 @@ jobs:
 
       # Step 2: download + hash-verify model, then symlink for lattice
       # (expects a flat dir with config.json + model.safetensors)
-      - name: Provision Qwen3.5-0.8B
-        id: provision
-        uses: ./.github/actions/provision-qwen35-0-8b
+      - *qwen-provision
 
       - name: Setup lattice model dir
         run: |
@@ -459,6 +461,8 @@ jobs:
         with:
           header: e2e-metal-parity
           path: metal-parity-report.md
+
+      - *qwen-save
 
   # Embedding-drift gate: re-embeds every frozen model corpus and checks each
   # vector against the committed release baseline.
@@ -863,18 +867,12 @@ jobs:
           path: ~/.cache/pip
           key: vision-cpu-pip-${{ runner.os }}-${{ runner.arch }}-py311-v1
 
-      - name: Cache HF model weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
-          key: hf-qwen35-0.8b-${{ hashFiles('.github/actions/provision-qwen35-0-8b/action.yml') }}
+      - *qwen-restore
 
       - name: Install Python deps
         run: pip install "huggingface_hub==1.20.1"
 
-      - name: Provision Qwen3.5-0.8B
-        id: provision
-        uses: ./.github/actions/provision-qwen35-0-8b
+      - *qwen-provision
 
       - name: Setup lattice model dir
         run: |
@@ -912,6 +910,8 @@ jobs:
           grep -q 'LATTICE_VISION_S4_E2E_COSINE' vision-s3-gate.log
           grep -q 'LATTICE_VISION_S4_E2E_MUTATION_COSINE' vision-s3-gate.log
 
+      - *qwen-save
+
   # The ERNIE-4.5 decoder differential test is a required CPU gate. Its
   # checkpoint is provisioned by a pinned, exact-set composite action so the
   # test cannot silently skip on a clean runner.
@@ -934,16 +934,19 @@ jobs:
           path: ~/.cache/pip
           key: paddleocr-decoder-pip-${{ runner.os }}-${{ runner.arch }}-py311-v1
 
-      - name: Cache PaddleOCR-VL weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &paddle-restore
+        name: Restore PaddleOCR-VL weights
+        id: weights
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6
+          path: &paddle-path ~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6
           key: hf-paddleocr-vl-${{ hashFiles('.github/actions/provision-paddleocr-vl/action.yml') }}
 
       - name: Install Python deps
         run: pip install "huggingface_hub==1.20.1"
 
-      - name: Provision PaddleOCR-VL checkpoint
+      - &paddle-provision
+        name: Provision PaddleOCR-VL checkpoint
         id: provision
         uses: ./.github/actions/provision-paddleocr-vl
 
@@ -980,6 +983,16 @@ jobs:
           # or short-circuited fails this gate instead of passing on the older line.
           grep -q '^paddleocr_vl_e2e: prefill .* greedy exact 24 of 24, cached == uncached$' paddleocr-gates.log
 
+      # Another job may have filled the cache during the tests. A miss still saves on success.
+      - &paddle-save
+        name: Recheck PaddleOCR-VL weights before saving
+        if: steps.weights.outputs.cache-hit != 'true' && steps.weights.outputs.cache-primary-key != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *paddle-path
+          key: ${{ steps.weights.outputs.cache-primary-key }}
+          lookup-only: true
+
   # Keep this checkpoint and the unmeasured paravirtual-GPU runtime in a
   # separate job so they do not consume the existing Q4 vision gate's budget.
   paddleocr-metal-gate:
@@ -1001,18 +1014,12 @@ jobs:
           path: ~/Library/Caches/pip
           key: paddleocr-metal-pip-${{ runner.os }}-${{ runner.arch }}-py311-v1
 
-      - name: Cache PaddleOCR-VL weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--PaddlePaddle--PaddleOCR-VL-1.6
-          key: hf-paddleocr-vl-${{ hashFiles('.github/actions/provision-paddleocr-vl/action.yml') }}
+      - *paddle-restore
 
       - name: Install Python deps
         run: pip install "huggingface_hub==1.20.1"
 
-      - name: Provision PaddleOCR-VL checkpoint
-        id: provision
-        uses: ./.github/actions/provision-paddleocr-vl
+      - *paddle-provision
 
       - uses: ./.github/actions/rust-setup
         with:
@@ -1037,6 +1044,8 @@ jobs:
           # update the exact count in the same PR that adds or removes a test.
           grep -Eq '^test result: ok\. 16 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' paddleocr-metal-gate.log
           grep -q '^\[METAL_ERNIE45_MROPE_GATE\] executed=true ' paddleocr-metal-gate.log
+
+      - *paddle-save
 
   # The QuaRot converter and its refuse-on-fail forward-equivalence check are
   # pure f64 CPU work. Generating the 0.62 GB artifact on the macOS runner held
@@ -1064,18 +1073,12 @@ jobs:
           path: ~/.cache/pip
           key: quarot-artifact-pip-${{ runner.os }}-${{ runner.arch }}-py311-v1
 
-      - name: Cache HF model weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
-          key: hf-qwen35-0.8b-${{ hashFiles('.github/actions/provision-qwen35-0-8b/action.yml') }}
+      - *qwen-restore
 
       - name: Install Python deps
         run: pip install "huggingface_hub==1.20.1"
 
-      - name: Provision Qwen3.5-0.8B
-        id: provision
-        uses: ./.github/actions/provision-qwen35-0-8b
+      - *qwen-provision
 
       - name: Setup lattice model dir
         run: |
@@ -1134,6 +1137,8 @@ jobs:
           compression-level: 0
           overwrite: true
 
+      - *qwen-save
+
   # NOTE: once this job has gone green on CI once, add "q4-composed" to the
   # repository's required status checks alongside embed-drift. That
   # governance step is intentionally not automated here.
@@ -1189,25 +1194,14 @@ jobs:
           path: ~/Library/Caches/pip
           key: q4-composed-pip-${{ runner.os }}-py311-v1
 
-      - name: Cache HF model weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
-          # Derived from the provisioning action so the cache cannot outlive the
-          # thing it caches: bump the pinned revision or the expected digests and
-          # this key changes with them. A hand-bumped key is a step someone
-          # forgets, and a stale snapshot restored under a still-matching key is
-          # exactly what the exact-set check would then report as tampering.
-          key: hf-qwen35-0.8b-${{ hashFiles('.github/actions/provision-qwen35-0-8b/action.yml') }}
+      - *qwen-restore
 
       # Only huggingface_hub is needed — lattice does the inference, so torch /
       # transformers (the reference framework) are not required for this gate.
       - name: Install Python deps
         run: pip install "huggingface_hub==1.20.1"
 
-      - name: Provision Qwen3.5-0.8B
-        id: provision
-        uses: ./.github/actions/provision-qwen35-0-8b
+      - *qwen-provision
 
       - name: Setup lattice model dir
         run: |
@@ -1414,6 +1408,8 @@ jobs:
         with:
           header: q4-ppl-gate
           path: ppl-gate-report.md
+
+      - *qwen-save
 
   # REQUIRED status check. Always runs, always reports. Passes when the engine
   # did not change (nothing to verify); mirrors the parity, embed-drift,
