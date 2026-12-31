@@ -2249,9 +2249,39 @@ jobs:
   typos:
     name: typos
     runs-on: ubuntu-latest
+    env:
+      # Update the action pin, version and release digest together.
+      TYPOS_VERSION: '1.53.0'
+      TYPOS_SHA256: 'e9f7ad767336661a22b4977e929bdb8fef3d3d1ddb630e0cace651058e762681'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: typos-cache
+        with:
+          path: ${{ runner.temp }}/typos.tar.gz
+          key: typos-linux-x64-v${{ env.TYPOS_VERSION }}-${{ env.TYPOS_SHA256 }}
+      - name: Verify the typos release before installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          cd "$RUNNER_TEMP"
+          test ! -L typos.tar.gz
+          if ! test -f typos.tar.gz; then
+            name="typos-v${TYPOS_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 2 --max-time 30 --output typos.tar.gz \
+              "https://github.com/crate-ci/typos/releases/download/v${TYPOS_VERSION}/$name"
+          fi
+          printf '%s  typos.tar.gz\n' "$TYPOS_SHA256" | sha256sum --check --strict -
+          tar -xzf typos.tar.gz ./typos
+          test -x typos
       - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.typos-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/typos.tar.gz
+          key: typos-linux-x64-v${{ env.TYPOS_VERSION }}-${{ env.TYPOS_SHA256 }}
 
   # Cheap ubuntu workflow/config lint. Catches malformed expressions, unknown
   # contexts/inputs, shellcheck-level issues, and changed-file range regressions
