@@ -183,8 +183,8 @@ jobs:
       # 37.8 min. A draft PR cannot merge, so paying the macOS leg on every
       # draft push buys nothing the ready-flip does not buy again, while the
       # runs that CAN merge queue behind it.
-      # Six macOS checks run at the end of `ios-cross` instead, on the macOS
-      # runner that job already holds.
+      # The macOS host in ios-cross also links the Metal benches and runs six
+      # checks after its other host work.
       #
       # The matrix is computed here rather than guarded with a job-level `if`
       # because `jobs.<id>.if` is evaluated BEFORE matrix expansion and cannot
@@ -382,14 +382,6 @@ jobs:
       - name: inference — ADR-092 pipeline boundary contract (macOS)
         if: matrix.os == 'macos-latest'
         run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
-      # Compiles and links every lattice-inference bench target the bench
-      # features select, in the bench profile, without running one. The
-      # release clippy step below type-checks the same targets but neither
-      # generates code nor links, so this is the step that would catch a
-      # link-time or post-monomorphization failure in a Metal bench.
-      - name: inference benches (bench-internals) — macOS only
-        if: matrix.os == 'macos-latest'
-        run: cargo bench -p lattice-inference --features bench-internals,metal-gpu,f16 --no-run
       - name: qwen35 — GDN state observer tests (macOS)
         if: matrix.os == 'macos-latest'
         run: |
@@ -1440,6 +1432,10 @@ jobs:
       # debug lint above would slow it for everything else it covers.
       - name: inference — metal-gpu bench clippy, release (macOS only)
         run: cargo clippy --release -p lattice-inference --all-targets --features f16,metal-gpu,bench-internals -- -D warnings
+      # Link the Metal bench targets without running them. Clippy checks their
+      # types but cannot catch code generation or link failures.
+      - name: inference benches (bench-internals) — macOS only
+        run: cargo bench -p lattice-inference --features bench-internals,metal-gpu,f16 --no-run
       # The timestamp regressions for #1882 need the macOS/Metal module but use
       # temporary lock paths without GPU work. The handoff test also runs a
       # one-test child harness; only the parent has a two-test summary.

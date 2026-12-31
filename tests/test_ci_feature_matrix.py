@@ -16,6 +16,8 @@ RUSTDOCFLAGS = (
 )
 # The macOS checks that run on the `ios-cross` runner, with the text each one runs.
 MACOS_HOST = {
+    "inference benches (bench-internals) — macOS only":
+        "cargo bench -p lattice-inference --features bench-internals,metal-gpu,f16 --no-run",
     "ERNIE4.5 — PaddleOCR-VL tests (macOS)":
         "cargo test --locked -p lattice-model-ernie45 --all-targets"
         " --features f16,image,paddleocr-vl",
@@ -79,7 +81,7 @@ class FeatureMatrixTests(unittest.TestCase):
         # An extra restriction written another way must also be reviewed.
         other = Counter(s["if"] for s in steps if "if" in s and s["if"] != DEFER)
         self.assertEqual(other, {
-            "matrix.os == 'macos-latest'": 9,
+            "matrix.os == 'macos-latest'": 8,
             "matrix.os == 'ubuntu-latest'": 3,
             "runner.os == 'Linux'": 9,
         })
