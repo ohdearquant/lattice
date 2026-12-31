@@ -31,7 +31,10 @@ Pure Rust inference engine. MIT OR Apache-2.0. github.com/ohdearquant/lattice
   Silicon) + WGPU fallback.
 - Do not add external ML runtime dependencies (ONNX, PyTorch, TensorFlow).
 - Do not add `unsafe` blocks outside of SIMD intrinsics and raw pointer
-  arithmetic in hot paths.
+  arithmetic in hot paths. The only additional exception for new blocks is
+  the two descriptor queries `fstatfs` and `fstatvfs` in
+  `crates/weights/src/snapshot/volume.rs` on macOS and Linux. Keep one call
+  per block and read its output only on success.
 - Do not use `unwrap()` or `expect()` in library code. Tests and examples only.
 - Do not add upward dependencies (embed cannot depend on tune, inference cannot
   depend on embed).

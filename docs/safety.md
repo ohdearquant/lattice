@@ -8,6 +8,12 @@ tensor views. All unsafe blocks must be justified in a comment at the call site.
 `unsafe` is never used for convenience. Any unsafe block that is not a SIMD intrinsic or
 a direct mmap slice cast is a bug.
 
+The only exception to the two restrictions above is the pair of descriptor queries
+in `crates/weights/src/snapshot/volume.rs` on macOS and Linux. Each documented block
+may call only its designated `fstatfs` or `fstatvfs` function on the borrowed directory
+descriptor with a zeroed, ABI-matched buffer. Read the buffer only on success. Return
+the OS error immediately on failure. The safety comment requirement still applies.
+
 ## Unsafe Block Count
 
 Counts are recorded in each crate's top-level `lib.rs` comment and updated on each change:
@@ -16,10 +22,16 @@ Counts are recorded in each crate's top-level `lib.rs` comment and updated on ea
 | ------------------- | --------------- | ---------------------------------------------------------------------------------------- |
 | `lattice-inference` | 153             | SIMD matmul/attention kernels (AVX2, NEON, Metal FFI), mmap tensor slices, f16 bit-casts |
 | `lattice-embed`     | 30              | SIMD intrinsic calls (AVX-512, AVX2, NEON), including quantization kernels               |
+| `lattice-weights`   | 40              | Storage, SIMD, mmap checks and two snapshot volume queries, including test sites         |
 | `lattice-encoder`   | 13              | NEON lanes and the call of the AVX2 build, all in `lanes.rs`                             |
 | `lattice-fann`      | 0               | No unsafe — all operations are safe Rust                                                 |
 | `lattice-transport` | 0               | No unsafe — pure safe Rust math                                                          |
 | `lattice-tune`      | 0               | No unsafe                                                                                |
+
+The `lattice-weights` count covers `unsafe {` sites across all targets and tests under
+`crates/weights/src`. The two queries increase this source count from 38 to 40. On
+Linux, the large-file interfaces keep 64-bit block counts. On macOS, `statfs` supplies
+the counts and `statvfs` supplies the read-only flag.
 
 The `lattice-inference` count is high because each SIMD kernel for each operation
 (matmul, softmax, norm, activation) contains multiple intrinsic call sites. The count
