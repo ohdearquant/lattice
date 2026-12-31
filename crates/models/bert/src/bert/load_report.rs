@@ -112,8 +112,9 @@ impl BertModel {
     /// Load and retain consumed-input evidence in the explicitly selected mode.
     ///
     /// Header omits tensor-data digests and cannot detect header-preserving
-    /// weight-value edits. Missing explicit config yields no authoritative report.
-    /// The observer receives actual digest requests, independently of model reads.
+    /// weight-value edits. Missing explicit config yields no authoritative report,
+    /// and then the observer is not called. Otherwise it receives the digest requests
+    /// behind the report, independently of model reads.
     pub fn from_directory_with_digest_mode(
         dir: &Path,
         mode: WeightDigestMode,
@@ -140,22 +141,20 @@ impl BertModel {
         managed: bool,
     ) -> Result<Self, InferenceError> {
         // Each tokenizer input is digested while the tokenizer still holds it, so a large
-        // `tokenizer.json` is not kept until the weights are read. Its digest requests reach the
-        // observer after those of the weights and the config.
-        let reported = dir.join("config.json").exists();
+        // `tokenizer.json` is not kept until the weights are read. Whether the load has a config
+        // to report is known only after that read, so the digest requests wait: they reach the
+        // observer after those of the weights and the config, or are dropped with the digests.
         let mut tokenizer_inputs = Vec::new();
         let mut tokenizer_requests = Vec::new();
         // Untyped tokenizer JSON can trigger two length probes. Use the last
         // recorded config for both model assembly and its digest.
         let mut tokenizer_config = None;
         let mut digest_input = |file: &str, bytes: &[u8]| {
-            if reported {
-                let name = format!("read.{}/{file}", tokenizer_inputs.len());
-                let report = ConsumedBytes::capture(bytes, &name, &mut |request| {
-                    tokenizer_requests.push(request);
-                });
-                tokenizer_inputs.push((name, report));
-            }
+            let name = format!("read.{}/{file}", tokenizer_inputs.len());
+            let report = ConsumedBytes::capture(bytes, &name, &mut |request| {
+                tokenizer_requests.push(request);
+            });
+            tokenizer_inputs.push((name, report));
             if file == "config.json" {
                 tokenizer_config = Some(bytes.to_vec());
             }
@@ -199,7 +198,7 @@ impl BertModel {
             None => infer_config_from_safetensors(&safetensors)?,
         };
         let mut model = Self::assemble(config, tokenizer, safetensors)?;
-        if let Some(text) = config_text.filter(|_| reported) {
+        if let Some(text) = config_text {
             let weights = model._safetensors.consumed_report(filename, mode, observe);
             let config = ConsumedBytes::capture(text.as_bytes(), "config.json", observe);
             model.load_report = Some(BertLoadReport {
