@@ -7,7 +7,7 @@ use std::collections::HashSet;
 const MAX_NORMALIZER_AMPLIFICATION: usize = 1024;
 
 fn invalid(message: impl std::fmt::Display) -> InferenceError {
-    InferenceError::Tokenizer(format!("SentencePiece precompiled normalizer: {message}"))
+    InferenceError::Tokenizer(format!("SentencePiece normalizer: {message}"))
 }
 
 fn validate_regex_pattern(pattern: &str) -> Result<(), InferenceError> {
@@ -60,31 +60,37 @@ struct CharMap {
     max_replacement_len: usize,
 }
 
+fn invalid_map(message: impl std::fmt::Display) -> InferenceError {
+    invalid(format_args!("precompiled_charsmap: {message}"))
+}
+
 impl CharMap {
     fn from_base64(encoded: &str) -> Result<Self, InferenceError> {
         let mut bytes = Vec::new();
         crate::base64::decode(encoded, &mut bytes)
-            .map_err(|error| invalid(format!("invalid base64: {error}")))?;
+            .map_err(|error| invalid_map(format!("invalid base64: {error}")))?;
         let size = bytes
             .get(..4)
-            .ok_or_else(|| invalid("missing trie length"))?;
+            .ok_or_else(|| invalid_map("missing trie length"))?;
         let trie_bytes = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
         if !trie_bytes.is_multiple_of(4) {
-            return Err(invalid("trie alignment must be a multiple of four bytes"));
+            return Err(invalid_map(
+                "trie alignment must be a multiple of four bytes",
+            ));
         }
         let end = 4usize
             .checked_add(trie_bytes)
             .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| invalid("trie length exceeds charsmap"))?;
+            .ok_or_else(|| invalid_map("trie length exceeds charsmap"))?;
         if trie_bytes == 0 {
-            return Err(invalid("trie length must not be zero"));
+            return Err(invalid_map("trie length must not be zero"));
         }
         let trie = bytes[4..end]
             .chunks_exact(4)
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         let pool = std::str::from_utf8(&bytes[end..])
-            .map_err(|error| invalid(format!("pool UTF-8: {error}")))?
+            .map_err(|error| invalid_map(format!("pool UTF-8: {error}")))?
             .to_owned();
         let max_replacement_len = pool.split('\0').map(str::len).max().unwrap_or(0);
         let map = Self {
@@ -110,7 +116,7 @@ impl CharMap {
                 continue;
             }
             if (base | 255) >= self.trie.len() {
-                return Err(invalid("trie traversal out of bounds"));
+                return Err(invalid_map("trie traversal out of bounds"));
             }
             for byte in 1..=255usize {
                 let pos = base ^ byte;
@@ -123,13 +129,13 @@ impl CharMap {
                     let leaf = self
                         .trie
                         .get(next)
-                        .ok_or_else(|| invalid("trie traversal leaf out of bounds"))?;
+                        .ok_or_else(|| invalid_map("trie traversal leaf out of bounds"))?;
                     let offset = (leaf & 0x7fff_ffff) as usize;
-                    self.pool
-                        .get(offset..)
-                        .ok_or_else(|| invalid("pool offset out of bounds or UTF-8 boundary"))?;
+                    self.pool.get(offset..).ok_or_else(|| {
+                        invalid_map("pool offset out of bounds or UTF-8 boundary")
+                    })?;
                     if !matches!(last_terminator, Some(last) if offset <= last) {
-                        return Err(invalid("pool entry missing NUL terminator"));
+                        return Err(invalid_map("pool entry missing NUL terminator"));
                     }
                 }
                 pending.push(next);
@@ -273,32 +279,8 @@ pub(super) struct Pipeline {
     steps: Vec<Step>,
 }
 
-// Bound both normalizer walks independently of the JSON parser's container limit.
+// Bound the normalizer walk independently of the JSON parser's container limit.
 const MAX_SEQUENCE_DEPTH: usize = 16;
-
-fn has_precompiled(value: &JsonValue, sequence_depth: usize) -> Result<bool, InferenceError> {
-    Ok(match value.get("type").and_then(JsonValue::as_str) {
-        Some("Precompiled") => {
-            matches!(value.get("precompiled_charsmap"), Some(value) if !matches!(value, JsonValue::Null))
-        }
-        Some("Sequence") => {
-            if sequence_depth >= MAX_SEQUENCE_DEPTH {
-                return Err(invalid(format!(
-                    "Sequence nesting exceeds depth limit of {MAX_SEQUENCE_DEPTH}"
-                )));
-            }
-            let mut found = false;
-            if let Some(children) = value.get("normalizers").and_then(JsonValue::as_array) {
-                for child in children {
-                    // A later sibling can exceed the depth limit even after a map was found.
-                    found |= has_precompiled(child, sequence_depth + 1)?;
-                }
-            }
-            found
-        }
-        _ => false,
-    })
-}
 
 impl Pipeline {
     pub(super) fn encoder_map(&self) -> Result<(&[u32], &str), InferenceError> {
@@ -323,14 +305,15 @@ impl Pipeline {
     }
 
     pub(super) fn from_json(root: &JsonValue) -> Result<Option<Self>, InferenceError> {
-        let Some(normalizer) = root.get("normalizer") else {
-            return Ok(None);
+        let normalizer = match root.get("normalizer") {
+            None | Some(JsonValue::Null) => return Ok(None),
+            Some(step) => step,
         };
-        if !has_precompiled(normalizer, 0)? {
+        let mut steps = Vec::new();
+        Self::parse_steps(normalizer, &mut steps, 0)?;
+        if steps.is_empty() {
             return Ok(None);
         }
-        let mut steps = Vec::new();
-        Self::parse_steps(normalizer, &mut steps)?;
         steps
             .iter()
             .try_fold(1usize, |total, step| {
@@ -351,19 +334,28 @@ impl Pipeline {
         self.steps.iter().map(Step::amplification).product()
     }
 
-    fn parse_steps(value: &JsonValue, steps: &mut Vec<Step>) -> Result<(), InferenceError> {
+    fn parse_steps(
+        value: &JsonValue,
+        steps: &mut Vec<Step>,
+        sequence_depth: usize,
+    ) -> Result<(), InferenceError> {
         let kind = value
             .get("type")
             .and_then(JsonValue::as_str)
             .unwrap_or("<missing>");
         match kind {
             "Sequence" => {
+                if sequence_depth >= MAX_SEQUENCE_DEPTH {
+                    return Err(invalid(format!(
+                        "Sequence nesting exceeds depth limit of {MAX_SEQUENCE_DEPTH}"
+                    )));
+                }
                 let children = value
                     .get("normalizers")
                     .and_then(JsonValue::as_array)
                     .ok_or_else(|| invalid("Sequence has no normalizers array"))?;
                 for child in children {
-                    Self::parse_steps(child, steps)?;
+                    Self::parse_steps(child, steps, sequence_depth + 1)?;
                 }
             }
             "Precompiled" => {
@@ -425,7 +417,16 @@ impl Pipeline {
     }
 
     pub(super) fn identity_fields(&self) -> Vec<(String, String)> {
-        let mut fields = vec![("normalizer.kind".into(), "precompiled-sequence-v1".into())];
+        let kind = if self
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Precompiled(_)))
+        {
+            "precompiled-sequence-v1"
+        } else {
+            "replace-sequence-v1"
+        };
+        let mut fields = vec![("normalizer.kind".into(), kind.into())];
         for (index, step) in self.steps.iter().enumerate() {
             let prefix = format!("normalizer.{index}");
             match step {
