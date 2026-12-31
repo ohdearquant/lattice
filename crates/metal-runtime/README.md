@@ -132,7 +132,7 @@ Other tracked files (the README excluded):
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.metal`  | 23    | 124.7 KiB |
-| `.toml`   | 1     | 1.7 KiB   |
+| `.toml`   | 1     | 1.8 KiB   |
 
 <!-- generated:stats:end -->
 
