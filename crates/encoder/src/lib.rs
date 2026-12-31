@@ -24,7 +24,7 @@
 //! [`StrictEncoder`] verifies the bytes during load and can retain an in-memory snapshot.
 //! It rejects truncation and returns counts and a separate identity for ordered normalization.
 //!
-//! All 23 unsafe blocks are in lanes.rs, including four in a test.
+//! All 30 unsafe blocks are in lanes.rs, including four in a test.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 

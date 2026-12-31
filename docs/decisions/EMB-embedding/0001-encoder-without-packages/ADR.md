@@ -71,9 +71,11 @@ Violated when: one text gives another piece, or one number of a vector lies furt
 Vectors written on one machine are searched on another. So the arithmetic is written once, over four lanes of `f32`,
 with one order for all additions and with products that are added in a single rounding. The lanes exist twice: with NEON
 instructions, and in plain Rust for every other processor. On x86-64 the plain form is compiled a second time for AVX2
-and FMA, which changes the speed and not the bits. An x86-64 processor without these two runs the plain form as it is.
-Each product with a single rounding is then computed in software, which is slow. The crate accepts such a processor and
-does not warn.
+and FMA, which changes the speed and not the bits. In that build the matrix products, the exponential and the GELU are
+written once more, for eight values at a time. The exponential and the GELU take the same constants as the plain form,
+and the sum of the exponentials keeps the order of four lanes. An x86-64 processor without these two runs the plain form
+as it is. Each product with a single rounding is then computed in software, which is slow. The crate accepts such a
+processor and does not warn.
 
 Apple processors from the M4 on have a matrix unit (SME2) that adds 256 products at a time, each to its own sum and in a
 single rounding. On macOS the crate gives it the matrix products, in the order of the lanes, so the bits stay the same.
@@ -168,8 +170,8 @@ Violated when: a text can be encoded without a role, or a call returns a vector 
 
 ### D10: Unsafe code in one file
 
-`lanes.rs` holds the NEON instructions, the call of the AVX2 build, the assembly for the matrix unit with the system call
-that asks for it, and all unsafe code of the crate. The compiler refuses unsafe code in every other file.
+`lanes.rs` holds the NEON instructions, the AVX2 kernels, the call of the AVX2 build, the assembly for the matrix unit
+with the system call that asks for it, and all unsafe code of the crate. The compiler refuses unsafe code in every other file.
 
 Violated when: another file of the crate allows unsafe code.
 
@@ -250,6 +252,8 @@ CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manua
 - D2 appendix 04
 - D3 test `crates/encoder/src/tests.rs::a_vector_has_the_recorded_bits`
 - D3 test `crates/encoder/src/tests.rs::both_kinds_of_lanes_give_the_same_bits`
+- D3 test `crates/encoder/src/lanes.rs::wide_tiles_match_every_bit_and_keep_the_stride`
+- D3 test `crates/encoder/src/lanes.rs::wide_weights_and_gelu_keep_the_four_lane_order`
 - D3 test `crates/encoder/src/tests.rs::the_matrix_unit_gives_the_bits_of_the_lanes`
 - D3 test `crates/encoder/src/tests.rs::both_paths_of_a_processor_with_a_matrix_unit_agree`
 - D3 test `crates/encoder/src/lanes.rs::a_thread_that_uses_the_matrix_unit_gets_the_lanes`
