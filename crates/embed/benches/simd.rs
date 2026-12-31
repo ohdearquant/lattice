@@ -6,7 +6,6 @@
 //! scalar fallbacks to measure the speedup.
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use lattice_embed::EmbeddingModel;
 use lattice_embed::service::{CachedEmbeddingService, EmbeddingService, NativeEmbeddingService};
 use lattice_embed::simd::{
     self, BinaryVector, Int4Vector, NormalizationHint, PreparedQuery, PreparedQueryWithMeta,
@@ -15,6 +14,7 @@ use lattice_embed::simd::{
     approximate_dot_product_prepared, approximate_int4_batch_prepared,
     approximate_int8_batch_prepared, manhattan_distance,
 };
+use lattice_embed::{EmbeddingCache, EmbeddingModel};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -38,6 +38,125 @@ fn generate_normalized_vector(dim: usize, seed: u64) -> Vec<f32> {
     let mut v = generate_vector(dim, seed);
     simd::normalize(&mut v);
     v
+}
+
+fn bench_embedding_cache_enabled(c: &mut Criterion) {
+    const ENTRIES: usize = 4096;
+    const WIDTH: usize = 384;
+
+    let fixture = |size: usize, single: bool| {
+        let keys: Vec<_> = (0..2 * size)
+            .map(|id| {
+                let seed = (id as u64).wrapping_mul(0xd6e8_feb8_6659_fd93);
+                let mut key = [0; 32];
+                for (i, part) in key.chunks_exact_mut(8).enumerate() {
+                    part.copy_from_slice(&seed.rotate_left(11 * i as u32).to_le_bytes());
+                }
+                // Only the shard selector changes between the four-reader cases.
+                if single {
+                    key[0] &= !15;
+                }
+                key
+            })
+            .collect();
+        let cache = EmbeddingCache::new(ENTRIES);
+        for (i, &key) in keys[..size].iter().enumerate() {
+            cache.put(key, vec![i as f32; WIDTH]);
+        }
+        assert_eq!(cache.stats().size, size);
+        (cache, keys)
+    };
+    let mut group = c.benchmark_group("embedding_cache_enabled");
+    for (name, readers, size, single, mixed) in [
+        ("hit", 1, ENTRIES, false, false),
+        ("mixed_7_of_8", 1, ENTRIES, false, true),
+        ("three_readers", 3, ENTRIES, false, false),
+        ("four_spread", 4, 256, false, false),
+        ("four_single", 4, 256, true, false),
+    ] {
+        let passes = if readers == 1 { 32 } else { 65536 / size };
+        let data = std::sync::LazyLock::new(|| fixture(size, single));
+        let operations = readers * passes * size;
+        let misses = if mixed { operations / 8 } else { 0 };
+        let hits = operations - misses;
+        let expected = (hits * (size - 1) / 2) as u64;
+        group.throughput(Throughput::Elements(operations as u64));
+        group.bench_function(name, |b| {
+            let (cache, keys) = &*data;
+            let read = |lane: usize| {
+                let mut sum = 0_u64;
+                for i in 0..passes * size {
+                    // Rotate the missed keys across shards on each pass.
+                    let id = (i * 131 + lane * 7 + i / size) % size;
+                    let index = id + size * usize::from(mixed && i.is_multiple_of(8));
+                    if let Some(value) = cache.get(black_box(&keys[index])) {
+                        sum += value[0] as u64;
+                    }
+                }
+                sum
+            };
+            b.iter_custom(|iters| {
+                let before = cache.per_shard_stats();
+                assert_eq!(before.len(), 16);
+                let start = std::time::Instant::now();
+                let mut total = 0_u64;
+                for _ in 0..iters {
+                    total += if readers == 1 {
+                        read(0)
+                    } else {
+                        let mut totals = [0u64; 4];
+                        std::thread::scope(|s| {
+                            for (lane, sum) in totals[..readers].iter_mut().enumerate() {
+                                s.spawn(move || *sum = read(lane));
+                            }
+                        });
+                        totals.into_iter().sum::<u64>()
+                    };
+                }
+                let elapsed = start.elapsed();
+                assert_eq!(total, iters * expected);
+                let shards = before.len();
+                for (a, z) in before.iter().zip(cache.per_shard_stats()) {
+                    let resident = if single {
+                        size * usize::from(a.shard_id == 0)
+                    } else {
+                        size / shards
+                    };
+                    let count = |n: usize| iters * (n * resident / size) as u64;
+                    assert_eq!(a.size, resident);
+                    assert_eq!(z.hits - a.hits, count(hits));
+                    assert_eq!(z.misses - a.misses, count(misses));
+                }
+                elapsed
+            });
+        });
+    }
+
+    group.throughput(Throughput::Elements(3 * ENTRIES as u64));
+    let data = std::sync::LazyLock::new(|| fixture(ENTRIES, false));
+    let mut active = 0;
+    group.bench_function("eviction", |b| {
+        let (cache, keys) = &*data;
+        b.iter_custom(|iters| {
+            let previous = active;
+            let start = std::time::Instant::now();
+            for _ in 0..3 * iters {
+                active = ENTRIES - active;
+                for (i, &key) in keys[active..active + ENTRIES].iter().enumerate() {
+                    cache.put(black_box(key), vec![(active + i) as f32; WIDTH]);
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(active == previous, iters.is_multiple_of(2));
+            assert_eq!(cache.stats().size, ENTRIES);
+            for (i, key) in keys.iter().enumerate() {
+                let present = (active..active + ENTRIES).contains(&i);
+                assert_eq!(cache.get(key).map(|v| v[0]), present.then_some(i as f32));
+            }
+            elapsed
+        });
+    });
+    group.finish();
 }
 
 fn bench_cached_embedding_delegation(c: &mut Criterion) {
@@ -1279,6 +1398,7 @@ criterion_group!(
     bench_batch_cosine_non_normalized_query,
     bench_prepared_batch_sizes,
     bench_cached_embedding_delegation,
+    bench_embedding_cache_enabled,
 );
 
 criterion_main!(simd_benches);

@@ -1,4 +1,4 @@
-"""Prove the two expensive tune checks are independent at the tested merge."""
+"""Check the merge for isolated tune changes and documentation-only app inputs."""
 import re
 import subprocess
 import sys
@@ -66,8 +66,53 @@ def independent(rev):
     return matches == f"{rev}:{LIB}\0"
 
 
+def app_docs(paths, base, rev):
+    """Only the app selector supplies a base. Check the same complete diff a second way."""
+    if not re.fullmatch("[0-9a-f]{40}", base) or not re.fullmatch("[0-9a-f]{40}", rev):
+        return False
+    readmes = {p for p in paths if re.fullmatch(r"crates/(?:models/)?[a-z0-9_-]+/README\.md", p)}
+    docs = re.compile(r"docs/(?:[\w-]+/)*[\w.-]+\.md", re.ASCII)
+    if not readmes or any(p not in readmes and p != "README.md" and not docs.fullmatch(p) for p in paths):
+        return False
+
+    # Only edits of existing text files. A rename must show up as deletion plus addition.
+    rows = git("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-abbrev",
+               "--raw", "--numstat", "--ignore-submodules=none", "-z", base, rev, "--").split("\0")
+    n = len(paths)
+    if len(rows) != 3 * n + 1 or rows[-1] or rows[1:2 * n:2] != paths:
+        return False
+    for i, path in enumerate(paths):
+        if not re.fullmatch(r":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M", rows[2 * i]):
+            return False
+        if not re.fullmatch(r"\d+\t\d+\t" + re.escape(path), rows[2 * n + i]):
+            return False
+
+    manifests = {p.removesuffix("README.md") + "Cargo.toml" for p in readmes}
+    for entry in git("ls-tree", "-rz", rev, "--", "crates", "build.rs").rstrip("\0").split("\0"):
+        mode, path = entry.split("\t", 1)
+        if not mode.startswith(("100644 blob ", "100755 blob ")) or Path(path).name == "build.rs":
+            return False
+        manifests.discard(path)
+    if manifests:
+        return False
+
+    # Include multiline literal references. Keep the packaging script as a positive control.
+    names = {p.split("/")[-1].lower() for p in paths}
+    # A concat! can put the README stem and the Markdown suffix in separate literals.
+    names.update(("cargo_pkg_readme", 'readme"', '".md"'))
+    flags = [arg for name in sorted(names) for arg in ("-e", name)]
+    lines = git("grep", "-ahiF", "-e", "cargo build --release", *flags, rev, "--",
+                "*.rs", "scripts/build-app-bins.sh")
+    return "cargo build --release" in lines and not any(
+        any(name in line.lower() for name in names)
+        for line in lines.splitlines() if not line.lstrip().startswith("//")
+    )
+
+
 if __name__ == "__main__":
-    revision, changed = sys.argv[1:]
+    revision, changed, *app_base = sys.argv[1:]
     paths = Path(changed).read_bytes().decode().removesuffix("\n").split("\n")
     if isolated(paths) and independent(revision):
         print("isolated")
+    elif len(app_base) == 1 and app_docs(paths, app_base[0], revision):
+        print("app-docs")

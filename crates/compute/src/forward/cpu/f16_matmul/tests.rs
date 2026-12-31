@@ -2,13 +2,10 @@ use super::*;
 
 #[test]
 fn bulk_widening_matches_scalar_for_every_f16_bit_pattern() {
-    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
-
     const QUIET_BIT: u32 = 1 << 22;
     let bits: Vec<u16> = (0..=u16::MAX).collect();
     let mut wide = vec![0.0f32; bits.len()];
-    bits.reinterpret_cast::<half::f16>()
-        .convert_to_f32_slice(&mut wide);
+    f16_to_f32_slice(&bits, &mut wide);
     let mut nans = 0usize;
     for (&b, &w) in bits.iter().zip(&wide) {
         let scalar = F16(b).to_f32();

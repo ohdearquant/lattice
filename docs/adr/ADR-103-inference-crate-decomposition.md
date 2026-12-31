@@ -250,7 +250,8 @@ moves the configuration parsers only. Recorded:
 4. **Fixtures.** `tests/fixtures/qwen36_config.json` is read only by the moved tests and moves to
    `crates/model-config/tests/fixtures/`. `qwen35_0_8b_config.json` and `gemma4/e2b_config.json` are also read by tests
    that stay in `lattice-inference`, so they stay where they are, and the moved tests read them through a path relative
-   to the workspace, as `lattice-embed`'s tests already read the first of them.
+   to the workspace, as `lattice-embed`'s tests already read the first of them. Amendment 30 withdraws that path: each
+   crate reads its own copy.
 
 ## Amendment 6 (2026-10-25)
 
@@ -1216,6 +1217,31 @@ process to reconcile the record without uploading the published version again.
 A workspace crate joins the required D6.2 gate once its first published
 baseline exists. Select the baseline separately for each crate, including
 when a workspace version was skipped on crates.io.
+
+## Amendment 30 (2026-12-30)
+
+**Status:** Accepted.
+
+This amends Amendment 5 item 4. That item let moved tests read two configuration files through a path into
+`crates/inference`. The path exists in the workspace and not in a published archive, so the tests that use it do not
+compile from the published crates.
+
+1. **Fixtures.** The originals stay in `crates/inference/tests/fixtures/`. A test target that ships in an archive reads a
+   copy inside its own crate. `qwen35_0_8b_config.json` has copies in `lattice-arch`, `lattice-embed`, `lattice-quant` and
+   `lattice-serve`, and `gemma4/e2b_config.json` has copies in `lattice-arch` and `lattice-serve`. A change to an original
+   changes its copies in the same commit.
+2. **Targets left out of the archives.** Six targets need the unpublished encoder, large tokenizer files or another
+   crate's Metal sources, so their crates exclude them: the `convert_encoder` example and the `encoder_file` test of
+   `lattice-model-bert`, the `bert_from_bytes_max_tokens`, `bert_lora_bounds_regression` and `tokenizer_max_seq_len_boxed`
+   tests of `lattice-inference`, and the `tensorops_gemm_timing` test of `lattice-metal-runtime`. They stay in the
+   workspace and run there.
+3. **Check.** `scripts/check-packaged-targets.py` runs before a release. It packages every published crate, unpacks each
+   one on its own and compiles all its targets against the other unpacked archives, with default features and with
+   `f16` and `metal-gpu` where the crate has them. It also fails when a copy in item 1 is missing or differs from its
+   original, and when an archive leaves out a target that item 2 does not name.
+4. **Limits.** The check compiles and does not run the packaged tests. It covers those two feature sets, and it does not
+   show that the registry already serves the same versions. A test that opens a workspace file at run time can still need
+   the checkout.
 
 ## Amendment on pinned directory snapshots (2026-12-12)
 

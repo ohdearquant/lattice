@@ -557,7 +557,13 @@ fn hs_run<'a, T: MtpTargetVerifier>(
     Ok((result, verifier))
 }
 
-fn cache_kv_row(v: &MtpVerifier<'_>, row: usize) -> (Vec<half::f16>, Vec<half::f16>) {
+fn cache_kv_row(
+    v: &MtpVerifier<'_>,
+    row: usize,
+) -> (
+    Vec<lattice_weights::f16_weights::F16>,
+    Vec<lattice_weights::f16_weights::F16>,
+) {
     let kv_dim = v.config.num_key_value_heads * v.config.head_dim;
     (
         v.cache.k_buffer(0)[row * kv_dim..(row + 1) * kv_dim].to_vec(),
@@ -572,7 +578,10 @@ fn reference_kv_row(
     token: u32,
     position: usize,
     hidden: &[f32],
-) -> (Vec<half::f16>, Vec<half::f16>) {
+) -> (
+    Vec<lattice_weights::f16_weights::F16>,
+    Vec<lattice_weights::f16_weights::F16>,
+) {
     let mut v =
         MtpVerifier::new(s.cfg.clone(), &s.weights, &s.embed, &s.lm_head, s.max_seq).unwrap();
     v.forward_one(token, position, hidden).unwrap();
@@ -1487,15 +1496,19 @@ fn contiguous_value_mtp_matches_scalar_after_cache_rollback() {
             for h in 0..cfg.num_key_value_heads {
                 for d in 0..cfg.head_dim {
                     let i = t * kv_dim + h * cfg.head_dim + d;
-                    verifier.cache.k_buffer_mut(0)[i] =
-                        half::f16::from_f32((t + 1) as f32 * (1 + h + d % 3) as f32 * 0.01);
-                    verifier.cache.v_buffer_mut(0)[i] =
-                        half::f16::from_f32((t * 7 + h * 31 + d) as f32 * 0.125 - 4.0);
+                    verifier.cache.k_buffer_mut(0)[i] = lattice_weights::f16_weights::F16::from_f32(
+                        (t + 1) as f32 * (1 + h + d % 3) as f32 * 0.01,
+                    );
+                    verifier.cache.v_buffer_mut(0)[i] = lattice_weights::f16_weights::F16::from_f32(
+                        (t * 7 + h * 31 + d) as f32 * 0.125 - 4.0,
+                    );
                 }
             }
         }
-        verifier.cache.k_buffer_mut(0)[(position + 1) * kv_dim..].fill(half::f16::NAN);
-        verifier.cache.v_buffer_mut(0)[(position + 1) * kv_dim..].fill(half::f16::NAN);
+        verifier.cache.k_buffer_mut(0)[(position + 1) * kv_dim..]
+            .fill(lattice_weights::f16_weights::F16::NAN);
+        verifier.cache.v_buffer_mut(0)[(position + 1) * kv_dim..]
+            .fill(lattice_weights::f16_weights::F16::NAN);
         verifier.scratch.cached_v_f32.fill(f32::NAN);
         verifier
             .scratch
@@ -2056,7 +2069,7 @@ fn mtp_dense_head_matches_a_direct_swiglu_reference() {
             x[half + i] = orig[half + i] * c + orig[i] * s;
         }
     };
-    let f16r = |v: f64| half::f16::from_f32(v as f32).to_f32() as f64;
+    let f16r = |v: f64| lattice_weights::f16_weights::F16::from_f32(v as f32).to_f32() as f64;
     let (fc, norm_w) = (raw("mtp.fc.weight"), raw("mtp.norm.weight"));
     let (pre_emb, pre_hid) = (
         raw("mtp.pre_fc_norm_embedding.weight"),
@@ -2382,7 +2395,7 @@ fn mtp_forward_one_applies_shifted_norm_convention_at_every_site() {
         }
     };
     // The verifier stores K/V in an f16 cache; round the same way.
-    let f16r = |v: f64| half::f16::from_f32(v as f32).to_f32() as f64;
+    let f16r = |v: f64| lattice_weights::f16_weights::F16::from_f32(v as f32).to_f32() as f64;
     let mut kv_rows: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
     let mut ref_step = |token: usize, pos: usize, prev: &[f32]| -> (Vec<f64>, Vec<f64>) {
         let l = &weights.layers[0];
@@ -2761,7 +2774,7 @@ fn mtp_forward_one_nan_cached_k_row_fails_closed_sibling_head_stays_finite() {
         let k_buf = verifier.cache.k_buffer_mut(0);
         // Position 0, KV head 0 occupies the first `head_dim` lanes of the
         // per-position `kv_dim`-wide slice.
-        k_buf[0] = half::f16::NAN;
+        k_buf[0] = lattice_weights::f16_weights::F16::NAN;
     }
 
     // Step 1: a second forward_one attends over cache positions {0, 1}.

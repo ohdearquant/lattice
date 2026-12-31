@@ -1224,6 +1224,7 @@ pub(crate) struct ModuleGraph<'a> {
     pub(crate) test_cfg: Option<bool>,
     pub(crate) follow_includes: bool,
     pub(crate) sources: BTreeMap<PathBuf, CfgFormula>,
+    production: Option<&'a mut BTreeMap<PathBuf, syn::File>>,
     pub(crate) visiting: BTreeSet<PathBuf>,
 }
 
@@ -1291,6 +1292,11 @@ impl ModuleGraph<'_> {
             file_cfg,
         )?;
         self.visiting.remove(&canonical);
+        if let Some(production) = &mut self.production
+            && self.sources[&canonical].satisfiable_with_test(Some(false))?
+        {
+            production.entry(canonical).or_insert(syntax);
+        }
         Ok(())
     }
 
@@ -1374,10 +1380,11 @@ pub(crate) fn module_source_closure(
     let module_dir = root
         .parent()
         .ok_or_else(|| format!("target root {} has no parent", root.display()))?;
-    module_source_closure_with_mode(manifest_dir, root, module_dir, Some(test_cfg), false)
+    module_source_closure_with_mode(manifest_dir, root, module_dir, Some(test_cfg), false, None)
 }
 
-/// Returns the module source closure with all configuration predicates symbolic.
+/// Returns the module source closure with all configuration predicates symbolic, and adds the
+/// parsed syntax of every file that can be compiled without `test` to `trees`.
 ///
 /// Unlike the population closure, this preserves the module-only boundary and does not follow
 /// literal `include!` files.
@@ -1388,11 +1395,12 @@ pub(crate) fn module_source_closure(
 pub(crate) fn module_source_symbolic_closure(
     manifest_dir: &Path,
     root: &Path,
+    trees: &mut BTreeMap<PathBuf, syn::File>,
 ) -> Result<Vec<ModuleSource>, String> {
     let module_dir = root
         .parent()
         .ok_or_else(|| format!("target root {} has no parent", root.display()))?;
-    module_source_closure_with_mode(manifest_dir, root, module_dir, None, false)
+    module_source_closure_with_mode(manifest_dir, root, module_dir, None, false, Some(trees))
 }
 
 /// Returns a source closure with symbolic configuration predicates and literal includes enabled.
@@ -1407,7 +1415,7 @@ pub(crate) fn module_source_population_closure(
     root: &Path,
     root_module_dir: &Path,
 ) -> Result<Vec<ModuleSource>, String> {
-    module_source_closure_with_mode(manifest_dir, root, root_module_dir, None, true)
+    module_source_closure_with_mode(manifest_dir, root, root_module_dir, None, true, None)
 }
 
 fn module_source_closure_with_mode(
@@ -1416,6 +1424,7 @@ fn module_source_closure_with_mode(
     root_module_dir: &Path,
     test_cfg: Option<bool>,
     follow_includes: bool,
+    production: Option<&mut BTreeMap<PathBuf, syn::File>>,
 ) -> Result<Vec<ModuleSource>, String> {
     let manifest_canonical = std::fs::canonicalize(manifest_dir).map_err(|reason| {
         format!(
@@ -1428,6 +1437,7 @@ fn module_source_closure_with_mode(
         manifest_canonical,
         test_cfg,
         follow_includes,
+        production,
         sources: BTreeMap::new(),
         visiting: BTreeSet::new(),
     };

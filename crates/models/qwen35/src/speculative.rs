@@ -1063,20 +1063,14 @@ impl<'a> MtpVerifier<'a> {
 
         // Write K, V to MTP KV cache at current seq_len position (convert f32→f16 on write).
         let write_pos = self.cache.seq_len();
-        {
-            let k_buf = self.cache.k_buffer_mut(0);
-            let base = write_pos * kv_dim;
-            for (j, &val) in self.scratch.k[..kv_dim].iter().enumerate() {
-                k_buf[base + j] = half::f16::from_f32(val);
-            }
-        }
-        {
-            let v_buf = self.cache.v_buffer_mut(0);
-            let base = write_pos * kv_dim;
-            for (j, &val) in self.scratch.v[..kv_dim].iter().enumerate() {
-                v_buf[base + j] = half::f16::from_f32(val);
-            }
-        }
+        lattice_weights::f16_weights::F16::narrow_slice(
+            &self.scratch.k[..kv_dim],
+            &mut self.cache.k_buffer_mut(0)[write_pos * kv_dim..(write_pos + 1) * kv_dim],
+        );
+        lattice_weights::f16_weights::F16::narrow_slice(
+            &self.scratch.v[..kv_dim],
+            &mut self.cache.v_buffer_mut(0)[write_pos * kv_dim..(write_pos + 1) * kv_dim],
+        );
         Ok(())
     }
 
@@ -1196,12 +1190,14 @@ impl<'a> MtpVerifier<'a> {
             "kv_end={kv_end} > cached_v_f32.len()={} (rollback target exceeded scratch)",
             self.scratch.cached_v_f32.len()
         );
-        for (i, &h) in self.cache.k_buffer(0)[..kv_end].iter().enumerate() {
-            self.scratch.cached_k_f32[i] = h.to_f32();
-        }
-        for (i, &h) in self.cache.v_buffer(0)[..kv_end].iter().enumerate() {
-            self.scratch.cached_v_f32[i] = h.to_f32();
-        }
+        lattice_weights::f16_weights::F16::widen_slice(
+            &self.cache.k_buffer(0)[..kv_end],
+            &mut self.scratch.cached_k_f32[..kv_end],
+        );
+        lattice_weights::f16_weights::F16::widen_slice(
+            &self.cache.v_buffer(0)[..kv_end],
+            &mut self.scratch.cached_v_f32[..kv_end],
+        );
         let scale = 1.0 / (head_dim as f32).sqrt();
         let k_all = &self.scratch.cached_k_f32[..kv_end];
         let v_all = &self.scratch.cached_v_f32[..kv_end];

@@ -1,5 +1,6 @@
 use super::*;
 use crate::Tokenizer;
+use ::base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::fmt::Write;
 
 // tiktoken 0.12.0 Encoding.encode_ordinary, QWEN35_SPLIT_PATTERN, no normalization.

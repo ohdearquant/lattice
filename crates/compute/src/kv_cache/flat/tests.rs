@@ -280,7 +280,7 @@ fn get_k_mut_allows_modification() {
 
     // Modify K in-place via f16 mutation.
     let k_mut = cache.get_k_mut(0);
-    k_mut[0] = f16::from_f32(99.0);
+    k_mut[0] = F16::from_f32(99.0);
 
     let got_k = cache.get_k(0);
     assert!(approx_eq(got_k[0], 99.0));
@@ -351,7 +351,7 @@ fn f16_storage_halves_memory() {
     };
     let kv_dim = 2 * 4; // 8
     // f16: 2 * 1 * 16 * 8 * 2 = 512 bytes
-    let expected_f16 = 2 * 16 * kv_dim * std::mem::size_of::<f16>();
+    let expected_f16 = 2 * 16 * kv_dim * std::mem::size_of::<F16>();
     assert_eq!(config.total_bytes(), expected_f16);
     // Would have been 1024 with f32
     let would_be_f32 = 2 * 16 * kv_dim * std::mem::size_of::<f32>();
@@ -436,7 +436,7 @@ fn boundary_negative_zero() {
 fn boundary_f16_max_exact() {
     // f16::MAX = 65504.0; this value is exactly representable in f16,
     // so the roundtrip must be exact.
-    let f16_max = f16::MAX.to_f32(); // 65504.0
+    let f16_max = F16(0x7bff).to_f32(); // 65504.0
     let out = roundtrip_single(f16_max);
     assert_eq!(out, f16_max, "f16::MAX roundtrip must be exact, got {out}");
 }
@@ -471,7 +471,7 @@ fn boundary_f32_subnormal_flushes() {
 #[test]
 fn boundary_f16_min_positive_subnormal_survives() {
     // The smallest nonzero f16 value should survive the roundtrip.
-    let smallest_f16 = half::f16::MIN_POSITIVE_SUBNORMAL.to_f32();
+    let smallest_f16 = F16(1).to_f32();
     assert!(
         smallest_f16 > 0.0,
         "f16 MIN_POSITIVE_SUBNORMAL should be positive"
@@ -490,13 +490,13 @@ fn boundary_requested_overflow_inputs_map_to_infinity() {
     // 65536.0 = 2^16 is above f16::MAX (65504.0) and must overflow to ±inf.
     // These are the *exact* boundary values requested in the hardening pass.
     assert_eq!(
-        f16::from_f32(65536.0_f32).to_bits(),
-        f16::INFINITY.to_bits(),
+        F16::from_f32(65536.0_f32).0,
+        F16::INFINITY.0,
         "65536.0 must overflow to +inf in f16"
     );
     assert_eq!(
-        f16::from_f32(-65536.0_f32).to_bits(),
-        f16::NEG_INFINITY.to_bits(),
+        F16::from_f32(-65536.0_f32).0,
+        F16::NEG_INFINITY.0,
         "-65536.0 must overflow to -inf in f16"
     );
 }
@@ -507,28 +507,28 @@ fn boundary_round_to_nearest_even_ties() {
     //
     // Case 1: 2^-25 is below the smallest f16 subnormal (2^-24); rounds to 0.
     assert_eq!(
-        f16::from_f32(2.0_f32.powi(-25)).to_bits(),
+        F16::from_f32(2.0_f32.powi(-25)).0,
         0x0000,
         "2^-25 must round to 0 (below subnormal range)"
     );
     // Case 2: 1.5 * 2^-24 is the midpoint between subnormal bit=1 and bit=2.
     // RNE selects even mantissa → bit=2 → 0x0002.
     assert_eq!(
-        f16::from_f32(1.5 * 2.0_f32.powi(-24)).to_bits(),
+        F16::from_f32(1.5 * 2.0_f32.powi(-24)).0,
         0x0002,
         "1.5*2^-24 must round to subnormal bit=2 (RNE)"
     );
     // Case 3: 1.0 + 2^-11 is the midpoint between 0x3C00 (1.0) and 0x3C01.
     // 0x3C00 has even mantissa LSB; RNE rounds to 0x3C00.
     assert_eq!(
-        f16::from_f32(1.0_f32 + 2.0_f32.powi(-11)).to_bits(),
+        F16::from_f32(1.0_f32 + 2.0_f32.powi(-11)).0,
         0x3c00,
         "1.0 + 2^-11 must round to 1.0 = 0x3C00 (RNE, even mantissa wins)"
     );
     // Case 4: 1.0 + 3*2^-11 is the midpoint between 0x3C01 and 0x3C02.
     // 0x3C02 has even mantissa LSB; RNE rounds to 0x3C02.
     assert_eq!(
-        f16::from_f32(1.0_f32 + 3.0 * 2.0_f32.powi(-11)).to_bits(),
+        F16::from_f32(1.0_f32 + 3.0 * 2.0_f32.powi(-11)).0,
         0x3c02,
         "1.0 + 3*2^-11 must round to 0x3C02 (RNE, even mantissa wins)"
     );
@@ -577,7 +577,7 @@ fn quality_measurement_f16_roundtrip_error() {
     // Values below this may flush to a subnormal or zero — relative error near zero
     // is by-design large (subnormal flush is expected behavior). We check only
     // normal f16 values for the relative-error invariant.
-    let f16_min_normal = f16::MIN_POSITIVE.to_f32();
+    let f16_min_normal = F16(0x0400).to_f32();
 
     for (label, lo, hi) in ranges {
         let mut max_abs = 0.0f32;
@@ -585,7 +585,7 @@ fn quality_measurement_f16_roundtrip_error() {
         for i in 0..n {
             let t = i as f32 / (n - 1) as f32;
             let v = lo + t * (hi - lo);
-            let v_h = f16::from_f32(v).to_f32();
+            let v_h = F16::from_f32(v).to_f32();
             let abs_err = (v - v_h).abs();
             if abs_err > max_abs {
                 max_abs = abs_err;
@@ -599,7 +599,7 @@ fn quality_measurement_f16_roundtrip_error() {
             }
         }
         // Max relative error for normal inputs must be <= 0.5 * f16::EPSILON
-        let half_eps = f16::EPSILON.to_f32() / 2.0;
+        let half_eps = F16(0x1400).to_f32() / 2.0;
         assert!(
             max_rel_normal <= half_eps + 1e-7,
             "{label}: max relative error (normal inputs) {max_rel_normal:.2e} exceeds 0.5*ε ({half_eps:.2e})"
@@ -611,7 +611,7 @@ fn quality_measurement_f16_roundtrip_error() {
     for i in 0..n {
         let t = i as f32 / (n - 1) as f32;
         let v = -10.0 + t * 20.0_f32;
-        let v_h = f16::from_f32(v).to_f32();
+        let v_h = F16::from_f32(v).to_f32();
         let rel_err = if v.abs() > 1e-10 {
             (v - v_h).abs() / v.abs()
         } else {
@@ -818,11 +818,11 @@ fn f16_kv_tensor_oracle_logit_diff() {
             {
                 let k_layer = cache.k_buffer_mut(0);
                 for (i, &val) in k_f32.iter().enumerate() {
-                    k_layer[i] = f16::from_f32(val);
+                    k_layer[i] = F16::from_f32(val);
                 }
                 let v_layer = cache.v_buffer_mut(0);
                 for (i, &val) in v_f32.iter().enumerate() {
-                    v_layer[i] = f16::from_f32(val);
+                    v_layer[i] = F16::from_f32(val);
                 }
             }
             cache.advance_by(seq_len).unwrap();
@@ -1160,7 +1160,7 @@ fn try_new_zero_layers_does_not_allocate_layer_buffers() {
 #[test]
 fn try_new_rejects_outer_layer_vector_capacity_overflow() {
     let config = FlatKVCacheConfig {
-        num_layers: isize::MAX as usize / std::mem::size_of::<Vec<f16>>() + 1,
+        num_layers: isize::MAX as usize / std::mem::size_of::<Vec<F16>>() + 1,
         num_kv_heads: 1,
         head_dim: 1,
         max_seq_len: 0,

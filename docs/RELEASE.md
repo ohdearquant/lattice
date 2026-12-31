@@ -102,6 +102,27 @@ taken from the wrong directory looks like: `cargo package --list` prints crate-r
 so summing sizes from the workspace root finds almost nothing and would otherwise report a
 comfortably small crate. Neither refusal is an absence of a problem.
 
+### Packaged targets
+
+The workspace build cannot show that a published archive compiles on its own, because a test may read a
+file that only the workspace has. Run this on a Mac with Python 3.11.4 or later, from a clean checkout of
+the release commit, with an output directory that does not exist yet:
+
+```sh
+python3 scripts/check-packaged-targets.py /path/outside/the/checkout
+```
+
+It packages the published crates, unpacks each one and compiles all its targets against the other
+unpacked archives, offline. The last line gives the number of packages, which must be the number of
+published crates, and must end in `errors=0`. On failure the script names the log of each failed crate. Fix a
+missing file by giving the crate its own copy, or by excluding the target from the archive and listing it in
+the script's `LOCAL` table.
+
+The check compiles the packaged tests and does not run them, so `errors=0` does not say that they pass
+outside the repository. Some tests of `lattice-inference`, `lattice-embed`, `lattice-serve`, `lattice-tune`,
+`lattice-model-qwen35` and `lattice-model-ernie45` open another crate's files or the repository's own files
+when they run, and need the checkout.
+
 ## Normal Publish
 
 ```sh
@@ -138,11 +159,28 @@ run step 9 again: the workflow uploads the assets and publishes the release. The
 This repairs a release that is only missing its binaries; a broken crate or a broken asset follows
 the Bump-and-Yank Recovery below, with a new version.
 
+```sh
+# 10. Publish the npm packages while the tip of main is still the tagged commit
+gh workflow run npm-prebuild.yml --repo ohdearquant/lattice --ref main -f publish=true
+```
+
+The publish job runs only on `main`. It builds every platform, checks the whole release, publishes the
+platform packages, waits until npm shows each of them, and then publishes the main and wasm packages.
+
+Steps 9 and 10 each wait for an approval in a protected environment, and the account that started the run
+cannot give it. Start both from the automation account and approve them from the maintainer account.
+
+If step 10 stops partway, run it again. Packages that npm already has are left as they are if they came
+from the same source. Between the two runs, `main` may change only in `docs/`, `scripts/publish-npm.sh` and
+the self-test of that script. After any other change the script refuses to continue, and the npm packages
+need a new version.
+
 ## Post-release
 
 - [ ] Verify on GitHub: the `release-binaries` run for `v{VERSION}` succeeded, and the published
       release carries the `lattice` CLI archives for every target and the macOS app.
 - [ ] Verify on crates.io: all 27 crates named in `scripts/publish.sh` show `v{VERSION}`.
+- [ ] Verify on npm: the main package, the wasm package and every platform package are at `{VERSION}`.
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project.
 - [ ] Close the relevant milestone/issues.
 

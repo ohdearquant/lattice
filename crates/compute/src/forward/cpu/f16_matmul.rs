@@ -1,6 +1,8 @@
 //! Mixed-precision CPU matrix multiplication with packed F16 weights.
 
 use lattice_weights::f16_weights::F16;
+#[cfg(any(target_os = "macos", test))]
+use lattice_weights::f16_weights::f16_to_f32_slice;
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,16 +138,7 @@ pub fn matmul_bt_f16(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n:
             let b_tile = &b[col * k..(col + tile_n) * k];
             let buf = &mut b_f32[..tile_n * k];
 
-            // `half` widens with the hardware FP16 conversion where the CPU has it
-            // (runtime-detected on aarch64). Every non-NaN value is bit-identical to
-            // `F16::to_f32`, which converts one element at a time in software; a
-            // signaling NaN may come out quiet.
-            {
-                use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
-                b_tile
-                    .reinterpret_cast::<half::f16>()
-                    .convert_to_f32_slice(buf);
-            }
+            f16_to_f32_slice(b_tile, buf);
 
             // FP-052: use a separate tile output buffer to avoid overlap between
             // the contiguous GEMM result and previously-scattered rows in `c`.

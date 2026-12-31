@@ -499,17 +499,17 @@ fn gqa4_parity_case(
         let k_bits: Vec<u16> = k
             .iter_mut()
             .map(|value| {
-                let half = half::f16::from_f32(*value);
+                let half = lattice_weights::f16_weights::F16::from_f32(*value);
                 *value = half.to_f32();
-                half.to_bits()
+                half.0
             })
             .collect();
         let v_bits: Vec<u16> = v
             .iter_mut()
             .map(|value| {
-                let half = half::f16::from_f32(*value);
+                let half = lattice_weights::f16_weights::F16::from_f32(*value);
                 *value = half.to_f32();
-                half.to_bits()
+                half.0
             })
             .collect();
         (

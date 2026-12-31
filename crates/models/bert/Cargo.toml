@@ -7,6 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "CPU BERT encoders and cross-encoder rerankers for Lattice"
+exclude = ["/examples/convert_encoder/", "/tests/encoder_file.rs"]
 
 [dependencies]
 lattice-arch.workspace = true
@@ -23,7 +24,8 @@ sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx.workspace = true
-lattice-encoder = { workspace = true, features = ["write"] }
+# Path only: crates/encoder is not published, and a dev-dependency without a version is left out of the packed manifest.
+lattice-encoder = { path = "../../encoder", features = ["write"] }
 tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true

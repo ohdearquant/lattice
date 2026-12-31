@@ -373,7 +373,8 @@ REAL_PREBUILD_MATRIX_ASSERT="$REPO/npm/lattice-embed-native/scripts/assert-prebu
 REAL_PREBUILD_MATRIX_ROWS="$REPO/npm/lattice-embed-native/scripts/prebuild-matrix.json"
 REAL_PREBUILD_WORKFLOW="$REPO/.github/workflows/npm-prebuild.yml"
 REAL_NATIVE_PKGJSON="$REPO/npm/lattice-embed-native/package.json"
-for f in "$REAL_PREBUILD_MATRIX_ASSERT" "$REAL_PREBUILD_MATRIX_ROWS" "$REAL_PREBUILD_WORKFLOW" "$REAL_NATIVE_PKGJSON"; do
+REAL_NATIVE_LOCK="$REPO/npm/lattice-embed-native/package-lock.json"
+for f in "$REAL_PREBUILD_MATRIX_ASSERT" "$REAL_PREBUILD_MATRIX_ROWS" "$REAL_PREBUILD_WORKFLOW" "$REAL_NATIVE_PKGJSON" "$REAL_NATIVE_LOCK"; do
   if [ ! -f "$f" ]; then
     echo "FATAL: $f not found -- has it moved?" >&2
     exit 1
@@ -381,8 +382,8 @@ for f in "$REAL_PREBUILD_MATRIX_ASSERT" "$REAL_PREBUILD_MATRIX_ROWS" "$REAL_PREB
 done
 
 # Build a fixture tree with the REAL assert-prebuild-matrix.mjs, the REAL
-# prebuild-matrix.json target list beside it, and the REAL
-# npm-prebuild.yml workflow at the same relative depth
+# prebuild-matrix.json target list beside it, the REAL package-lock.json, and
+# the REAL npm-prebuild.yml workflow at the same relative depth
 # assert-prebuild-matrix.mjs resolves them at (three directories up from
 # itself: scripts/ -> lattice-embed-native/ -> npm/ -> root), so the
 # assertion's own workflow-path resolution runs for real against $1's own
@@ -393,6 +394,7 @@ build_prebuild_matrix_fixture_root() {  # $1=fixture root
   mkdir -p "$native/scripts" "$root/.github/workflows"
   cp "$REAL_PREBUILD_MATRIX_ASSERT" "$native/scripts/assert-prebuild-matrix.mjs"
   cp "$REAL_PREBUILD_MATRIX_ROWS" "$native/scripts/prebuild-matrix.json"
+  cp "$REAL_NATIVE_LOCK" "$native/package-lock.json"
   cp "$REAL_PREBUILD_WORKFLOW" "$root/.github/workflows/npm-prebuild.yml"
 }
 
@@ -432,6 +434,26 @@ if printf '%s' "$OUT" | grep -qF "COMPLETENESS_GUARD_PASSED"; then
   echo "  PASS:   -> guard reached the end of platform_matrix_completeness_guard"; pass=$((pass+1))
 else
   echo "  FAIL:   -> did not reach end of function (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+fi
+
+# (h7) the same real metadata with one platform package left without a version
+#      in package-lock.json. `npm ci` accepts that only until the package is
+#      published, so it must fail closed.
+build_prebuild_matrix_fixture_root "$MSB/h7-lock-without-version"
+NATIVE="$MSB/h7-lock-without-version/npm/lattice-embed-native"
+cp "$REAL_NATIVE_PKGJSON" "$NATIVE/package.json"
+node -e '
+  const fs = require("fs")
+  const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
+  delete lock.packages["node_modules/@khive-ai/lattice-embed-linux-x64-gnu"].version
+  fs.writeFileSync(process.argv[1], JSON.stringify(lock, null, 2))
+' "$NATIVE/package-lock.json"
+run_completeness_case "$NATIVE" "darwin-arm64"; rc=$?
+check "(h7) real assert-prebuild-matrix.mjs: lock entry without a version fails closed" 1 $rc
+if printf '%s' "$OUT" | grep -qF "must lock @khive-ai/lattice-embed-linux-x64-gnu at"; then
+  echo "  PASS:   -> lock diagnostic printed"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> missing lock diagnostic (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
 fi
 
 echo
@@ -1569,6 +1591,38 @@ else
 fi
 
 echo
+# Run the real prepublishOnly guard with a NODE_PATH from the publisher.
+# Both copies contain invalid binaries. Resolving the built one must never load it.
+NP_GUARD="$NPB/prepublish"
+build_native_fixture "$NP_GUARD" "darwin-arm64:1.2.3" "linux-x64-gnu:1.2.3"
+add_valid_platform "$NP_GUARD" darwin-arm64 1.2.3
+add_valid_platform "$NP_GUARD" linux-x64-gnu 1.2.3
+cp "$REPO/npm/lattice-embed-native/scripts/guard-artifacts.mjs" "$NP_GUARD/scripts/"
+TMPDIR="$NPB" run_build_node_path_case "$NP_GUARD"
+guard_root="$OUT"
+# The missing-file case reaches the collection fallback. Leave the file missing.
+printf '#!/bin/sh\n[ "$*" = "run artifacts" ]\n' > "$NP_GUARD/scripts/npm"
+chmod +x "$NP_GUARD/scripts/npm"
+check_test_bindings() {
+  local rc
+  OUT="$(cd "$NP_GUARD" && NODE_PATH="$guard_root" PATH="$NP_GUARD/scripts:$PATH" node scripts/guard-artifacts.mjs 2>&1)"; rc=$?
+  case "$OUT" in *"$3"*) ;; *) rc=99 ;; esac
+  check "$1" "$2" "$rc"
+}
+# A package under scripts/ must be invisible to binding.js.
+mkdir -p "$NP_GUARD/scripts/node_modules/@khive-ai"
+shadow="node_modules/@khive-ai/lattice-embed-linux-x64-gnu"
+cp -R "$NP_GUARD/npm/linux-x64-gnu" "$NP_GUARD/scripts/$shadow"
+check_test_bindings "binding.js resolves both staged files without loading them" 0 "skipping"
+mv "$NP_GUARD/scripts/node_modules" "$NP_GUARD/node_modules"
+check_test_bindings "installed copy precedes NODE_PATH" 1 "Wrong binding for @khive-ai/lattice-embed-linux-x64-gnu"
+mv "$NP_GUARD/node_modules" "$NP_GUARD/scripts/node_modules"
+touch "$NP_GUARD/leftover.node"
+check_test_bindings "root binary precedes platform packages" 1 "Unexpected root binary before npm test: leftover.node"
+mv "$NP_GUARD/leftover.node" "$NP_GUARD/leftover.saved"
+mv "$NP_GUARD/npm/linux-x64-gnu/lattice-embed-native.linux-x64-gnu.node" "$NP_GUARD/absent.saved"
+check_test_bindings "collection did not produce the platform file" 1 "Missing platform binary before npm test"
+
 echo "=== publish-npm.sh native publish call-site NODE_PATH self-test ==="
 # (np1)-(np4) prove the root is correct; they say nothing about whether the two
 # native `npm publish` call sites actually apply it, which is the defect. Run
@@ -1614,6 +1668,10 @@ case "\$1" in
       echo "UNEXPECTED PUBLISH ARGV in NODE_PATH stub: \$*" >&2
       exit 98
     fi
+    # npm runs prepublishOnly first; the arm that copies the real guard in needs it.
+    if [ -f scripts/guard-artifacts.mjs ]; then
+      node scripts/guard-artifacts.mjs || exit 1
+    fi
     # A live publish makes the package readable on the stub registry below.
     if [ "\${2:-}" != "--dry-run" ]; then
       node -p "require('./package.json').name + '@' + require('./package.json').version" >> "$NPCS/published.list"
@@ -1624,6 +1682,12 @@ case "\$1" in
     exit 0
     ;;
   view)
+    # A whole-document read (no "version" field): what npm records about a
+    # version an earlier run published, used by the resume arms below.
+    if [ "\${3:-}" = "--json" ]; then
+      cat "$NPCS/metadata.json"
+      exit \$?
+    fi
     echo "view \$2" >> "$NPCS/calls.log"
     # The stub registry shows what this run published live, unless the
     # hide-published marker says the registry never shows it.
@@ -1803,6 +1867,163 @@ if [ "$rb2_views" -eq 4 ]; then
   echo "  PASS:   -> the platform package was read 4 times (1 preflight + 3 read-back attempts)"; pass=$((pass+1))
 else
   echo "  FAIL:   -> expected 4 reads of $platform_ref, got $rb2_views"; fail=$((fail+1))
+fi
+
+echo
+echo "=== publish-npm.sh resumed release self-test ==="
+# A release that stopped partway is finished by running it again. A package npm
+# already has may be skipped only when published_from_same_source accepts it, so
+# the arms cover that function first and then a whole resumed run.
+RSM_COMMIT="0123456789abcdef0123456789abcdef01234567"
+RSM_SLSA='"dist":{"attestations":{"provenance":{"predicateType":"https://slsa.dev/provenance/v1"}}}'
+RSM_GOOD="{\"version\":\"1.2.3\",\"gitHead\":\"$RSM_COMMIT\",$RSM_SLSA}"
+RSM_LOG="$NPCS/git.log"
+
+# Run $3 with the script sourced and release_git replaced. $1=what npm returns
+# ("-" for a failed lookup), $2=the git subcommands that fail.
+run_resume() {
+  rm -f "$NPCS/metadata.json"
+  if [ "$1" != "-" ]; then printf '%s\n' "$1" > "$NPCS/metadata.json"; fi
+  : > "$RSM_LOG"
+  : > "$NPCS/calls.log"
+  mkdir -p "$NPCS/tmp-resume"
+  {
+    echo 'PUBLISH_NPM_SH_LIB_ONLY=1'
+    printf '. %q\n' "$SRC"
+    printf 'release_git() { echo "$*" >> %q; case " %s " in *" $1 "*) return 1 ;; esac; return 0; }\n' "$RSM_LOG" "$2"
+    printf '%s\n' "$3"
+  } > "$NPCS/runner.sh"
+  # $0 is the fixture's script path, from which main() derives the repository root.
+  OUT="$(PATH="$NPCS/stub-bin:$PATH" TMPDIR="$NPCS/tmp-resume" /bin/sh -c "set -e; . '$NPCS/runner.sh'" "$NPCS/repo/scripts/publish-npm.sh" 2>&1)"
+  return $?
+}
+RSM_PROBE='if published_from_same_source "fixture@1.2.3"; then exit 0; else exit 1; fi'
+
+run_resume "$RSM_GOOD" "" "$RSM_PROBE"
+check "(rs1) same source, commit present: accepted" 0 $?
+if grep -qE "^diff --quiet $RSM_COMMIT HEAD -- \. " "$RSM_LOG" && ! grep -q '^fetch' "$RSM_LOG"; then
+  echo "  PASS:   -> the two commits were compared, without a fetch"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> git calls were: $(tr '\n' '|' < "$RSM_LOG")"; fail=$((fail+1))
+fi
+run_resume "[$RSM_GOOD]" "cat-file" "$RSM_PROBE"
+check "(rs2) same source, commit absent: fetched and accepted" 0 $?
+if grep -qxF "fetch --quiet --depth=1 origin $RSM_COMMIT" "$RSM_LOG"; then
+  echo "  PASS:   -> the published commit was fetched"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> git calls were: $(tr '\n' '|' < "$RSM_LOG")"; fail=$((fail+1))
+fi
+run_resume "$RSM_GOOD" "diff" "$RSM_PROBE"
+check "(rs3) different source: refused" 1 $?
+run_resume "$RSM_GOOD" "cat-file fetch" "$RSM_PROBE"
+check "(rs4) the commit cannot be fetched: refused" 1 $?
+run_resume "-" "" "$RSM_PROBE"
+check "(rs5) npm returns no document: refused" 1 $?
+run_resume "{\"version\":\"1.2.3\",$RSM_SLSA}" "" "$RSM_PROBE"
+check "(rs6) no gitHead: refused" 1 $?
+run_resume "{\"version\":\"1.2.3\",\"gitHead\":\"$RSM_COMMIT\"}" "" "$RSM_PROBE"
+check "(rs7) no provenance statement: refused" 1 $?
+run_resume "{\"version\":\"1.2.3\",\"gitHead\":\"--upload-pack=x\",$RSM_SLSA}" "" "$RSM_PROBE"
+rc=$?
+check "(rs8) gitHead is not a commit id: refused" 1 $rc
+if [ ! -s "$RSM_LOG" ]; then
+  echo "  PASS:   -> git was not called"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> git calls were: $(tr '\n' '|' < "$RSM_LOG")"; fail=$((fail+1))
+fi
+
+# (rs9) the platform package is on npm, the main and wasm packages are not:
+#       only the missing two are dry-run and published, after a read-back.
+#       `npm ci` has installed the published platform package, as it does in
+#       the release job, and the real prepublishOnly guard runs on both publishes.
+printf '%s\n' "$platform_ref" > "$NPCS/published.list"
+rs9_installed="$NPC_NATIVE/node_modules/@khive-ai/lattice-embed-darwin-arm64"
+mkdir -p "$NPC_NATIVE/node_modules/@khive-ai" "$NPC_NATIVE/node_modules/typescript"
+cp -R "$NPC_NATIVE/npm/darwin-arm64" "$rs9_installed"
+cp "$REPO/npm/lattice-embed-native/scripts/guard-artifacts.mjs" "$NPC_NATIVE/scripts/"
+run_resume "$RSM_GOOD" "" 'main ""'
+check "(rs9) a resumed release completes" 0 $?
+rs9_guarded="$(printf '%s\n' "$OUT" | grep -cF 'skipping `napi artifacts`')"
+if [ "$rs9_guarded" -eq 2 ]; then
+  echo "  PASS:   -> both publishes of the main package passed the prepublishOnly guard"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> the guard ran $rs9_guarded times, expected 2: $(printf '%s' "$OUT" | grep -F 'Error:')"; fail=$((fail+1))
+fi
+if [ ! -e "$rs9_installed" ] && [ -d "$NPC_NATIVE/node_modules/typescript" ]; then
+  echo "  PASS:   -> only the installed platform package was removed"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> node_modules holds: $(cd "$NPC_NATIVE/node_modules" 2>/dev/null && find . | tr '\n' ' ')"; fail=$((fail+1))
+fi
+rm -rf "$NPC_NATIVE/node_modules" "$NPC_NATIVE/scripts/guard-artifacts.mjs"
+rs9_calls="$(grep '^publish ' "$NPCS/calls.log" | sed 's/ -- NODE_PATH=.* -- / /' | tr '\n' '|')"
+if [ "$rs9_calls" = "publish --dry-run lattice-embed-wasm|publish --dry-run lattice-embed-native|publish  lattice-embed-native|publish  lattice-embed-wasm|" ]; then
+  echo "  PASS:   -> only the main and wasm packages were dry-run and published"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> publish calls were: $rs9_calls"; fail=$((fail+1))
+fi
+rs9_reads="$(awk -v v="view $platform_ref" '$0 == v { n++ } /^publish  -- .* -- lattice-embed-native$/ { print n + 0; exit }' "$NPCS/calls.log")"
+if [ "$rs9_reads" = "2" ]; then
+  echo "  PASS:   -> the platform package was still read back before the main package's publish"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> expected 2 reads of $platform_ref before the main live publish, got '$rs9_reads'"; fail=$((fail+1))
+fi
+
+# (rs10) the same run when the published package came from another source.
+printf '%s\n' "$platform_ref" > "$NPCS/published.list"
+run_resume "$RSM_GOOD" "diff" 'main ""'
+check "(rs10) a package from another source stops the release" 1 $?
+if ! grep -q '^publish ' "$NPCS/calls.log" && printf '%s' "$OUT" | grep -qF "$platform_ref is already published on npm"; then
+  echo "  PASS:   -> nothing was published and the error names the package"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> calls: $(tr '\n' '|' < "$NPCS/calls.log")"; fail=$((fail+1))
+fi
+
+# (rs11) every package is on npm: nothing is published and the run succeeds.
+{
+  printf '%s\n' "$platform_ref"
+  for d in "$NPC_NATIVE" "$NPCS/repo/npm/lattice-embed-wasm"; do
+    node -p "const p = require('$d/package.json'); p.name + '@' + p.version"
+  done
+} > "$NPCS/published.list"
+run_resume "$RSM_GOOD" "" 'main ""'
+check "(rs11) a finished release run again succeeds" 0 $?
+if ! grep -q '^publish ' "$NPCS/calls.log"; then
+  echo "  PASS:   -> nothing was published"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> calls: $(tr '\n' '|' < "$NPCS/calls.log")"; fail=$((fail+1))
+fi
+
+# (rs12) real git: the release job has a checkout of one commit, so the
+#        published commit has to come from the remote. A later commit that
+#        changes only docs/ and this script is the same source; one that also
+#        changes a crate is not.
+RSG="$SB/resume-git"
+mkdir -p "$RSG/origin/docs" "$RSG/origin/scripts" "$RSG/origin/crates"
+tgit() { git -C "$RSG/origin" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+commit_all() { tgit add -A && tgit commit -q -m "$1" && tgit rev-parse HEAD; }
+tgit init -q -b main
+tgit config uploadpack.allowAnySHA1InWant true
+printf 'a\n' | tee "$RSG/origin/docs/a" "$RSG/origin/scripts/publish-npm.sh" > "$RSG/origin/crates/a"
+rsg_published="$(commit_all published)"
+printf 'b\n' | tee "$RSG/origin/docs/a" > "$RSG/origin/scripts/publish-npm.sh"
+commit_all procedure > /dev/null
+git clone -q --depth=1 "file://$RSG/origin" "$RSG/same"
+printf 'b\n' > "$RSG/origin/crates/a"
+commit_all crate > /dev/null
+git clone -q --depth=1 "file://$RSG/origin" "$RSG/other"
+printf '%s\n' "{\"gitHead\":\"$rsg_published\",$RSM_SLSA}" > "$NPCS/metadata.json"
+run_resume_git() {  # $1=checkout
+  OUT="$(PATH="$NPCS/stub-bin:$PATH" PUBLISH_NPM_SH_LIB_ONLY=1 ROOT="$1" /bin/sh -c "set -e; . '$SRC'; $RSM_PROBE" 2>&1)"
+  return $?
+}
+run_resume_git "$RSG/same"
+check "(rs12) real git: only docs/ and the release script changed: accepted" 0 $?
+run_resume_git "$RSG/other"
+check "(rs12) real git: a crate changed: refused" 1 $?
+if [ "$(git -C "$RSG/other" cat-file -t "$rsg_published" 2>/dev/null)" = "commit" ]; then
+  echo "  PASS:   -> the published commit was fetched and compared"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> the published commit is absent, so the refusal shows nothing"; fail=$((fail+1))
 fi
 
 echo

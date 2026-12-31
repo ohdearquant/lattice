@@ -9,9 +9,8 @@
 
 use crate::model::ModelConfig;
 use crate::service::{BatchIdentity, EmbeddingRole};
-use lru::LruCache;
+use lattice_inference_core::slots::Slots;
 use sha2::{Digest, Sha256};
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::debug;
@@ -38,7 +37,7 @@ const _: () = assert!(
 );
 
 type CacheEntry = (Arc<[f32]>, BatchIdentity);
-type ShardLru = LruCache<CacheKey, CacheEntry>;
+type ShardLru = Slots<CacheKey, CacheEntry>;
 
 /// A single cache shard with its own LRU cache and hit/miss counters.
 struct CacheShard {
@@ -48,15 +47,15 @@ struct CacheShard {
 }
 
 impl CacheShard {
-    fn new(capacity: NonZeroUsize) -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
-            lru: RwLock::new(LruCache::new(capacity)),
+            lru: RwLock::new(Slots::new(capacity)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
 
-    // A poisoned lock is entered as if it were healthy. Critical sections run only `LruCache`
+    // A poisoned lock is entered as if it were healthy. Critical sections run only `Slots`
     // operations on plain keys and entries, never caller code, so a panic in another thread
     // does not leave the map half updated and the shard keeps its entries.
     #[inline]
@@ -72,7 +71,8 @@ impl CacheShard {
     #[inline]
     fn get(&self, key: &CacheKey) -> Option<CacheEntry> {
         let mut lru = self.write_lru();
-        let result = lru.get(key).cloned();
+        let hit = lru.locate(key).map(|(slot, _)| slot);
+        let result = hit.map(|slot| lru.touch(slot).clone());
         if result.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -84,7 +84,7 @@ impl CacheShard {
     #[inline]
     fn put(&self, key: CacheKey, embedding: CacheEntry) {
         let mut lru = self.write_lru();
-        lru.put(key, embedding);
+        lru.insert(key, embedding);
     }
 
     fn len(&self) -> usize {
@@ -146,21 +146,10 @@ impl EmbeddingCache {
         let enabled = capacity != 0;
 
         // Round up per shard so the actual aggregate capacity meets the request.
-        let per_shard = if enabled {
-            let base = capacity.div_ceil(NUM_SHARDS);
-            if base == 0 { 1 } else { base }
-        } else {
-            1 // Disabled caches still need a valid LRU capacity.
-        };
-
-        #[expect(
-            clippy::expect_used,
-            reason = "per_shard is clamped to at least 1 on the lines above"
-        )]
-        let per_shard_nz = NonZeroUsize::new(per_shard).expect("per_shard is always >= 1");
+        let per_shard = capacity.div_ceil(NUM_SHARDS);
 
         let shards = (0..NUM_SHARDS)
-            .map(|_| CacheShard::new(per_shard_nz))
+            .map(|_| CacheShard::new(per_shard))
             .collect();
 
         Self {

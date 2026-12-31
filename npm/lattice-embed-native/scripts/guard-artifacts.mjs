@@ -14,7 +14,8 @@
 // packages are already fully populated is not silently emptied out during
 // `npm publish`.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -35,20 +36,37 @@ export function npmCommandFor(platform) {
   return platform === 'win32' ? 'npm.cmd' : 'npm'
 }
 
-export function platformBinariesPresent(dir) {
+export function platformBinariesPresent(dir, check) {
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
-  const platforms = Object.keys(pkg.optionalDependencies || {}).map(name =>
-    name.replace('@khive-ai/lattice-embed-', '')
-  )
-  if (platforms.length === 0) return false
-  for (const platform of platforms) {
-    const platformPkgPath = join(dir, 'npm', platform, 'package.json')
-    if (!existsSync(platformPkgPath)) return false
-    const platformPkg = JSON.parse(readFileSync(platformPkgPath, 'utf8'))
-    const main = platformPkg.main || ''
-    if (!isValidPlatformMain(main) || !existsSync(join(dir, 'npm', platform, main))) return false
+  const names = Object.keys(pkg.optionalDependencies || {})
+  for (const name of names) {
+    const platform = /^@khive-ai\/lattice-embed-([a-z0-9-]+)$/.exec(name)?.[1]
+    if (!platform) throw new Error(`Unexpected platform package: ${name}`)
+    const folder = join(dir, 'npm', platform)
+    const manifest = join(folder, 'package.json')
+    if (!existsSync(manifest)) return false
+    const { main } = JSON.parse(readFileSync(manifest, 'utf8'))
+    if (!isValidPlatformMain(main)) return false
+    const binary = join(folder, main)
+    if (!existsSync(binary)) return false
+    check?.(name, binary)
   }
-  return true
+  return names.length > 0
+}
+
+// binding.js tries root binaries first. A previously installed optional
+// dependency also wins over the links in the release job's NODE_PATH.
+function checkTestBindings(dir) {
+  const local = readdirSync(dir).find(name => name.toLowerCase().endsWith('.node'))
+  if (local) throw new Error(`Unexpected root binary before npm test: ${local}`)
+  const require = createRequire(join(dir, 'binding.js'))
+  const present = platformBinariesPresent(dir, (name, expected) => {
+    const resolved = realpathSync(require.resolve(name))
+    if (resolved !== expected || !statSync(resolved).isFile()) {
+      throw new Error(`Wrong binding for ${name}: resolved ${resolved}, expected ${expected}`)
+    }
+  })
+  if (!present) throw new Error('Missing platform binary before npm test')
 }
 
 const isMainModule = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
@@ -60,4 +78,5 @@ if (isMainModule) {
   } else {
     execFileSync(npmCommandFor(process.platform), ['run', 'artifacts'], { cwd: nativeDir, stdio: 'inherit' })
   }
+  checkTestBindings(realpathSync(nativeDir))
 }

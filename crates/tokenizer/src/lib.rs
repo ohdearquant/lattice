@@ -9,8 +9,10 @@
 //! batches. Disable default features to use serial batches without this crate's
 //! normal Rayon dependency. Other consumers can enable the feature again.
 
+mod base64;
 pub mod bpe;
 pub mod bpe_train;
+mod category;
 pub mod common;
 mod detokenize;
 pub mod gemma_bpe;
