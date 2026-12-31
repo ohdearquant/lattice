@@ -81,7 +81,7 @@ Other tracked files (the README excluded):
 | Extension | Files | Size     |
 | --------- | ----- | -------- |
 | `.py`     | 1     | 10.9 KiB |
-| `.toml`   | 1     | 782 B    |
+| `.toml`   | 1     | 813 B    |
 
 <!-- generated:stats:end -->
 
@@ -107,8 +107,8 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-compute`
-- Dev-depends on: `lattice-compute` (features `test-utils`), `lattice-model-qwen35`
+- Depends on: `lattice-arch`, `lattice-compute` (no default features; features `parallel`)
+- Dev-depends on: `lattice-compute` (no default features; features `test-utils`), `lattice-model-qwen35` (no default features)
 - Used by: `lattice-inference` (optional), `lattice-tune` (optional)
 
 <!-- generated:dependencies:end -->

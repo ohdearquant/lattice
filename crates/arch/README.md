@@ -164,7 +164,7 @@ The manifest declares no features.
 ### Workspace dependencies
 
 - Depends on: `lattice-grammar`, `lattice-inference-core`, `lattice-weights`
-- Dev-depends on: `lattice-tokenizer`
+- Dev-depends on: `lattice-tokenizer` (no default features)
 - Used by: `lattice-backward`, `lattice-compute`, `lattice-embed` (optional), `lattice-inference`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45` (optional), `lattice-model-gemma4`, `lattice-model-inkling2`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-quant`, `lattice-serve`, `lattice-tune` (optional)
 
 <!-- generated:dependencies:end -->
