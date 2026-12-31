@@ -350,6 +350,39 @@ has done work, a caller should assume no usable batch result was returned and de
 own retry policy is safe. In particular, cache insertion happens only after the wrapper has
 received the expected number of new vectors.
 
+## Optional parts
+
+The `parallel` and `tracing` features are on by default. `default-features = false` with `native`
+alone leaves both out, and `scripts/check-embed-minimal.sh` tests that build. Cargo adds features
+up: one dependant that turns a feature on turns it on for every user of these crates in the same
+build, and `cargo tree -e features` shows which one did.
+
+### Threads
+
+With `parallel`, large matrix products and the tokenizing of more than 16 texts run on Rayon's
+shared thread pool. Without it they run on the calling thread. On macOS Accelerate still uses its own
+threads. The vectors of E5-small and BGE-small are the same bytes in both builds. A model with larger
+matrices can differ in the last bits on macOS, where one of the pooled products sums in another
+order.
+
+### Log events
+
+With `tracing`, this crate and the Lattice crates below it emit log events. Without it the events
+compile to nothing.
+
+A build without the feature loses these warnings. The second column says where a caller finds the
+same fact in a returned value.
+
+| Warning                                                               | Returned by                                                                     |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| An input was cut at the token limit                                   | `count_tokens` and `embed_with_report`                                          |
+| A Metal batch failed, or Metal did not start, and the CPU ran instead | `embed_identified`, as the backend of each vector                               |
+| `save_cache` had no path to save to                                   | `save_cache` returns `0`, without the reason                                    |
+| The saved Qwen vectors were not restored                              | Nothing. `cache_size` is `0` after the load, and the vectors are computed again |
+| The saved Qwen vectors were read but not written under their new name | Nothing. The next load reads the old file again                                 |
+| A Qwen `inference_config.json` was not valid, and defaults were used  | Nothing                                                                         |
+| The vocabulary sizes of a BERT tokenizer and its model differ         | Nothing. A load fails if the model has too few rows for the tokenizer           |
+
 ## Trait API details
 
 `EmbeddingService` is the stable async contract. `embed` produces one vector per input in input

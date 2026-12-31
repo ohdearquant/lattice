@@ -10,6 +10,7 @@ use super::{
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
 use lattice_arch::encoder::Normalization;
+use lattice_inference_core::{info, warn};
 use lattice_model_bert::BertModel;
 use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
 use lattice_model_embeddinggemma2::model::EmbeddingGemma2Model;
@@ -18,7 +19,6 @@ use lattice_tokenizer::EmbeddingTokenCounts;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tracing::{info, warn};
 
 mod identity;
 mod loading;

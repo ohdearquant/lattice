@@ -151,7 +151,7 @@ impl CrossEncoderModel {
     /// pool it preserves the serial call's choice of matrix kernels. Apple's
     /// Accelerate library can already use several cores, so this may not be faster.
     pub fn score_batch_parallel(&self, query: &str, documents: &[&str]) -> Vec<f32> {
-        use rayon::prelude::*;
+        use lattice_inference_core::pool::prelude::*;
 
         let Some(chunk) = document_chunk_size(documents.len()) else {
             return self.score_batch(query, documents);
@@ -159,7 +159,7 @@ impl CrossEncoderModel {
         let mut scores = vec![0.0; documents.len()];
         scores
             .par_chunks_mut(chunk)
-            .zip_eq(documents.par_chunks(chunk))
+            .zip(documents.par_chunks(chunk))
             .for_each(|(out, docs)| {
                 for (slot, doc) in out.iter_mut().zip(docs) {
                     *slot = self.score(query, doc);
@@ -269,10 +269,13 @@ impl CrossEncoderModel {
 }
 
 fn document_chunk_size(count: usize) -> Option<usize> {
-    if count < 2 || (cfg!(target_os = "macos") && rayon::current_thread_index().is_none()) {
+    if count < 2
+        || (cfg!(target_os = "macos")
+            && lattice_inference_core::pool::current_thread_index().is_none())
+    {
         return None;
     }
-    let width = rayon::current_num_threads();
+    let width = lattice_inference_core::pool::current_num_threads();
     (width > 1).then(|| count.div_ceil(width))
 }
 

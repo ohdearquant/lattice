@@ -377,8 +377,10 @@ impl PrefillScratch {
         // The tile buffers are checked and sized here, after every other shape check and before the
         // first resize below, so a refused shape leaves the whole scratch untouched.
         blocked_attention::prepare_buffers(&self.tiled_config, &mut self.tiled_buffers)?;
-        self.tiled_workers
-            .prepare(&self.tiled_config, rayon::current_num_threads())?;
+        self.tiled_workers.prepare(
+            &self.tiled_config,
+            lattice_inference_core::pool::current_num_threads(),
+        )?;
 
         resize(&mut self.hidden, token_hidden);
         resize(&mut self.residual, token_hidden);

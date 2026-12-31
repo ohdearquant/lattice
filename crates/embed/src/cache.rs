@@ -9,11 +9,11 @@
 
 use crate::model::ModelConfig;
 use crate::service::{BatchIdentity, EmbeddingRole};
+use lattice_inference_core::debug;
 use lattice_inference_core::slots::Slots;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use tracing::debug;
 
 /// **Unstable**: internal implementation detail; type alias may change with cache redesign.
 pub type CacheKey = [u8; 32];

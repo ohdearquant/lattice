@@ -422,7 +422,7 @@ impl MetalQwen35Engine {
     ) -> Result<Self, String> {
         let device = Device::system_default().ok_or_else(|| "No Metal device found".to_string())?;
 
-        tracing::info!(
+        lattice_inference_core::info!(
             name = device.name(),
             "Metal GPU initialized for forward pass"
         );
@@ -430,7 +430,7 @@ impl MetalQwen35Engine {
         let queue = device.new_command_queue();
 
         let quant_format = QuantFormat::resolve(cfg);
-        tracing::info!(
+        lattice_inference_core::info!(
             ?quant_format,
             "Projection weight quantization format for Metal forward pass"
         );

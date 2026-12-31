@@ -533,7 +533,7 @@ impl GrammarEngine {
 
         let state_limit_exceeded = states.len() >= crate::vocab_partition::MAX_GRAMMAR_STATES;
         if state_limit_exceeded {
-            tracing::warn!(
+            lattice_inference_core::warn!(
                 "grammar state count hit limit ({}); some states may fall back to context-dependent checks",
                 crate::vocab_partition::MAX_GRAMMAR_STATES
             );

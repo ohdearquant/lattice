@@ -100,7 +100,7 @@ fn ensure_model_files_inner_with_checksums(
             ChecksumFailureAction::Preserve,
             expected,
         )?;
-        tracing::debug!(path = %model_dir.display(), "model files already cached");
+        lattice_inference_core::debug!(path = %model_dir.display(), "model files already cached");
         return Ok(model_dir);
     }
 
@@ -920,7 +920,7 @@ fn download_body(
     agent: &ureq::Agent,
     url: &str,
 ) -> Result<ureq::BodyReader<'static>, InferenceError> {
-    tracing::info!(%url, "downloading model artifact");
+    lattice_inference_core::info!(%url, "downloading model artifact");
     let response = agent
         .get(url)
         .header("User-Agent", USER_AGENT)

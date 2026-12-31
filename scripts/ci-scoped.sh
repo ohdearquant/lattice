@@ -84,6 +84,10 @@ if in_scope lattice-tokenizer; then
     cargo test -p lattice-tokenizer
 fi
 
+if in_scope lattice-embed; then
+    ./scripts/check-embed-minimal.sh
+fi
+
 if in_scope lattice-encoder && [ "$(uname -sm)" = "Linux x86_64" ]; then
     ./scripts/check-encoder-fma.sh
 fi

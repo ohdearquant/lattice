@@ -223,7 +223,6 @@ dependencies = [
  "lattice-lora",
  "lattice-tokenizer",
  "lattice-weights",
- "rayon",
 ]
 
 [[package]]
@@ -244,7 +243,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tracing",
 ]
 
 [[package]]
@@ -264,12 +262,14 @@ version = "0.23.0"
 dependencies = [
  "lattice-inference-core",
  "serde_json",
- "tracing",
 ]
 
 [[package]]
 name = "lattice-inference-core"
 version = "0.23.0"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "lattice-lora"
@@ -285,8 +285,6 @@ dependencies = [
  "lattice-model-io",
  "lattice-tokenizer",
  "lattice-weights",
- "rayon",
- "tracing",
 ]
 
 [[package]]
@@ -309,7 +307,6 @@ version = "0.23.0"
 dependencies = [
  "lattice-inference-core",
  "sha2",
- "tracing",
 ]
 
 [[package]]
@@ -325,7 +322,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tracing",
 ]
 
 [[package]]
@@ -342,10 +338,8 @@ dependencies = [
  "lattice-tokenizer",
  "lattice-weights",
  "memmap2",
- "rayon",
  "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]
@@ -369,11 +363,9 @@ name = "lattice-tokenizer"
 version = "0.23.0"
 dependencies = [
  "lattice-inference-core",
- "rayon",
  "serde",
  "serde_json",
  "sha2",
- "tracing",
 ]
 
 [[package]]
@@ -488,12 +480,6 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-
-[[package]]
-name = "once_cell"
-version = "1.21.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pin-project-lite"
@@ -631,25 +617,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tracing"
-version = "0.1.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
-dependencies = [
- "pin-project-lite",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-core"
-version = "0.1.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
-dependencies = [
- "once_cell",
 ]
 
 [[package]]

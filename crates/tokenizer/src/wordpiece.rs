@@ -13,13 +13,12 @@ use crate::common::{
     pad_ids_with_token_types, parse_added_tokens, parse_typed_json,
 };
 use lattice_inference_core::InferenceError;
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
+use lattice_inference_core::pool::prelude::*;
+use lattice_inference_core::warn;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::warn;
 
 const DEFAULT_WORDPIECE_CACHE_CAPACITY: usize = 8_192;
 const DEFAULT_MAX_SEQ_LEN: usize = 512;
@@ -772,11 +771,9 @@ impl Tokenizer for WordPieceTokenizer {
             return Vec::new();
         }
 
-        #[cfg(feature = "parallel")]
-        let threads = rayon::current_num_threads();
+        let threads = lattice_inference_core::pool::current_num_threads();
 
         let id_batches = match () {
-            #[cfg(feature = "parallel")]
             _ if texts.len() > 16 && threads > 1 => {
                 let chunk_count = threads.min(texts.len());
                 let chunk_size = texts.len().div_ceil(chunk_count);
@@ -1220,7 +1217,7 @@ unsafe fn find_next_space_neon(bytes: &[u8], start: usize) -> Option<usize> {
     scalar_find_next_space(bytes, i)
 }
 
-#[cfg(all(test, feature = "parallel"))]
+#[cfg(test)]
 mod batch_chunk_probe;
 
 #[cfg(test)]

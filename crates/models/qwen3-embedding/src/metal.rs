@@ -487,7 +487,7 @@ mod inner {
             let device =
                 Device::system_default().ok_or_else(|| "No Metal device found".to_string())?;
 
-            tracing::info!(
+            lattice_inference_core::info!(
                 name = device.name(),
                 "Metal GPU initialized for Qwen3 forward pass"
             );

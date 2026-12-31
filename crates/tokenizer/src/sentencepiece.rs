@@ -9,11 +9,11 @@ use crate::common::{
     parse_added_tokens, parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
 };
 use lattice_inference_core::InferenceError;
+use lattice_inference_core::warn;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::warn;
 
 mod encoder;
 mod grapheme;

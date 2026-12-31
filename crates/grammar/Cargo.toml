@@ -23,10 +23,9 @@ lazy-mask = []
 [dependencies]
 lattice-inference-core = { version = "0.23.0", path = "../inference-core" }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer" }
+lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", default-features = false }
 proptest = { workspace = true }
 
 [lints]
