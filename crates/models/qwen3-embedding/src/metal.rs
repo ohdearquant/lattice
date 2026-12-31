@@ -24,6 +24,7 @@ mod inner {
         lattice_metal_runtime::msl::RMS_REDUCE,
         lattice_metal_runtime::msl::FLASH_ATTENTION,
         lattice_metal_runtime::msl::GEMM_F32_SG,
+        lattice_metal_runtime::msl::GEMM_F32_SG_LIVE,
         include_str!("../shaders/packed.metal")
     );
 
@@ -163,6 +164,54 @@ mod inner {
             .replace("__FUSED_C_THREADS__", &threads.to_string())
     }
 
+    // ADR-107 Amendment 2. Eight was the last row count with a 5% margin
+    // across all five projection shapes in every round of the M4 sweep.
+    const SHORT_MATRIX_KERNEL_MAX_ROWS: u32 = 8;
+
+    fn uses_short_matrix_kernel(m: u32) -> bool {
+        (1..=SHORT_MATRIX_KERNEL_MAX_ROWS).contains(&m)
+    }
+
+    struct MatrixMatmul {
+        full: ComputePipelineState,
+        short: ComputePipelineState,
+    }
+
+    enum Matmul<'a> {
+        Matrix(&'a ComputePipelineState),
+        Tiled(&'a ComputePipelineState),
+    }
+
+    impl Matmul<'_> {
+        fn encode(
+            self,
+            enc: &ComputeCommandEncoderRef,
+            a: &Buffer,
+            b: &WeightView,
+            c: &Buffer,
+            [m, n, k]: [u32; 3],
+        ) {
+            // This must be dispatch_thread_groups, not dispatch_threads: all threads of a group fill
+            // its shared tiles, and dispatch_threads makes smaller groups at the edges, which leaves
+            // part of a tile uninitialized.
+            let (pipeline, cols, rows, threads) = match self {
+                Self::Matrix(p) => (p, 32, 64, MTLSize::new(32, 4, 1)),
+                Self::Tiled(p) => (p, 16, 16, MTLSize::new(16, 16, 1)),
+            };
+            enc.set_compute_pipeline_state(pipeline);
+            enc.set_buffer(0, Some(a), 0);
+            enc.set_buffer(1, Some(&b.buffer), b.offset);
+            enc.set_buffer(2, Some(c), 0);
+            enc.set_bytes(3, 4, &m as *const u32 as *const _);
+            enc.set_bytes(4, 4, &n as *const u32 as *const _);
+            enc.set_bytes(5, 4, &k as *const u32 as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(n).div_ceil(cols), u64::from(m).div_ceil(rows), 1),
+                threads,
+            );
+        }
+    }
+
     /// Direct Metal forward pass for Qwen3-Embedding.
     ///
     /// All weight buffers are persistent in unified memory (`StorageModeShared`).
@@ -176,8 +225,7 @@ mod inner {
         device: Device,
         queue: CommandQueue,
         matmul_pipeline: ComputePipelineState,
-        /// `gemm_f32_sg`, built where the device has simdgroup matrices (Apple7 or later).
-        matrix_matmul_pipeline: Option<ComputePipelineState>,
+        matrix_matmul: Option<MatrixMatmul>,
         rms_norm_pipeline: ComputePipelineState,
         fused_attention_pipeline: ComputePipelineState,
         fused_qk_norm_rope_pipeline: ComputePipelineState,
@@ -514,10 +562,13 @@ mod inner {
             };
 
             let matmul_pipeline = make_pipeline("matmul_bt")?;
-            let matrix_matmul_pipeline = if device.supports_family(MTLGPUFamily::Apple7)
+            let matrix_matmul = if device.supports_family(MTLGPUFamily::Apple7)
                 && library.get_function("gemm_f32_sg", None).is_ok()
             {
-                Some(make_pipeline("gemm_f32_sg")?)
+                Some(MatrixMatmul {
+                    full: make_pipeline("gemm_f32_sg")?,
+                    short: make_pipeline("gemm_f32_sg_live")?,
+                })
             } else {
                 None
             };
@@ -581,7 +632,7 @@ mod inner {
                 device,
                 queue,
                 matmul_pipeline,
-                matrix_matmul_pipeline,
+                matrix_matmul,
                 rms_norm_pipeline,
                 fused_attention_pipeline,
                 fused_qk_norm_rope_pipeline,
@@ -936,44 +987,22 @@ mod inner {
             n: u32,
             k: u32,
         ) {
-            // The simdgroup-matrix kernel stages operands as float4, so it needs k to be a
-            // multiple of 4 and a 16-byte aligned weight offset. The choice depends on the
-            // device and the weight only, never on m, so a sequence gets the same arithmetic
-            // whether it runs alone or packed with others.
-            if let Some(matrix) = self
-                .matrix_matmul_pipeline
-                .as_ref()
-                .filter(|_| k.is_multiple_of(4) && b.offset.is_multiple_of(16))
-            {
-                enc.set_compute_pipeline_state(matrix);
-                enc.set_buffer(0, Some(a), 0);
-                enc.set_buffer(1, Some(&b.buffer), b.offset);
-                enc.set_buffer(2, Some(c), 0);
-                enc.set_bytes(3, 4, &m as *const u32 as *const _);
-                enc.set_bytes(4, 4, &n as *const u32 as *const _);
-                enc.set_bytes(5, 4, &k as *const u32 as *const _);
-                enc.dispatch_thread_groups(
-                    MTLSize::new((n as u64).div_ceil(32), (m as u64).div_ceil(64), 1),
-                    MTLSize::new(32, 4, 1),
-                );
-                return;
-            }
-            enc.set_compute_pipeline_state(&self.matmul_pipeline);
-            enc.set_buffer(0, Some(a), 0);
-            enc.set_buffer(1, Some(&b.buffer), b.offset);
-            enc.set_buffer(2, Some(c), 0);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            // Must use dispatch_thread_groups (not dispatch_threads) because
-            // the tiled GEMM needs ALL threads in each threadgroup to fill the
-            // shared tA/tB tiles. dispatch_threads creates non-uniform TGs at
-            // edges, leaving tB partially uninitialized.
-            let tile = 16u64;
-            enc.dispatch_thread_groups(
-                MTLSize::new((n as u64).div_ceil(tile), (m as u64).div_ceil(tile), 1),
-                MTLSize::new(tile, tile, 1),
-            );
+            // Both matrix kernels stage operands as float4, so they need k to be a multiple of 4
+            // and a 16-byte aligned weight offset. The choice between them depends on m, so a
+            // short sequence can run the other kernel when it is packed with others. It still gets
+            // the same bits, because the two kernels are equal bit for bit:
+            // `short_matrix_kernel_matches_the_full_kernel_bit_for_bit` keeps that true.
+            let kernel = match &self.matrix_matmul {
+                Some(matrix) if k.is_multiple_of(4) && b.offset.is_multiple_of(16) => {
+                    Matmul::Matrix(if uses_short_matrix_kernel(m) {
+                        &matrix.short
+                    } else {
+                        &matrix.full
+                    })
+                }
+                _ => Matmul::Tiled(&self.matmul_pipeline),
+            };
+            kernel.encode(enc, a, b, c, [m, n, k]);
         }
 
         /// Fused QK-norm + RoPE: replaces 4 dispatches (Q-norm, K-norm, RoPE-Q, RoPE-K) with 1.
@@ -1545,15 +1574,20 @@ mod inner {
             let hidden_input: Vec<f32> = (0..21 * hidden)
                 .map(|i| ((i * 29 % 89) as f32 - 44.0) / 48.0)
                 .collect();
-            let packed = pass
-                .forward_segments(&hidden_input, &[16, 5])
-                .expect("packed forward");
-            let alone = pass
-                .forward(&hidden_input[16 * hidden..], 5)
-                .expect("forward alone");
-            assert!(alone.iter().any(|v| *v != 0.0));
-            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&packed[16 * hidden..]), bits(&alone));
+            for (segments, rows) in [([16usize, 5], 16..21), ([8, 1], 0..8)] {
+                let total = segments.iter().sum::<usize>();
+                let packed = pass
+                    .forward_segments(&hidden_input[..total * hidden], &segments)
+                    .expect("packed forward");
+                let range = rows.start * hidden..rows.end * hidden;
+                let alone = pass
+                    .forward(&hidden_input[range.clone()], rows.len())
+                    .expect("forward alone");
+                assert!(alone.iter().all(|v| v.is_finite()));
+                assert!(alone.iter().any(|v| *v != 0.0));
+                let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&packed[range]), bits(&alone), "{segments:?}");
+            }
         }
 
         /// A packed pass refuses an empty list, an empty sequence and more rows than it holds.
@@ -1602,8 +1636,14 @@ mod inner {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
-            // SAFETY: `c_buf` holds `m * n` f32 values and the command buffer has completed.
-            unsafe { std::slice::from_raw_parts(c_buf.contents() as *const f32, m * n) }.to_vec()
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+            read_f32(&c_buf, m * n)
+        }
+
+        fn read_f32(buf: &Buffer, len: usize) -> Vec<f32> {
+            assert!(len <= buf.length() as usize / std::mem::size_of::<f32>());
+            // SAFETY: these shared buffers contain len f32 values written by a completed command.
+            unsafe { std::slice::from_raw_parts(buf.contents() as *const f32, len).to_vec() }
         }
 
         fn seeded(seed: u64, len: usize) -> Vec<f32> {
@@ -1635,10 +1675,17 @@ mod inner {
                 return;
             };
             assert_eq!(
-                pass.matrix_matmul_pipeline.is_some(),
+                pass.matrix_matmul.is_some(),
                 device.supports_family(MTLGPUFamily::Apple7)
             );
-            for (m, n, k) in [(3, 48, 32), (70, 40, 32), (21, 33, 68), (5, 17, 30)] {
+            for (m, n, k) in [
+                (3, 48, 32),
+                (8, 33, 36),
+                (9, 33, 36),
+                (70, 40, 32),
+                (21, 33, 68),
+                (5, 17, 30),
+            ] {
                 let a = seeded(0x1000 + m as u64, m * k);
                 let w = seeded(0x2000 + n as u64, n * k);
                 let c = run_matmul(&pass, &a, &w, m, n, k);
@@ -1671,6 +1718,68 @@ mod inner {
                     bits(&alone),
                     "rows at {start}"
                 );
+            }
+        }
+
+        #[test]
+        fn short_matrix_kernel_dispatch_stops_at_its_row_limit() {
+            assert!(!uses_short_matrix_kernel(0));
+            assert!(uses_short_matrix_kernel(1));
+            assert!(uses_short_matrix_kernel(8));
+            assert!(!uses_short_matrix_kernel(9));
+            assert!(!uses_short_matrix_kernel(64));
+        }
+
+        #[test]
+        fn short_matrix_kernel_matches_the_full_kernel_bit_for_bit() {
+            let _lock = gpu_test_lock();
+            let context = "short_matrix_kernel";
+            if metal_test_device(context).is_none() {
+                return;
+            }
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x0A7E_5EED);
+            let weights = owner.assemble_borrowed_weights();
+            let Some(pass) = pass_or_skip(context, MetalForwardPass::new(&config, &weights, 8))
+            else {
+                return;
+            };
+            let apple7 = pass.device.supports_family(MTLGPUFamily::Apple7);
+            assert_eq!(pass.matrix_matmul.is_some(), apple7);
+            eprintln!("[METAL_TEST_CAPABILITY] context={context} apple7={apple7}");
+            let Some(matrix) = pass.matrix_matmul.as_ref() else {
+                eprintln!("[METAL_TEST_SKIP] context={context} reason=no_simdgroup_matrices");
+                return;
+            };
+
+            for (n, k) in [(2048, 1024), (1024, 3072)] {
+                let a = seeded(0x6000 + k as u64, 532 * k);
+                let w = seeded(0x7000 + n as u64, n * k);
+                let weights = WeightView::copied(&pass.device, &w, "test_w");
+                for m in (1..=65).chain([127, 128, 129, 532]) {
+                    let input = make_buffer(&pass.device, &a[..m * k], "test_a");
+                    let cb = pass.queue.new_command_buffer();
+                    let enc = cb.new_compute_command_encoder();
+                    let dims = [m as u32, n as u32, k as u32];
+                    // Poison both destinations so an unwritten lane fails equality.
+                    let poison = vec![f32::NAN; m * n];
+                    let full = make_buffer(&pass.device, &poison, "test_full");
+                    let short = make_buffer(&pass.device, &poison, "test_short");
+                    Matmul::Matrix(&matrix.full).encode(enc, &input, &weights, &full, dims);
+                    Matmul::Matrix(&matrix.short).encode(enc, &input, &weights, &short, dims);
+                    enc.end_encoding();
+                    cb.commit();
+                    cb.wait_until_completed();
+                    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+                    let full = read_f32(&full, m * n);
+                    let short = read_f32(&short, m * n);
+                    let differing = full
+                        .iter()
+                        .zip(&short)
+                        .filter(|(x, y)| !x.is_finite() || x.to_bits() != y.to_bits())
+                        .count();
+                    assert_eq!(differing, 0, "n={n} k={k} m={m}");
+                }
             }
         }
 
@@ -1760,9 +1869,11 @@ mod inner {
                     .unwrap_or_else(|e| panic!("kernel '{name}' missing from library: {e}"));
             }
             if device.supports_family(MTLGPUFamily::Apple7) {
-                library
-                    .get_function("gemm_f32_sg", None)
-                    .unwrap_or_else(|e| panic!("kernel 'gemm_f32_sg' missing from library: {e}"));
+                for name in ["gemm_f32_sg", "gemm_f32_sg_live"] {
+                    library
+                        .get_function(name, None)
+                        .unwrap_or_else(|e| panic!("kernel '{name}' missing from library: {e}"));
+                }
             }
             // ADR-080 C1 (#791): attn_scores/attn_softmax/attn_context were dead
             // code (no `make_pipeline` call referenced them, and the dead
@@ -1868,11 +1979,6 @@ kernel void rms_norm_pre_854_oracle(
                     MTLResourceOptions::StorageModeShared,
                 )
             }
-            fn read_f32(buf: &Buffer, len: usize) -> Vec<f32> {
-                // SAFETY: buffer is StorageModeShared, written by a completed
-                // command buffer, and sized for `len` f32 elements.
-                unsafe { std::slice::from_raw_parts(buf.contents() as *const f32, len).to_vec() }
-            }
             fn lcg_vec(seed: u64, n: usize) -> Vec<f32> {
                 let mut state = seed;
                 (0..n)
@@ -1966,6 +2072,7 @@ kernel void rms_norm_pre_854_oracle(
                 enc.end_encoding();
                 cmd.commit();
                 cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
                 read_f32(&x_buf, x.len())
             }
 
