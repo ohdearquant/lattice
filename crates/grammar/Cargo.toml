@@ -21,11 +21,11 @@ bench-internals = []
 lazy-mask = []
 
 [dependencies]
-lattice-inference-core = { version = "0.23.0", path = "../inference-core" }
+lattice-inference-core = { version = "0.24.0", path = "../inference-core" }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-lattice-tokenizer = { version = "0.23.0", path = "../tokenizer", default-features = false }
+lattice-tokenizer = { version = "0.24.0", path = "../tokenizer", default-features = false }
 proptest = { workspace = true }
 
 [lints]
