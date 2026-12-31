@@ -160,7 +160,7 @@ loading. In particular, a `memmap2` wasm fallback may compile but memory-map cal
 runtime. The browser API consequently accepts raw `model.safetensors`, `config.json`, and
 `tokenizer.json` bytes in `LatticeEmbedder::new`; the JavaScript host is responsible for fetching
 and retaining those bytes. Loading, embedding, and error conversion run synchronously in memory.
-There is no native download, disk cache, or `spawn_blocking` lifecycle in this path.
+There is no native download, disk cache, or load thread in this path.
 
 The browser embedder supports BERT-family models. It starts with mean pooling, which is suitable
 for E5 and MiniLM; a BGE caller must invoke `useClsPooling` before embedding, and a model whose

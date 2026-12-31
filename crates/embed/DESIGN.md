@@ -25,12 +25,12 @@
 
 ## Alternatives Rejected
 
-| Alternative                                             | Rejected Because                                                                                                                                                                                                        | Date |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Single global LRU cache (no sharding)                   | Write contention under concurrent requests. 16-shard design gives ~16x write throughput at cost of slightly less optimal global LRU ordering. SHA-256 key distribution ensures balanced sharding.                       | --   |
-| Runtime dimension selection (no ModelConfig validation) | Would allow invalid dimensions (0, negative, above native) to reach inference. Validation at config construction catches errors early with clear messages.                                                              | --   |
-| Unified cache key format across both layers             | Layer 1 needs text-level keys (embed crate doesn't have token IDs). Layer 2 needs token-level keys (inference crate operates post-tokenization). Forcing one format adds unnecessary coupling between crates.           | --   |
-| Async model loading (non-blocking)                      | Model load involves mmap + GPU init -- CPU-bound, not I/O-bound. `spawn_blocking` + `OnceLock` is simpler and correct. Async model load would require `async fn init()` on the trait, complicating all implementations. | --   |
+| Alternative                                             | Rejected Because                                                                                                                                                                                                     | Date |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Single global LRU cache (no sharding)                   | Write contention under concurrent requests. 16-shard design gives ~16x write throughput at cost of slightly less optimal global LRU ordering. SHA-256 key distribution ensures balanced sharding.                    | --   |
+| Runtime dimension selection (no ModelConfig validation) | Would allow invalid dimensions (0, negative, above native) to reach inference. Validation at config construction catches errors early with clear messages.                                                           | --   |
+| Unified cache key format across both layers             | Layer 1 needs text-level keys (embed crate doesn't have token IDs). Layer 2 needs token-level keys (inference crate operates post-tokenization). Forcing one format adds unnecessary coupling between crates.        | --   |
+| Async model loading (non-blocking)                      | Model load involves mmap + GPU init -- CPU-bound, not I/O-bound. A load thread + `OnceLock` is simpler and correct. Async model load would require `async fn init()` on the trait, complicating all implementations. | --   |
 
 ## Invariants
 

@@ -21,9 +21,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
 mod identity;
+mod loading;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use identity::identify_bytes;
 pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
+#[doc(hidden)]
+pub use loading::block_on;
 
 #[derive(Clone, Copy)]
 struct LoadPolicy {
@@ -251,6 +254,7 @@ pub struct NativeEmbeddingService {
     model_config: ModelConfig,
     identity_mode: IdentityMode,
     initialization_started: AtomicBool,
+    loading: loading::Loading,
     model_directory: Option<std::path::PathBuf>,
     restore_saved_embeddings: bool,
 }
@@ -328,6 +332,7 @@ impl NativeEmbeddingService {
             model_config,
             identity_mode: IdentityMode::Full,
             initialization_started: AtomicBool::new(false),
+            loading: loading::Loading::default(),
             model_directory: None,
             restore_saved_embeddings: true,
         }
@@ -420,44 +425,35 @@ impl NativeEmbeddingService {
     /// Ensures the shared model load has completed.
     ///
     /// See [`docs/service.md`](../../docs/service.md#nativeembeddingservice-implementation-notes) for the cancellation invariant.
-    #[expect(
-        clippy::expect_used,
-        reason = "the OnceCell is initialized by the spawn_blocking call that precedes this read"
-    )]
     async fn load(&self, policy: LoadPolicy) -> Result<&LoadedModel> {
-        // Fast path: already loaded.
-        if let Some(result) = self.model.get() {
-            return result
-                .as_ref()
-                .map_err(|e| EmbedError::ModelInitialization(e.clone()));
+        loop {
+            if let Some(result) = self.model.get() {
+                return result
+                    .as_ref()
+                    .map_err(|e| EmbedError::ModelInitialization(e.clone()));
+            }
+
+            // The shared lock outlives a cancelled caller — see docs/service.md.
+            self.initialization_started.store(true, Ordering::Release);
+            let model_lock = self.model.clone();
+            let model_config = self.model_config;
+            let model_directory = self.model_directory.clone();
+            let restore_saved_embeddings = self.restore_saved_embeddings;
+
+            self.loading
+                .run(move || {
+                    model_lock.get_or_init(|| {
+                        load_model_sync(
+                            model_config,
+                            policy,
+                            model_directory.as_deref(),
+                            restore_saved_embeddings,
+                        )
+                    });
+                })
+                .await
+                .map_err(EmbedError::ModelInitialization)?;
         }
-
-        // The shared lock outlives a cancelled caller — see docs/service.md.
-        self.initialization_started.store(true, Ordering::Release);
-        let model_lock = self.model.clone();
-        let model_config = self.model_config;
-        let model_directory = self.model_directory.clone();
-        let restore_saved_embeddings = self.restore_saved_embeddings;
-
-        tokio::task::spawn_blocking(move || {
-            // Serialize initialization on the blocking thread pool.
-            model_lock.get_or_init(|| {
-                load_model_sync(
-                    model_config,
-                    policy,
-                    model_directory.as_deref(),
-                    restore_saved_embeddings,
-                )
-            });
-        })
-        .await
-        .map_err(|e| EmbedError::ModelInitialization(e.to_string()))?;
-
-        self.model
-            .get()
-            .expect("set by spawn_blocking")
-            .as_ref()
-            .map_err(|e| EmbedError::ModelInitialization(e.clone()))
     }
 
     /// Encodes text that has already been prepared, meaning any retrieval
@@ -1175,35 +1171,22 @@ mod tests {
 
     #[test]
     fn saved_embeddings_freeze_after_cancelled_load() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let (started, ready) = std::sync::mpsc::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let blocker = runtime.spawn_blocking(move || {
-            started.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        ready.recv().unwrap();
-
         let empty = tempfile::tempdir().unwrap();
         let service = NativeEmbeddingService::with_model_directory(
             EmbeddingModel::Qwen3Embedding0_6B,
             empty.path(),
         );
-        runtime.block_on(async {
-            tokio::select! {
-                biased;
-                _ = service.ensure_loaded() => panic!("load should still be queued"),
-                _ = std::future::ready(()) => {}
-            }
-        });
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let blocker = service.loading.run(move || wait.recv().unwrap());
+        {
+            let mut load = std::pin::pin!(service.ensure_loaded());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(load.as_mut().poll(&mut context).is_pending());
+        }
         assert!(service.model.get().is_none());
         assert_restore_frozen(service);
         release.send(()).unwrap();
-        runtime.block_on(blocker).unwrap();
-        drop(runtime);
+        block_on(blocker).unwrap();
     }
 
     #[tokio::test]

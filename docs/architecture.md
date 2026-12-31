@@ -205,7 +205,7 @@ The public embedding service. Stability tier: Unstable (API still evolving).
 
 Wraps the embedding model crates with:
 
-- `EmbeddingService` trait (async, tokio)
+- `EmbeddingService` trait (async, works with any runtime)
 - `NativeEmbeddingService` — pure Rust inference, model loaded on first call
 - `CachedEmbeddingService` — LRU cache over `NativeEmbeddingService`
 - SIMD-accelerated distance operations: cosine similarity, dot product, euclidean distance,

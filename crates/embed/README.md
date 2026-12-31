@@ -8,7 +8,7 @@ similarity matching.
 - **Native Embeddings**: Generate embeddings locally using pure Rust inference (no ONNX, no Python)
 - **SIMD Acceleration**: AVX2/AVX-512/NEON optimized vector operations (12.6x for 384-dim cosine on an Apple M4)
 - **LRU Cache**: SHA-256-based caching to avoid recomputation
-- **Async API**: Full async/await support with tokio
+- **Async API**: Works with any async runtime. The model loads on a thread of its own
 
 ## Models
 
