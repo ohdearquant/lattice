@@ -237,7 +237,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | --------- |
 | `.bin`    | 29    | 133.1 KiB |
 | `.json`   | 8     | 16.9 KiB  |
-| `.toml`   | 1     | 2.4 KiB   |
+| `.toml`   | 1     | 2.6 KiB   |
 | `.tsv`    | 1     | 287 B     |
 | `.wgsl`   | 1     | 2.5 KiB   |
 
@@ -255,10 +255,11 @@ No Markdown files besides this README.
 
 ### Features
 
-Default set: empty. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
+Default set: `parallel`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
 - `aarch64-gemm`: Enables `dep:gemm`.
 - `bench-internals`: Bench-only entry point for the packed-batch standard attention path (`attention::standard::bench_support`). Enables nothing.
+- `parallel` (default): Runs large work on Rayon's shared thread pool. Enables `lattice-inference-core/parallel`.
 - `qwen2-audio-stem`: Enables `dep:libm`.
 - `test-utils`: Counts `matmul_into` calls and `matmul_bt` row splits for downstream crates' tests and measurements (`forward::cpu::observe_matmul_calls`, `forward::cpu::matmul_bt_row_splits`). Enables nothing.
 - `wgpu-gpu`: Enables `dep:wgpu`, `dep:pollster`, `dep:tracing`.
@@ -270,8 +271,8 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-inference-core`, `lattice-lora`, `lattice-tokenizer`, `lattice-weights`
-- Dev-depends on: `lattice-weights` (features `test-utils`)
+- Depends on: `lattice-arch`, `lattice-inference-core`, `lattice-lora`, `lattice-tokenizer` (no default features), `lattice-weights`
+- Dev-depends on: `lattice-inference-core` (features `parallel`), `lattice-weights` (features `test-utils`)
 - Used by: `lattice-backward`, `lattice-embed` (optional), `lattice-forecast`, `lattice-inference`, `lattice-model-bert`, `lattice-model-embeddinggemma2`, `lattice-model-ernie45`, `lattice-model-gemma4`, `lattice-model-nemotron-h`, `lattice-model-qwen3-embedding`, `lattice-model-qwen35`, `lattice-model-qwen4`, `lattice-router` (optional)
 - Used in tests by: `lattice-backward`, `lattice-model-qwen35`
 

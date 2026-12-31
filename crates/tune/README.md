@@ -728,8 +728,8 @@ Default set: `sqlite`, `std`. Each description is the first sentence of the comm
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch` (optional, enabled by `pretrain`, `train-backward`), `lattice-backward` (optional, enabled by `pretrain`), `lattice-fann`, `lattice-inference` (optional, enabled by `inference-hook`, `train-backward`; features `f16`, `qwen35`), `lattice-inference-core`, `lattice-lora`, `lattice-model-qwen35` (optional, enabled by `inference-hook`), `lattice-weights` (optional, enabled by `pretrain`)
-- Dev-depends on: `lattice-tokenizer`
+- Depends on: `lattice-arch` (optional, enabled by `pretrain`, `train-backward`), `lattice-backward` (optional, enabled by `pretrain`), `lattice-fann`, `lattice-inference` (optional, enabled by `inference-hook`, `train-backward`; features `f16`, `qwen35`), `lattice-inference-core`, `lattice-lora`, `lattice-model-qwen35` (optional, enabled by `inference-hook`; no default features), `lattice-weights` (optional, enabled by `pretrain`)
+- Dev-depends on: `lattice-tokenizer` (no default features)
 - Used by: no other crate in this workspace
 
 <!-- generated:dependencies:end -->

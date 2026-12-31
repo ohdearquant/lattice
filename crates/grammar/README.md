@@ -118,7 +118,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ### Workspace dependencies
 
 - Depends on: `lattice-inference-core`
-- Dev-depends on: `lattice-tokenizer`
+- Dev-depends on: `lattice-tokenizer` (no default features)
 - Used by: `lattice-arch`, `lattice-inference`, `lattice-model-qwen35`
 - Used in tests by: `lattice-model-gemma4`
 
