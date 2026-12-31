@@ -11,6 +11,34 @@ else:
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 DEFER = "github.event_name != 'pull_request' || matrix.os != 'macos-latest'"
+RUSTDOCFLAGS = (
+    "-D warnings -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
+)
+# The macOS checks that run on the `ios-cross` runner, with the text each one runs.
+MACOS_HOST = {
+    "ERNIE4.5 — PaddleOCR-VL tests (macOS)":
+        "cargo test --locked -p lattice-model-ernie45 --all-targets"
+        " --features f16,image,paddleocr-vl",
+    "ERNIE4.5 — Metal and PaddleOCR-VL tests":
+        "cargo test --locked -p lattice-model-ernie45 --lib"
+        " --features f16,image,metal-gpu,paddleocr-vl",
+    "inference router admission Metal integration clippy":
+        "cargo clippy --locked -p lattice-inference --all-targets"
+        " --features serving-support,f16,metal-gpu,router-learning -- -D warnings\n"
+        "cargo clippy --locked -p lattice-router --all-targets"
+        " --features qwen35,serving-support,f16,metal-gpu,router-learning -- -D warnings\n"
+        "cargo clippy --locked -p lattice-serve --all-targets"
+        " --features f16,metal-gpu,router-learning -- -D warnings",
+    "qwen35 model crate — f16 + metal-gpu clippy, isolated (no workspace unification)":
+        "cargo clippy --locked -p lattice-model-qwen35 --all-targets"
+        " --features f16,metal-gpu -- -D warnings",
+    "qwen35 model crate — private Metal rustdoc":
+        "cargo doc --locked --no-deps -p lattice-model-qwen35"
+        " --features metal-gpu --document-private-items",
+    "inference — ADR-092 pipeline boundary contract (metal-gpu)":
+        "cargo test --locked -p lattice-inference --features metal-gpu,f16"
+        " --test pipeline_boundary_contract -- --nocapture",
+}
 PORTABLE = (
     "tune — safetensors + inference-hook + serde (compile tests)",
     "tune — safetensors + inference-hook + serde (run lib tests)",
@@ -51,11 +79,24 @@ class FeatureMatrixTests(unittest.TestCase):
         # An extra restriction written another way must also be reviewed.
         other = Counter(s["if"] for s in steps if "if" in s and s["if"] != DEFER)
         self.assertEqual(other, {
-            "matrix.os == 'macos-latest'": 12,
+            "matrix.os == 'macos-latest'": 9,
             "matrix.os == 'ubuntu-latest'": 3,
-            "runner.os == 'macOS'": 3,
             "runner.os == 'Linux'": 9,
         })
+
+    def test_macos_host_checks(self):
+        jobs = _parse_workflow(WORKFLOW.read_text(encoding="utf-8"), WORKFLOW.name)["jobs"]
+        host = jobs["ios-cross"]
+        self.assertEqual(host["runs-on"], "macos-latest")
+        moved = [s for s in host["steps"] if s.get("name") in MACOS_HOST]
+        self.assertCountEqual([s["name"] for s in moved], MACOS_HOST)
+        for step in moved:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            self.assertEqual(step["run"].strip(), MACOS_HOST[step["name"]])
+            env = {"RUSTDOCFLAGS": RUSTDOCFLAGS} if "rustdoc" in step["name"] else {}
+            self.assertEqual(step.get("env", {}), env)
+        self.assertFalse(any(s.get("name") in MACOS_HOST for s in jobs["feature-matrix"]["steps"]))
 
 
 if __name__ == "__main__":

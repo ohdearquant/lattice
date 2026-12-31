@@ -183,6 +183,8 @@ jobs:
       # 37.8 min. A draft PR cannot merge, so paying the macOS leg on every
       # draft push buys nothing the ready-flip does not buy again, while the
       # runs that CAN merge queue behind it.
+      # Six macOS checks run at the end of `ios-cross` instead, on the macOS
+      # runner that job already holds.
       #
       # The matrix is computed here rather than guarded with a job-level `if`
       # because `jobs.<id>.if` is evaluated BEFORE matrix expansion and cannot
@@ -380,12 +382,6 @@ jobs:
       - name: inference — ADR-092 pipeline boundary contract (macOS)
         if: matrix.os == 'macos-latest'
         run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
-      - name: ERNIE4.5 — PaddleOCR-VL tests (macOS)
-        if: matrix.os == 'macos-latest'
-        run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
-      - name: ERNIE4.5 — Metal and PaddleOCR-VL tests
-        if: matrix.os == 'macos-latest'
-        run: cargo test --locked -p lattice-model-ernie45 --lib --features f16,image,metal-gpu,paddleocr-vl
       # Compiles and links every lattice-inference bench target the bench
       # features select, in the bench profile, without running one. The
       # release clippy step below type-checks the same targets but neither
@@ -907,23 +903,6 @@ jobs:
             echo "GUARD FAILED: expected one complete 47-test router admission result."
             exit 1
           fi
-      - name: inference router admission Metal integration clippy
-        if: runner.os == 'macOS'
-        run: |
-          cargo clippy --locked -p lattice-inference --all-targets --features serving-support,f16,metal-gpu,router-learning -- -D warnings
-          cargo clippy --locked -p lattice-router --all-targets --features qwen35,serving-support,f16,metal-gpu,router-learning -- -D warnings
-          cargo clippy --locked -p lattice-serve --all-targets --features f16,metal-gpu,router-learning -- -D warnings
-      - name: qwen35 model crate — f16 + metal-gpu clippy, isolated (no workspace unification)
-        if: runner.os == 'macOS'
-        run: cargo clippy --locked -p lattice-model-qwen35 --all-targets --features f16,metal-gpu -- -D warnings
-      - name: qwen35 model crate — private Metal rustdoc
-        if: runner.os == 'macOS'
-        env:
-          RUSTDOCFLAGS: >-
-            -D warnings
-            -D rustdoc::broken_intra_doc_links
-            -D rustdoc::private_intra_doc_links
-        run: cargo doc --locked --no-deps -p lattice-model-qwen35 --features metal-gpu --document-private-items
       - name: Router trainer artifact probe unit tests
         if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: python3 tests/test_router_learning_artifacts.py -v
@@ -944,12 +923,6 @@ jobs:
         run: cargo build -p lattice-inference --features wgpu-gpu
       - name: inference, compute and Qwen3 embedding — wgpu-gpu clippy
         run: cargo clippy --locked -p lattice-inference -p lattice-compute -p lattice-model-qwen3-embedding --all-targets --features wgpu-gpu -- -D warnings
-      # macOS-only: `metal-gpu,f16` is the Metal configuration the ADR names, and
-      # this job's OS matrix is not always macOS (see `featureoslist` above), so
-      # a plain, unguarded invocation would fail to build on an ubuntu leg.
-      - name: inference — ADR-092 pipeline boundary contract (metal-gpu)
-        if: matrix.os == 'macos-latest'
-        run: cargo test --locked -p lattice-inference --features metal-gpu,f16 --test pipeline_boundary_contract -- --nocapture
       - name: fann — no default features
         if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         run: cargo build -p lattice-fann --no-default-features
@@ -2182,6 +2155,26 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
           grep -Fq '[METAL_F16_KV_CAPABILITY] supported=true' "$log"
+      - name: ERNIE4.5 — PaddleOCR-VL tests (macOS)
+        run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
+      - name: ERNIE4.5 — Metal and PaddleOCR-VL tests
+        run: cargo test --locked -p lattice-model-ernie45 --lib --features f16,image,metal-gpu,paddleocr-vl
+      - name: inference router admission Metal integration clippy
+        run: |
+          cargo clippy --locked -p lattice-inference --all-targets --features serving-support,f16,metal-gpu,router-learning -- -D warnings
+          cargo clippy --locked -p lattice-router --all-targets --features qwen35,serving-support,f16,metal-gpu,router-learning -- -D warnings
+          cargo clippy --locked -p lattice-serve --all-targets --features f16,metal-gpu,router-learning -- -D warnings
+      - name: qwen35 model crate — f16 + metal-gpu clippy, isolated (no workspace unification)
+        run: cargo clippy --locked -p lattice-model-qwen35 --all-targets --features f16,metal-gpu -- -D warnings
+      - name: qwen35 model crate — private Metal rustdoc
+        env:
+          RUSTDOCFLAGS: >-
+            -D warnings
+            -D rustdoc::broken_intra_doc_links
+            -D rustdoc::private_intra_doc_links
+        run: cargo doc --locked --no-deps -p lattice-model-qwen35 --features metal-gpu --document-private-items
+      - name: inference — ADR-092 pipeline boundary contract (metal-gpu)
+        run: cargo test --locked -p lattice-inference --features metal-gpu,f16 --test pipeline_boundary_contract -- --nocapture
 
   # Supply-chain gate. licenses/bans/sources are deterministic and REQUIRED:
   # a green main cannot turn red without a manifest/lockfile change. Advisories
