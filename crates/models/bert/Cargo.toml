@@ -7,6 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "CPU BERT encoders and cross-encoder rerankers for Lattice"
+exclude = ["/examples/convert_encoder/", "/tests/encoder_file.rs"]
 
 [dependencies]
 lattice-arch.workspace = true

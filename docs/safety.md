@@ -8,7 +8,7 @@ tensor views. All unsafe blocks must be justified in a comment at the call site.
 `unsafe` is never used for convenience. Any unsafe block that is not a SIMD intrinsic or
 a direct mmap slice cast is a bug.
 
-The only exception to the two restrictions above is the pair of descriptor queries
+The only additional exception for new blocks is the pair of descriptor queries
 in `crates/weights/src/snapshot/volume.rs` on macOS and Linux. Each documented block
 may call only its designated `fstatfs` or `fstatvfs` function on the borrowed directory
 descriptor with a zeroed, ABI-matched buffer. Read the buffer only on success. Return
