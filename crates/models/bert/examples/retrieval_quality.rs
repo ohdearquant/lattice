@@ -10,6 +10,7 @@
 //! `rerank` scores the first 50 passages that `MODEL` finds in 32 bits.
 //!
 //! For binary judgments, `--per-query` creates a new headerless TSV. An existing file is an error.
+//! The file is made before the models load, so a run that fails later leaves it behind.
 //! Rows give the one-based source line in `queries.jsonl`, positive count (including missing),
 //! missing count, then one decimal mask per run in display order. Bit zero means rank one.
 
@@ -228,20 +229,18 @@ fn interval(values: &[f64]) -> [f64; 2] {
 
 type Run = (&'static str, Vec<Vec<usize>>);
 
-/// Create and remove the file, so a path that cannot be written fails before the models run.
-fn check_output(path: &Path) -> Result<()> {
-    File::create_new(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(std::fs::remove_file(path)?)
+fn new_output(path: &Path) -> Result<File> {
+    Ok(File::create_new(path).map_err(|error| format!("{}: {error}", path.display()))?)
 }
 
-fn write_rows(path: &Path, data: &Data, runs: &[Run]) -> Result<()> {
+fn write_rows(file: File, data: &Data, runs: &[Run]) -> Result<()> {
     if runs
         .iter()
         .any(|(_, rows)| rows.len() != data.judgments.len())
     {
         return Err("incomplete query results".into());
     }
-    let mut file = BufWriter::new(File::create_new(path)?);
+    let mut file = BufWriter::new(file);
     for (i, judgment) in data.judgments.iter().enumerate() {
         let relevant = &judgment.relevant;
         let missing = relevant
@@ -265,9 +264,9 @@ fn write_rows(path: &Path, data: &Data, runs: &[Run]) -> Result<()> {
 }
 
 /// Print the quality of `runs[1..]` next to `runs[0]`.
-fn compare(data: &Data, runs: &[Run], limits: &[(&str, f64)], output: Option<&Path>) -> Result<()> {
-    if let Some(path) = output {
-        write_rows(path, data, runs)?;
+fn compare(data: &Data, runs: &[Run], limits: &[(&str, f64)], output: Option<File>) -> Result<()> {
+    if let Some(file) = output {
+        write_rows(file, data, runs)?;
     }
     let judged: Vec<Vec<[f64; 2]>> = runs
         .iter()
@@ -378,10 +377,8 @@ fn main() -> Result<()> {
     let [task, root, rest @ ..] = args else {
         return Err("usage: retrieval_quality [--per-query PATH] (embed|rerank) DATA ...".into());
     };
-    if let Some(path) = output {
-        check_output(path)?;
-    }
     let data = Data::load(Path::new(root), output.is_some())?;
+    let output = output.map(new_output).transpose()?;
     let limits = [
         ("nDCG@10", LARGEST_NDCG_LOSS),
         ("Recall@10", LARGEST_RECALL_LOSS),
@@ -512,17 +509,14 @@ mod tests {
             ("mixed", vec![vec![1, 0]; 3]),
         ];
         let path = root.join("rows.tsv");
-        check_output(&path)?;
-        assert!(!path.exists());
-        write_rows(&path, &data, &runs)?;
-        assert!(check_output(&path).is_err());
-        assert!(check_output(&root.join("absent/rows.tsv")).is_err());
-        assert!(check_output(root).is_err());
-        assert!(path.exists());
-        assert!(write_rows(&path, &data, &runs[..2]).is_err());
+        write_rows(new_output(&path)?, &data, &runs)?;
+        assert!(new_output(&path).is_err());
+        assert!(new_output(&root.join("absent/rows.tsv")).is_err());
+        assert!(new_output(root).is_err());
+        let incomplete = new_output(&root.join("incomplete.tsv"))?;
+        assert!(write_rows(incomplete, &data, &[("incomplete", vec![])]).is_err());
         let short = root.join("two.tsv");
-        assert!(write_rows(&short, &data, &[("incomplete", vec![])]).is_err());
-        write_rows(&short, &data, &runs[..2])?;
+        write_rows(new_output(&short)?, &data, &runs[..2])?;
         assert_eq!(
             fs::read_to_string(short)?,
             "3\t4\t1\t513\t3\n5\t1\t1\t0\t0\n6\t11\t0\t1023\t1023\n"
