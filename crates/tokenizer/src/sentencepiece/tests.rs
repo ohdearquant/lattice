@@ -160,6 +160,72 @@ fn test_out_of_range_unk_id_rejected_from_json() {
     );
 }
 
+/// The vocabulary read without a tree equals the one read from the tree, errors included.
+#[test]
+fn scored_vocab_read_without_a_tree_matches_the_tree() {
+    use crate::common::{parse_json, parse_tokenizer_json};
+    for (lifted, json) in [
+        (
+            true,
+            r#"{"model":{"vocab":[["a",-1.5],["\u00e9\"",0],["\ud83d\ude00",2e-3]]}}"#,
+        ),
+        // The tree parser accepts a trailing comma in an array.
+        (true, r#"{ "model" : { "vocab" : [ [ "a" , 1 ] , ] } }"#),
+        (false, r#"{"model":{"vocab":[["a",1,]]}}"#),
+        (true, r#"{"model":{"vocab":[]}}"#),
+        // A repeated key keeps its last value, whichever way each value was read.
+        (true, r#"{"model":{"vocab":[["a",1]],"vocab":[["b",2]]}}"#),
+        (true, r#"{"model":{"vocab":[["a",1,0]],"vocab":[["b",2]]}}"#),
+        (
+            false,
+            r#"{"model":{"vocab":[["a",1]],"vocab":[["b",2,0]]}}"#,
+        ),
+        (false, r#"{"model":{"vocab":[["a",1]],"vocab":{"b":2}}}"#),
+        (
+            true,
+            r#"{"model":{"vocab":[["a",1]]},"model":{"vocab":[["b",2]]}}"#,
+        ),
+        (
+            false,
+            r#"{"model":{"vocab":[["a",1]]},"model":{"type":"Unigram"}}"#,
+        ),
+        // Only `model.vocab` itself is the vocabulary.
+        (
+            false,
+            r#"{"vocab":[["a",1]],"model":{"x":{"vocab":[["b",2]]}}}"#,
+        ),
+        (false, r#"{"model":[{"vocab":[["a",1]]}]}"#),
+        // Accepted or refused by the tree alone.
+        (false, r#"{"model":{"vocab":[["a",1,"more"],["b",2]]}}"#),
+        (false, r#"{"model":{"vocab":[["a",1],["b"]]}}"#),
+        (false, r#"{"model":{"vocab":[["a",1],[2,"b"]]}}"#),
+        (false, r#"{"model":{"vocab":[["a","1"]]}}"#),
+        (false, r#"{"model":{"vocab":[["a",1],"b"]}}"#),
+        (false, r#"{"model":{"vocab":null}}"#),
+    ] {
+        let fast = parse_tokenizer_json(json).unwrap();
+        assert_eq!(fast.scored_vocab.is_some(), lifted, "{json}");
+        let fast = match fast.scored_vocab {
+            Some(vocab) => Ok(vocab),
+            None => scored_vocab_from_tree(&fast.root),
+        };
+        let tree = scored_vocab_from_tree(&parse_json(json).unwrap());
+        assert_eq!(format!("{fast:?}"), format!("{tree:?}"), "{json}");
+    }
+    for json in [
+        r#"{"model":{"vocab":[["a",1"#,
+        r#"{"model":{"vocab":[["a",1]"#,
+        r#"{"model":{"vocab":[["a",01]]}}"#,
+        r#"{"model":{"vocab":[["\ud800",1]]}}"#,
+        r#"{"model":{"vocab":[["a" 1]]}}"#,
+        r#"{"model":{"vocab":[["a",1] ["b",2]]}}"#,
+        r#"{"model":{"vocab":[["a",1]]}} x"#,
+    ] {
+        let fast = parse_tokenizer_json(json).unwrap_err().to_string();
+        assert_eq!(fast, parse_json(json).unwrap_err().to_string(), "{json}");
+    }
+}
+
 #[test]
 fn test_overflowing_unk_id_rejected_from_json() {
     let json =

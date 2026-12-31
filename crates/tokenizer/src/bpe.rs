@@ -260,7 +260,7 @@ impl BpeTokenizer {
 
     /// **Unstable**: load from a Hugging Face tokenizer.json string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        Self::from_json(&parse_typed_json(text, "BPE")?)
+        Self::from_json(&parse_typed_json(text, "BPE")?.root)
     }
 
     pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {

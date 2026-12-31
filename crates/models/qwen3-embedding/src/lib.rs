@@ -729,8 +729,10 @@ pub struct QwenFullLoadReport {
     pub config: Option<lattice_weights::consumed::ConsumedBytes>,
     /// Exact inference configuration bytes, if read successfully.
     pub inference_config: Option<lattice_weights::consumed::ConsumedBytes>,
-    /// Tokenizer source files and resolved settings from the successful load.
-    pub tokenizer: lattice_tokenizer::common::TokenizerLoadReport,
+    /// Name, size and digest of each tokenizer source file, in read order.
+    pub tokenizer_inputs: Vec<(String, lattice_weights::consumed::ConsumedBytes)>,
+    /// Tokenizer format and resolved settings from the successful load.
+    pub tokenizer: lattice_tokenizer::common::TokenizerSelection,
     /// Evidence for a single-file checkpoint, if selected.
     pub single: Option<lattice_weights::consumed::ConsumedSafetensors>,
     /// Evidence for the parsed sharded index and opened shards, if selected.
@@ -1059,9 +1061,15 @@ impl QwenModel {
                     .into(),
             ));
         }
-        let (tokenizer, tokenizer_report) = if reporting {
-            let (tokenizer, report) = lattice_tokenizer::common::load_tokenizer_with_report(dir)?;
-            (tokenizer, Some(report))
+        let mut tokenizer_inputs = Vec::new();
+        let (tokenizer, tokenizer_selection) = if reporting {
+            let (tokenizer, selection) =
+                lattice_tokenizer::common::load_tokenizer_observed(dir, &mut |name, bytes| {
+                    let report =
+                        lattice_weights::consumed::ConsumedBytes::capture(bytes, name, &mut |_| {});
+                    tokenizer_inputs.push((name.to_string(), report));
+                })?;
+            (tokenizer, Some(selection))
         } else {
             (load_tokenizer(dir)?, None)
         };
@@ -1196,9 +1204,10 @@ impl QwenModel {
 
         Ok(Self {
             config,
-            full_load_report: tokenizer_report.map(|tokenizer| QwenFullLoadReport {
+            full_load_report: tokenizer_selection.map(|tokenizer| QwenFullLoadReport {
                 config: config_input,
                 inference_config: inference_input,
+                tokenizer_inputs,
                 tokenizer,
                 single: single_report,
                 sharded: sharded_report,
