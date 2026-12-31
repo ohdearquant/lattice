@@ -28,9 +28,10 @@ texts + model ---------->| EmbeddingService        |
        EmbeddingCache (sharded LRU)          BERT batch or Qwen item encoding
 ```
 
-Both implementations satisfy `Send + Sync`. The trait is declared with `async_trait`, so
-callers can use a concrete service, an `Arc`, or a suitable trait object without deciding how
-the producer performs its work internally.
+Both implementations satisfy `Send + Sync`. The asynchronous methods return pinned, boxed
+`Send` futures that can borrow the service and the input for different lifetimes. Callers use
+`.await` on a concrete service, an `Arc`, or a trait object. External implementations can keep
+using `#[async_trait]` with their own dependency on `async-trait`.
 
 ## Trait contract
 

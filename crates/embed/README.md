@@ -196,15 +196,10 @@ Maximum batch size: 1000 texts (to prevent OOM).
 
 ### EmbeddingService Trait
 
-```rust
-#[async_trait]
-pub trait EmbeddingService: Send + Sync {
-    async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>>;
-    async fn embed_one(&self, text: &str, model: EmbeddingModel) -> Result<Vec<f32>>;
-    fn supports_model(&self, model: EmbeddingModel) -> bool;
-    fn name(&self) -> &'static str;
-}
-```
+Use `embed` for batches and `embed_one` for single texts. Both return boxed `Send`
+futures and work through `&dyn EmbeddingService`. Existing implementations can keep
+using `#[async_trait]`. See the [contract](docs/service.md) and the
+[external implementation test](tests/async_service.rs).
 
 ### SIMD Config
 
