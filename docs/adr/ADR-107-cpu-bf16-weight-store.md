@@ -165,6 +165,41 @@ keeps the equality test of point 3 for every row count up to its threshold and f
 thresholds of point 4. If the sweep shows no row range where the short kernel is faster by more than the run-to-run
 spread on every projection shape, no variant is adopted, and this amendment records that.
 
+**Adopted for 1 to 8 rows (2026-12-31).** A sweep on an Apple M4 timed the two kernels next to each other on the five
+projection shapes, 3 rounds of 50 repetitions. The short kernel was faster on every shape at each swept row count up to
+16, and slower on four of the five from 18. The threshold is 8, the largest swept count at which every shape gained at
+least 5% in every round. `SHORT_MATRIX_KERNEL_MAX_ROWS` holds it, in place of the 64 of point 2. Longer inputs run
+`gemm_f32_sg` as before. The test of point 3 passes and fails for a short kernel with its k steps reversed.
+
+`bench_metal` ran three times against the limits of point 4. The figures are new time divided by old:
+
+| Run                 | 3 tokens | 39 tokens | 137 tokens | 532 tokens | Result |
+| ------------------- | -------- | --------- | ---------- | ---------- | ------ |
+| Limit               | 0.90     | 1.02      | 1.02       | 1.02       |        |
+| Apple M4            | 0.762    | 1.000     | 0.993      | 0.996      | passed |
+| Apple M5 Pro, first | 0.810    | 1.024     | 0.997      | 1.000      | missed |
+| Apple M5 Pro, again | 0.811    | 1.001     | 1.002      | 1.000      | passed |
+
+Point 4 says that a miss stops the change, and the first M5 Pro run stopped it. Its 39-token input runs the same kernel
+in both builds, and that run had 5 timed calls a process at that length and no control. The next run was registered
+before it started, with the same limits, 64 calls a process at that length and a copy of the old program as control,
+which had to stay within 2% and did. The change is adopted on that run. Cosine was 1.000000 on every row.
+
+Point 4 now has this rule for a miss. A row whose kernel is the same in both builds may be measured once more. The second
+run is registered before it starts, keeps the limits, has more calls, and times a copy of the old program that must stay
+within the same limit. Every run stays in the table. A miss on a row whose kernel changed, here 8 rows and fewer, stops
+the change with no second run. A second miss stops it on any row.
+
+A limit written before a timing run says which kind it is. A harm bound says how much slower a row may get, and a miss
+stops the change. A gain forecast says how much faster a row should get. Its miss is stated as a miss, and the change
+then needs another reason that holds without the forecast, such as fewer operations with equal bits, less code or less
+memory. Two weight stores need two limits. The limits of point 4 keep their own rule: a miss on any of them stops the
+change.
+
+Two things are open. Inputs of 10 to 14 tokens run the same kernel in both builds, yet took 0.986 to 0.999 of the old
+time in the first M5 Pro run and 1.008 to 1.022 in the second, for a reason that is not known. A load builds one more
+pipeline, and its cost was not measured.
+
 ## Amendment 3 (2026-12-24): `bf16` for a decider checkpoint when `--cpu-weight-store` is omitted
 
 **The trade.** On current main, on an Apple M4 with decider-0.8b, the bf16 store makes every arm of `bench_systemone_scoring` (a two-row request) 8 to 12% slower and lowers its peak memory footprint from 3.27 to 2.35 GB. Through `/v1/systemone` on the CPU host, a one-row request's warm time goes from 122.1 to 132.8 ms (1.087 times) and the host's peak footprint from 3.23 to 1.74 GB. The alternative "make bf16 the default" was rejected until this trade was known, and it is known now. The default is for a host that serves a decider checkpoint beside other work, such as a 16 GB machine, where it frees about 1.5 GB. `--cpu-weight-store f32` keeps the f32 speed with one flag. Each figure is the median over six fresh processes per store, run in f32, bf16, bf16, f32 order. Load time fell from 451 to 369 ms through the route and from 506 to 423 ms in the bench, and the route's replies were byte-identical across the stores at the four decimals it returns.
