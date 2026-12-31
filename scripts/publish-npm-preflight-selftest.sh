@@ -1678,6 +1678,12 @@ case "\$1" in
     exit 0
     ;;
   view)
+    # A whole-document read (no "version" field): what npm records about a
+    # version an earlier run published, used by the resume arms below.
+    if [ "\${3:-}" = "--json" ]; then
+      cat "$NPCS/metadata.json"
+      exit \$?
+    fi
     echo "view \$2" >> "$NPCS/calls.log"
     # The stub registry shows what this run published live, unless the
     # hide-published marker says the registry never shows it.
@@ -1857,6 +1863,145 @@ if [ "$rb2_views" -eq 4 ]; then
   echo "  PASS:   -> the platform package was read 4 times (1 preflight + 3 read-back attempts)"; pass=$((pass+1))
 else
   echo "  FAIL:   -> expected 4 reads of $platform_ref, got $rb2_views"; fail=$((fail+1))
+fi
+
+echo
+echo "=== publish-npm.sh resumed release self-test ==="
+# A release that stopped partway is finished by running it again. A package npm
+# already has may be skipped only when published_from_same_source accepts it, so
+# the arms cover that function first and then a whole resumed run.
+RSM_COMMIT="0123456789abcdef0123456789abcdef01234567"
+RSM_SLSA='"dist":{"attestations":{"provenance":{"predicateType":"https://slsa.dev/provenance/v1"}}}'
+RSM_GOOD="{\"version\":\"1.2.3\",\"gitHead\":\"$RSM_COMMIT\",$RSM_SLSA}"
+RSM_LOG="$NPCS/git.log"
+
+# Run $3 with the script sourced and release_git replaced. $1=what npm returns
+# ("-" for a failed lookup), $2=the git subcommands that fail.
+run_resume() {
+  rm -f "$NPCS/metadata.json"
+  if [ "$1" != "-" ]; then printf '%s\n' "$1" > "$NPCS/metadata.json"; fi
+  : > "$RSM_LOG"
+  : > "$NPCS/calls.log"
+  mkdir -p "$NPCS/tmp-resume"
+  {
+    echo 'PUBLISH_NPM_SH_LIB_ONLY=1'
+    printf '. %q\n' "$SRC"
+    printf 'release_git() { echo "$*" >> %q; case " %s " in *" $1 "*) return 1 ;; esac; return 0; }\n' "$RSM_LOG" "$2"
+    printf '%s\n' "$3"
+  } > "$NPCS/runner.sh"
+  # $0 is the fixture's script path, from which main() derives the repository root.
+  OUT="$(PATH="$NPCS/stub-bin:$PATH" TMPDIR="$NPCS/tmp-resume" /bin/sh -c "set -e; . '$NPCS/runner.sh'" "$NPCS/repo/scripts/publish-npm.sh" 2>&1)"
+  return $?
+}
+RSM_PROBE='if published_from_same_source "fixture@1.2.3"; then exit 0; else exit 1; fi'
+
+run_resume "$RSM_GOOD" "" "$RSM_PROBE"
+check "(rs1) same source, commit present: accepted" 0 $?
+if grep -qE "^diff --quiet $RSM_COMMIT HEAD -- \. " "$RSM_LOG" && ! grep -q '^fetch' "$RSM_LOG"; then
+  echo "  PASS:   -> the two commits were compared, without a fetch"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> git calls were: $(tr '\n' '|' < "$RSM_LOG")"; fail=$((fail+1))
+fi
+run_resume "[$RSM_GOOD]" "cat-file" "$RSM_PROBE"
+check "(rs2) same source, commit absent: fetched and accepted" 0 $?
+if grep -qxF "fetch --quiet --depth=1 origin $RSM_COMMIT" "$RSM_LOG"; then
+  echo "  PASS:   -> the published commit was fetched"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> git calls were: $(tr '\n' '|' < "$RSM_LOG")"; fail=$((fail+1))
+fi
+run_resume "$RSM_GOOD" "diff" "$RSM_PROBE"
+check "(rs3) different source: refused" 1 $?
+run_resume "$RSM_GOOD" "cat-file fetch" "$RSM_PROBE"
+check "(rs4) the commit cannot be fetched: refused" 1 $?
+run_resume "-" "" "$RSM_PROBE"
+check "(rs5) npm returns no document: refused" 1 $?
+run_resume "{\"version\":\"1.2.3\",$RSM_SLSA}" "" "$RSM_PROBE"
+check "(rs6) no gitHead: refused" 1 $?
+run_resume "{\"version\":\"1.2.3\",\"gitHead\":\"$RSM_COMMIT\"}" "" "$RSM_PROBE"
+check "(rs7) no provenance statement: refused" 1 $?
+run_resume "{\"version\":\"1.2.3\",\"gitHead\":\"--upload-pack=x\",$RSM_SLSA}" "" "$RSM_PROBE"
+rc=$?
+check "(rs8) gitHead is not a commit id: refused" 1 $rc
+if [ ! -s "$RSM_LOG" ]; then
+  echo "  PASS:   -> git was not called"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> git calls were: $(tr '\n' '|' < "$RSM_LOG")"; fail=$((fail+1))
+fi
+
+# (rs9) the platform package is on npm, the main and wasm packages are not:
+#       only the missing two are dry-run and published, after a read-back.
+printf '%s\n' "$platform_ref" > "$NPCS/published.list"
+run_resume "$RSM_GOOD" "" 'main ""'
+check "(rs9) a resumed release completes" 0 $?
+rs9_calls="$(grep '^publish ' "$NPCS/calls.log" | sed 's/ -- NODE_PATH=.* -- / /' | tr '\n' '|')"
+if [ "$rs9_calls" = "publish --dry-run lattice-embed-wasm|publish --dry-run lattice-embed-native|publish  lattice-embed-native|publish  lattice-embed-wasm|" ]; then
+  echo "  PASS:   -> only the main and wasm packages were dry-run and published"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> publish calls were: $rs9_calls"; fail=$((fail+1))
+fi
+rs9_reads="$(awk -v v="view $platform_ref" '$0 == v { n++ } /^publish  -- .* -- lattice-embed-native$/ { print n + 0; exit }' "$NPCS/calls.log")"
+if [ "$rs9_reads" = "2" ]; then
+  echo "  PASS:   -> the platform package was still read back before the main package's publish"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> expected 2 reads of $platform_ref before the main live publish, got '$rs9_reads'"; fail=$((fail+1))
+fi
+
+# (rs10) the same run when the published package came from another source.
+printf '%s\n' "$platform_ref" > "$NPCS/published.list"
+run_resume "$RSM_GOOD" "diff" 'main ""'
+check "(rs10) a package from another source stops the release" 1 $?
+if ! grep -q '^publish ' "$NPCS/calls.log" && printf '%s' "$OUT" | grep -qF "$platform_ref is already published on npm"; then
+  echo "  PASS:   -> nothing was published and the error names the package"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> calls: $(tr '\n' '|' < "$NPCS/calls.log")"; fail=$((fail+1))
+fi
+
+# (rs11) every package is on npm: nothing is published and the run succeeds.
+{
+  printf '%s\n' "$platform_ref"
+  for d in "$NPC_NATIVE" "$NPCS/repo/npm/lattice-embed-wasm"; do
+    node -p "const p = require('$d/package.json'); p.name + '@' + p.version"
+  done
+} > "$NPCS/published.list"
+run_resume "$RSM_GOOD" "" 'main ""'
+check "(rs11) a finished release run again succeeds" 0 $?
+if ! grep -q '^publish ' "$NPCS/calls.log"; then
+  echo "  PASS:   -> nothing was published"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> calls: $(tr '\n' '|' < "$NPCS/calls.log")"; fail=$((fail+1))
+fi
+
+# (rs12) real git: the release job has a checkout of one commit, so the
+#        published commit has to come from the remote. A later commit that
+#        changes only docs/ and this script is the same source; one that also
+#        changes a crate is not.
+RSG="$SB/resume-git"
+mkdir -p "$RSG/origin/docs" "$RSG/origin/scripts" "$RSG/origin/crates"
+tgit() { git -C "$RSG/origin" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+commit_all() { tgit add -A && tgit commit -q -m "$1" && tgit rev-parse HEAD; }
+tgit init -q -b main
+tgit config uploadpack.allowAnySHA1InWant true
+printf 'a\n' | tee "$RSG/origin/docs/a" "$RSG/origin/scripts/publish-npm.sh" > "$RSG/origin/crates/a"
+rsg_published="$(commit_all published)"
+printf 'b\n' | tee "$RSG/origin/docs/a" > "$RSG/origin/scripts/publish-npm.sh"
+commit_all procedure > /dev/null
+git clone -q --depth=1 "file://$RSG/origin" "$RSG/same"
+printf 'b\n' > "$RSG/origin/crates/a"
+commit_all crate > /dev/null
+git clone -q --depth=1 "file://$RSG/origin" "$RSG/other"
+printf '%s\n' "{\"gitHead\":\"$rsg_published\",$RSM_SLSA}" > "$NPCS/metadata.json"
+run_resume_git() {  # $1=checkout
+  OUT="$(PATH="$NPCS/stub-bin:$PATH" PUBLISH_NPM_SH_LIB_ONLY=1 ROOT="$1" /bin/sh -c "set -e; . '$SRC'; $RSM_PROBE" 2>&1)"
+  return $?
+}
+run_resume_git "$RSG/same"
+check "(rs12) real git: only docs/ and the release script changed: accepted" 0 $?
+run_resume_git "$RSG/other"
+check "(rs12) real git: a crate changed: refused" 1 $?
+if [ "$(git -C "$RSG/other" cat-file -t "$rsg_published" 2>/dev/null)" = "commit" ]; then
+  echo "  PASS:   -> the published commit was fetched and compared"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> the published commit is absent, so the refusal shows nothing"; fail=$((fail+1))
 fi
 
 echo

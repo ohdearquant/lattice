@@ -138,11 +138,28 @@ run step 9 again: the workflow uploads the assets and publishes the release. The
 This repairs a release that is only missing its binaries; a broken crate or a broken asset follows
 the Bump-and-Yank Recovery below, with a new version.
 
+```sh
+# 10. Publish the npm packages while the tip of main is still the tagged commit
+gh workflow run npm-prebuild.yml --repo ohdearquant/lattice --ref main -f publish=true
+```
+
+The publish job runs only on `main`. It builds every platform, checks the whole release, publishes the
+platform packages, waits until npm shows each of them, and then publishes the main and wasm packages.
+
+Steps 9 and 10 each wait for an approval in a protected environment, and the account that started the run
+cannot give it. Start both from the automation account and approve them from the maintainer account.
+
+If step 10 stops partway, run it again. Packages that npm already has are left as they are if they came
+from the same source. Between the two runs, `main` may change only in `docs/`, `scripts/publish-npm.sh` and
+the self-test of that script. After any other change the script refuses to continue, and the npm packages
+need a new version.
+
 ## Post-release
 
 - [ ] Verify on GitHub: the `release-binaries` run for `v{VERSION}` succeeded, and the published
       release carries the `lattice` CLI archives for every target and the macOS app.
 - [ ] Verify on crates.io: all 27 crates named in `scripts/publish.sh` show `v{VERSION}`.
+- [ ] Verify on npm: the main package, the wasm package and every platform package are at `{VERSION}`.
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project.
 - [ ] Close the relevant milestone/issues.
 
