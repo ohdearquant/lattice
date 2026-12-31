@@ -123,15 +123,15 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`   | 46    | 14333 | 1530    | 844   | 128   | 258         | 57       |
+| `src/`   | 46    | 14336 | 1533    | 845   | 128   | 259         | 57       |
 | `tests/` | 1     | 345   | 31      | 18    | 1     | 0           | 2        |
-| total    | 47    | 14678 | 1561    | 862   | 129   | 258         | 59       |
+| total    | 47    | 14681 | 1564    | 863   | 129   | 259         | 59       |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
-| `.metal`  | 23    | 124.7 KiB |
+| `.metal`  | 24    | 130.2 KiB |
 | `.toml`   | 1     | 1.8 KiB   |
 
 <!-- generated:stats:end -->
