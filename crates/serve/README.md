@@ -316,7 +316,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`), `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `qwen35`), `lattice-inference-core`, `lattice-lora`, `lattice-model-inkling2`, `lattice-model-io` (no default features), `lattice-model-qwen35`, `lattice-tokenizer`, `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`), `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `qwen35`), `lattice-inference-core`, `lattice-lora`, `lattice-model-inkling2`, `lattice-model-io` (no default features), `lattice-model-qwen35`, `lattice-tokenizer` (features `declared-patterns`), `lattice-weights`
 - Dev-depends on: `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `test-utils`, `qwen35`), `lattice-model-inkling2` (features `test-utils`)
 - Used by: no other crate in this workspace
 

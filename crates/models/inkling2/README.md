@@ -92,7 +92,7 @@ Other tracked files (the README excluded):
 | `.json`   | 2     | 5.8 KiB  |
 | `.metal`  | 1     | 3.2 KiB  |
 | `.py`     | 1     | 4.0 KiB  |
-| `.toml`   | 1     | 920 B    |
+| `.toml`   | 1     | 960 B    |
 | `.txt`    | 9     | 49.8 KiB |
 
 <!-- generated:stats:end -->
@@ -120,7 +120,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-tokenizer`, `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-tokenizer` (features `declared-patterns`), `lattice-weights`
 - Used by: `lattice-serve`
 - Used in tests by: `lattice-serve`
 
