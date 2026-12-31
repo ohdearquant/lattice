@@ -30,7 +30,8 @@ pub(crate) trait Lanes: Copy {
     fn max(self, other: Self) -> Self;
     /// The smaller of the two. A NaN on either side stays.
     fn min(self, other: Self) -> Self;
-    /// `2^n` for lanes that hold whole numbers from -126 to 127.
+    /// `2^n` for integers from -126 to 127. In `exp`, n is in -126..=0 or NaN.
+    /// A NaN gives an unspecified value. The polynomial is then NaN, so the product stays NaN.
     fn power_of_two(self) -> Self;
     /// `(lane 0 + lane 1) + (lane 2 + lane 3)`
     fn sum(self) -> f32;
@@ -211,7 +212,7 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         self.each(other, |a, b| {
-            if a.is_nan() || a > b || (a == b && b.is_sign_negative()) {
+            if a.is_nan() | (a > b) | ((a == b) & b.is_sign_negative()) {
                 a
             } else {
                 b
@@ -221,7 +222,7 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
     #[inline(always)]
     fn min(self, other: Self) -> Self {
         self.each(other, |a, b| {
-            if a.is_nan() || a < b || (a == b && b.is_sign_positive()) {
+            if a.is_nan() | (a < b) | ((a == b) & b.is_sign_positive()) {
                 a
             } else {
                 b
@@ -230,9 +231,10 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
     }
     #[inline(always)]
     fn power_of_two(self) -> Self {
+        // At 1.5 * 2^23, adding 127 and n puts the biased exponent in the low bits.
         Self(
             self.0
-                .map(|n| f32::from_bits(((n as i32 + 127) as u32) << 23)),
+                .map(|n| f32::from_bits((n + 12_583_039.0).to_bits() << 23)),
         )
     }
     #[inline(always)]
