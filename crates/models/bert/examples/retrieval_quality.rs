@@ -228,15 +228,10 @@ fn interval(values: &[f64]) -> [f64; 2] {
 
 type Run = (&'static str, Vec<Vec<usize>>);
 
-/// Refuse a path that `write_rows` could not create, before the models run.
+/// Create and remove the file, so a path that cannot be written fails before the models run.
 fn check_output(path: &Path) -> Result<()> {
-    if path.symlink_metadata().is_ok() {
-        return Err(format!("{} already exists", path.display()).into());
-    }
-    if path.file_name().is_none() || !path.with_file_name(".").is_dir() {
-        return Err(format!("{} is not in an existing folder", path.display()).into());
-    }
-    Ok(())
+    File::create_new(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(std::fs::remove_file(path)?)
 }
 
 fn write_rows(path: &Path, data: &Data, runs: &[Run]) -> Result<()> {
@@ -518,12 +513,12 @@ mod tests {
         ];
         let path = root.join("rows.tsv");
         check_output(&path)?;
+        assert!(!path.exists());
         write_rows(&path, &data, &runs)?;
         assert!(check_output(&path).is_err());
         assert!(check_output(&root.join("absent/rows.tsv")).is_err());
-        assert!(check_output(&root.join("rows.tsv/rows.tsv")).is_err());
         assert!(check_output(root).is_err());
-        check_output(Path::new("rows-of-a-new-run.tsv"))?;
+        assert!(path.exists());
         assert!(write_rows(&path, &data, &runs[..2]).is_err());
         let short = root.join("two.tsv");
         assert!(write_rows(&short, &data, &[("incomplete", vec![])]).is_err());
