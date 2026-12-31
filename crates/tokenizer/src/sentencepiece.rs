@@ -262,6 +262,36 @@ impl Default for ParsedSentencePieceModel {
     }
 }
 
+fn check_pretokenizer(pt: &JsonValue) -> Result<(), String> {
+    let unsupported = || crate::common::describe_pretokenizer(pt);
+    let meta = if pt.has_type("Sequence") {
+        let Some([first, last]) = pt.get("pretokenizers").and_then(JsonValue::as_array) else {
+            return Err(unsupported());
+        };
+        if !first.has_type("WhitespaceSplit") {
+            return Err(unsupported());
+        }
+        last
+    } else {
+        pt
+    };
+    if !meta.has_type("Metaspace") {
+        return Err(unsupported());
+    }
+    for key in ["replacement", "prepend_scheme", "add_prefix_space", "split"] {
+        let Some(value) = meta.get(key) else { continue };
+        let valid = match key {
+            "replacement" => value.as_str() == Some("\u{2581}"),
+            "prepend_scheme" => value.as_str() == Some("always"),
+            _ => value.as_bool() == Some(true),
+        };
+        if !valid {
+            return Err(format!("Metaspace{{{key}:{}}}", value.setting_value()));
+        }
+    }
+    Ok(())
+}
+
 impl SentencePieceTokenizer {
     /// **Unstable**: load from native protobuf; protobuf parsing logic subject to change.
     ///
@@ -300,6 +330,7 @@ impl SentencePieceTokenizer {
 
     pub(super) fn from_json(json: TokenizerJson) -> Result<Self, InferenceError> {
         let root = &json.root;
+        crate::common::check_pretokenizer(root, check_pretokenizer)?;
         let vocab = match json.scored_vocab {
             Some(vocab) => vocab,
             None => scored_vocab_from_tree(root)?,

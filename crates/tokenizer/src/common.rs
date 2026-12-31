@@ -671,6 +671,51 @@ fn tokenizer_type(root: &JsonValue) -> &str {
         .unwrap_or("")
 }
 
+pub(super) fn check_pretokenizer(
+    root: &JsonValue,
+    check: impl FnOnce(&JsonValue) -> Result<(), String>,
+) -> Result<(), InferenceError> {
+    if let Some(step) = root.get("pre_tokenizer")
+        && !matches!(step, JsonValue::Null)
+        && let Err(reason) = check(step)
+    {
+        return Err(InferenceError::Tokenizer(format!(
+            "tokenizer.json declares an unsupported {} pre_tokenizer ({reason})",
+            tokenizer_type(root)
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn describe_pretokenizer(pt: &JsonValue) -> String {
+    let pt_type = pt
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("<untyped>");
+    if pt_type == "ByteLevel" {
+        let use_regex = pt
+            .get("use_regex")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        return format!("ByteLevel{{use_regex:{use_regex}}}");
+    }
+    if pt_type == "Sequence" {
+        let children = pt
+            .get("pretokenizers")
+            .and_then(JsonValue::as_array)
+            .map(|children| {
+                children
+                    .iter()
+                    .map(describe_pretokenizer)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        return format!("Sequence[{children}]");
+    }
+    pt_type.to_string()
+}
+
 pub(super) fn parse_typed_json(
     text: &str,
     expected: &str,
@@ -722,6 +767,25 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
+    pub(super) fn setting_value(&self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::Bool(value) => value.to_string(),
+            Self::Number(value) => value.to_string(),
+            Self::String(s) if s.len() > 64 => "<long string>".into(),
+            Self::String(s) if matches!(s.as_str(), "true" | "false" | "null" | "") => {
+                format!("{s:?}")
+            }
+            Self::String(s) => s.escape_debug().to_string(),
+            Self::Array(_) => "<array>".into(),
+            Self::Object(_) => "<object>".into(),
+        }
+    }
+
+    pub(super) fn has_type(&self, name: &str) -> bool {
+        self.get("type").and_then(Self::as_str) == Some(name)
+    }
+
     /// **Unstable**: accessor for the internal JSON parser; subject to removal.
     pub fn as_str(&self) -> Option<&str> {
         match self {

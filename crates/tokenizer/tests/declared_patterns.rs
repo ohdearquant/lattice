@@ -4,7 +4,10 @@
 //! `normalizer` and `pre_tokenizer` of its `tokenizer.json`, the repository commit the file was read
 //! at and its SHA-256. The `precompiled_charsmap` strings are left out.
 
-use lattice_tokenizer::{GemmaBpeTokenizer, Tokenizer, tokenizer_from_json_str};
+use lattice_tokenizer::{
+    GemmaBpeTokenizer, SentencePieceTokenizer, Tokenizer, WordPieceTokenizer,
+    tokenizer_from_json_str,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -57,7 +60,7 @@ fn small_file(kind: &str, normalizer: Value, pre_tokenizer: Value) -> String {
                 "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "[MASK]": 4, "a": 5}}),
             json!({"type": "WordPiece", "prefix": "##", "cleanup": true}),
         ),
-        "Unigram" => (
+        "Unigram" | "SentencePieceUnigram" => (
             json!({"type": kind, "unk_id": 0, "byte_fallback": false,
                 "vocab": [["<unk>", 0.0], ["\u{2581}", -3.0], ["A", -3.0]]}),
             json!({"type": "Metaspace", "replacement": "\u{2581}", "add_prefix_space": true}),
@@ -91,6 +94,99 @@ fn every_listed_embedding_model_loads_without_declared_patterns() {
         let id = text(&row, "id");
         let file = small_file(text(&row, "kind"), normalizer, row["pre_tokenizer"].clone());
         load(id, &file).unwrap_or_else(|error| panic!("{id}: {error}"));
+    }
+}
+
+fn sequence(steps: Value) -> Value {
+    json!({"type": "Sequence", "pretokenizers": steps})
+}
+
+fn split() -> Value {
+    json!({"type":"Split", "pattern":{"Regex":"."}, "behavior":"Isolated", "invert":false})
+}
+
+fn refused_step(kind: &str, step: Value, name: &str) {
+    let file = small_file(kind, Value::Null, step);
+    let Err(error) = load("other", &file) else {
+        panic!("{kind} ignored {name}");
+    };
+    assert!(
+        error.contains("pre_tokenizer") && error.contains(name),
+        "{error}"
+    );
+    let direct = match kind {
+        "WordPiece" => WordPieceTokenizer::from_tokenizer_json_str(&file).map(|_| ()),
+        _ => SentencePieceTokenizer::from_tokenizer_json_str(&file).map(|_| ()),
+    };
+    assert_eq!(direct.unwrap_err().to_string(), error);
+}
+
+fn undeclared_step(kind: &str) {
+    let file = small_file(kind, Value::Null, Value::Null);
+    load("other", &file).unwrap();
+    let mut root: Value = serde_json::from_str(&file).unwrap();
+    let removed = root.as_object_mut().unwrap().remove("pre_tokenizer");
+    assert_eq!(removed, Some(Value::Null));
+    load("other", &root.to_string()).unwrap();
+}
+
+#[test]
+fn wordpiece_refuses_a_different_pre_tokenizer() {
+    undeclared_step("WordPiece");
+    refused_step("WordPiece", json!({"type":"Whitespace"}), "Whitespace");
+    refused_step("WordPiece", split(), "Split");
+    refused_step(
+        "WordPiece",
+        sequence(json!([{"type":"Whitespace"}, split()])),
+        "Sequence[Whitespace, Split]",
+    );
+    refused_step("WordPiece", json!({}), "<untyped>");
+}
+
+#[test]
+fn unigram_refuses_an_unknown_step_even_inside_a_sequence() {
+    let space = json!({"type":"WhitespaceSplit"});
+    let meta =
+        json!({"type":"Metaspace","replacement":"\u{2581}","prepend_scheme":"always","split":true});
+    for kind in ["Unigram", "SentencePieceUnigram"] {
+        undeclared_step(kind);
+        load("other", &small_file(kind, Value::Null, meta.clone())).unwrap();
+        refused_step(kind, split(), "Split");
+        refused_step(kind, json!({"type":"Whitespace"}), "Whitespace");
+        refused_step(
+            kind,
+            sequence(json!([space, meta, split()])),
+            "Sequence[WhitespaceSplit, Metaspace, Split]",
+        );
+        refused_step(
+            kind,
+            sequence(json!([meta, space])),
+            "Sequence[Metaspace, WhitespaceSplit]",
+        );
+        refused_step(kind, sequence(json!([meta, {"type":"Digits"}])), "Digits");
+        refused_step(kind, sequence(json!([])), "Sequence");
+        refused_step(kind, sequence(json!("invalid")), "Sequence");
+    }
+}
+
+#[test]
+fn unigram_refuses_other_metaspace_settings() {
+    for (key, value, display) in [
+        ("replacement", json!("_"), "_"),
+        ("add_prefix_space", json!(false), "false"),
+        ("prepend_scheme", json!("first"), "first"),
+        ("split", json!(false), "false"),
+        ("split", json!("true"), r#""true""#),
+        ("split", Value::Null, "null"),
+    ] {
+        let meta = json!({"type":"Metaspace", (key):value});
+        let reason = format!("Metaspace{{{key}:{display}}}");
+        refused_step("Unigram", meta.clone(), &reason);
+        refused_step(
+            "Unigram",
+            sequence(json!([{"type":"WhitespaceSplit"}, meta])),
+            &reason,
+        );
     }
 }
 

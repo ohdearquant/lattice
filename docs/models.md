@@ -135,8 +135,11 @@ Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
   models above use. For any other, turn on the `declared-patterns` feature of `lattice-embed`, which
   adds the `regex` crate. Without it the file is refused at load, with an error that names the feature.
   `lattice-inference`, `lattice-serve` and the `lattice` command have it on. `lattice-embed` in the
-  same build then runs such a file too, because they share one `lattice-tokenizer`. A `Split` declared by a WordPiece or Unigram file is not
-  run and gives no error, with or without the feature.
+  same build then runs such a file too, because they share one `lattice-tokenizer`.
+- **WordPiece and Unigram.** A missing or null `pre_tokenizer` is allowed. WordPiece accepts
+  `BertPreTokenizer`. Unigram accepts `Metaspace` alone or after `WhitespaceSplit`. Both loaders
+  reject other steps, including `Split`, even with `declared-patterns` enabled. See the
+  [supported settings](../crates/tokenizer/README.md#pre-tokenizers).
 - `TextEmbedding3Small` is a placeholder for a remote model. The native service refuses it.
 
 `lattice-encoder` runs multilingual-e5-small on the CPU with only the standard library. It reads a

@@ -291,6 +291,11 @@ impl WordPieceTokenizer {
     }
 
     pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        crate::common::check_pretokenizer(root, |pt| {
+            pt.has_type("BertPreTokenizer")
+                .then_some(())
+                .ok_or_else(|| crate::common::describe_pretokenizer(pt))
+        })?;
         let vocab =
             json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())

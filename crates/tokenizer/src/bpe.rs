@@ -1661,7 +1661,7 @@ fn validate_bpe_pretokenizer(root: &JsonValue) -> Result<(), InferenceError> {
          configuration ({}); refusing to silently fall back to the GPT-2 \
          regex default, which could split text the declared pre_tokenizer \
          would not",
-        describe_pretokenizer(pt)
+        crate::common::describe_pretokenizer(pt)
     )))
 }
 
@@ -1724,35 +1724,6 @@ fn is_supported_bpe_pretokenizer(pt: &JsonValue) -> bool {
             }),
         _ => false,
     }
-}
-
-fn describe_pretokenizer(pt: &JsonValue) -> String {
-    let pt_type = pt
-        .get("type")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("<untyped>");
-    if pt_type == "ByteLevel" {
-        let use_regex = pt
-            .get("use_regex")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
-        return format!("ByteLevel{{use_regex:{use_regex}}}");
-    }
-    if pt_type == "Sequence" {
-        let children = pt
-            .get("pretokenizers")
-            .and_then(JsonValue::as_array)
-            .map(|children| {
-                children
-                    .iter()
-                    .map(describe_pretokenizer)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        return format!("Sequence[{children}]");
-    }
-    pt_type.to_string()
 }
 
 fn gpt4_regex_pretokenize(text: &str) -> Vec<String> {
