@@ -943,3 +943,54 @@ fn measurement() {
 "#;
     assert_guard_fixture_rejected(source, "a match-derived guard binding");
 }
+
+#[test]
+fn shared_module_capture_retains_the_combined_cfg() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("lib.rs");
+    let leaf = "fn leaf() {}\n";
+    std::fs::write(
+        &root,
+        r#"
+#[cfg(all(group, side))] #[path = "shared.rs"] mod left;
+#[cfg(all(group, not(side)))] #[path = "shared.rs"] mod right;
+#[cfg(any())] mod disabled;
+"#,
+    )
+    .unwrap();
+    std::fs::write(base.join("shared.rs"), "mod child;\n").unwrap();
+    std::fs::write(base.join("child.rs"), leaf).unwrap();
+
+    let seen = std::cell::Cell::new(0);
+    let modules = Walk::Target(false)
+        .scan(&base, &root, |context, text, syntax| {
+            seen.set(seen.get() + 1);
+            if context == "child.rs" {
+                assert_eq!(text, leaf);
+                assert_eq!(syntax.items.len(), 1);
+            }
+            context
+        })
+        .unwrap();
+    assert_eq!(seen.get(), 3);
+    assert_eq!(
+        modules.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(),
+        ["child.rs", "lib.rs", "shared.rs"]
+    );
+    let parsed = parsed_module_closure(&base, &root, false).unwrap();
+    assert_eq!(parsed.len(), modules.len());
+    for (m, p) in modules.iter().zip(&parsed) {
+        assert_eq!(m.value, p.relative);
+        assert_eq!(p.parsed.context, p.relative);
+        assert_eq!(p.parsed.source, std::fs::read_to_string(&m.path).unwrap());
+        let expected = if m.value == "lib.rs" {
+            CfgFormula::True
+        } else {
+            CfgFormula::Atom("group".into())
+        };
+        for cfg in [&p.parsed.external_cfg, &m.external_cfg] {
+            assert!(expected.implies(cfg).unwrap() && cfg.implies(&expected).unwrap());
+        }
+    }
+}

@@ -1186,23 +1186,17 @@ fn parsed_module_closure(
     root: &Path,
     test_cfg: bool,
 ) -> Result<Vec<ParsedModuleSource>, String> {
-    module_source_closure(manifest_dir, root, test_cfg)?
+    let modules = Walk::Target(test_cfg).scan(manifest_dir, root, |context, source, syntax| {
+        StructuredSource::from_syntax(context, source, syntax, test_cfg)
+    })?;
+    modules
         .into_iter()
         .map(|module| {
-            let source = std::fs::read_to_string(&module.path).map_err(|reason| {
-                format!("could not read module {}: {reason}", module.path.display())
-            })?;
-            let relative = module
-                .path
-                .strip_prefix(manifest_dir)
-                .unwrap_or(&module.path)
-                .to_string_lossy()
-                .into_owned();
-            let parsed =
-                StructuredSource::parse_module_source(manifest_dir, &module, &source, test_cfg)?;
+            let mut parsed = module.value?;
+            parsed.external_cfg = module.external_cfg;
             Ok(ParsedModuleSource {
                 package: ".".into(),
-                relative,
+                relative: parsed.context.clone(),
                 parsed,
             })
         })
@@ -1230,12 +1224,21 @@ impl StructuredSource {
         let syntax = syn::parse_file(source).map_err(|reason| {
             format!("{context}: Rust syntax could not be classified: {reason}")
         })?;
-        let tokens = rust_tokens(source).map_err(|reason| format!("{context}: {reason}"))?;
+        Self::from_syntax(context.into(), source.into(), &syntax, test_cfg)
+    }
+
+    fn from_syntax(
+        context: String,
+        source: String,
+        syntax: &syn::File,
+        test_cfg: bool,
+    ) -> Result<Self, String> {
+        let tokens = rust_tokens(&source).map_err(|reason| format!("{context}: {reason}"))?;
         let (pairs, parents) =
             delimiter_structure(&tokens).map_err(|reason| format!("{context}: {reason}"))?;
         let mut parsed = Self {
-            context: context.to_string(),
-            source: source.to_string(),
+            context,
+            source,
             tokens,
             pairs,
             parents,
@@ -1248,14 +1251,14 @@ impl StructuredSource {
             external_cfg: CfgFormula::True,
             unclassifiable_test_scope: None,
         };
-        parsed.macro_ranges = parsed.find_macro_ranges(&syntax)?;
-        parsed.functions = parsed.find_functions(&syntax)?;
-        parsed.function_paths = parsed.find_function_paths(&syntax)?;
-        parsed.scopes = parsed.find_scopes(&syntax)?;
+        parsed.macro_ranges = parsed.find_macro_ranges(syntax)?;
+        parsed.functions = parsed.find_functions(syntax)?;
+        parsed.function_paths = parsed.find_function_paths(syntax)?;
+        parsed.scopes = parsed.find_scopes(syntax)?;
         parsed.file_attributes = parsed.inner_attributes_at(0).0;
-        parsed.unclassifiable_test_scope = unclassifiable_include(&syntax, test_cfg);
+        parsed.unclassifiable_test_scope = unclassifiable_include(syntax, test_cfg);
         if test_cfg && parsed.unclassifiable_test_scope.is_none() {
-            parsed.unclassifiable_test_scope = unclassifiable_item_macro(&syntax);
+            parsed.unclassifiable_test_scope = unclassifiable_item_macro(syntax);
         }
         Ok(parsed)
     }
@@ -2021,23 +2024,6 @@ impl StructuredSource {
             functions.push(function);
         }
         Ok(functions)
-    }
-
-    fn parse_module_source(
-        manifest_dir: &Path,
-        module: &ModuleSource,
-        source: &str,
-        test_cfg: bool,
-    ) -> Result<Self, String> {
-        let relative = module
-            .path
-            .strip_prefix(manifest_dir)
-            .unwrap_or(&module.path)
-            .to_string_lossy()
-            .into_owned();
-        let mut parsed = Self::parse(&relative, source, test_cfg)?;
-        parsed.external_cfg = module.external_cfg.clone();
-        Ok(parsed)
     }
 }
 
