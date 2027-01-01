@@ -9,10 +9,11 @@
 
 ## Context
 
-This record serves one requirement of the project. Before another model family is added, one shared forward pipeline
-serves both Qwen and Gemma 4, so that adding a later model is safe. `inference/model` is put in order as well: the
-Gemma 4 material gets a folder of its own, files with odd names are renamed and reorganized, and the files that are far
-too long are split. Qwen3.8 waits until this is done.
+This record serves one requirement of the project. Before another model family is added, the present code is optimized
+and refactored in one full pass. The shared forward pipeline comes first: the same pipeline serves both Qwen and
+Gemma 4, so that adding a later model is safe. Then `inference/model` is put in order: the Gemma 4 material gets a
+folder of its own, files with odd names are renamed and reorganized, and the files that are far too long are refactored.
+Qwen3.8 waits until this pass is done.
 
 ### Requirement-to-decision mapping
 
