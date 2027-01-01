@@ -841,37 +841,29 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
                 "add x9, x9, #128",
                 "add x10, x10, #128",
                 "add x11, x11, #128",
-                ".inst 0x056463ec", // zip1 z12.h, z31.h, z4.h
-                ".inst 0x056663ed", // zip1 z13.h, z31.h, z6.h
-                ".inst 0x056863ee", // zip1 z14.h, z31.h, z8.h
-                ".inst 0x056a63ef", // zip1 z15.h, z31.h, z10.h
-                ".inst 0x056467f0", // zip2 z16.h, z31.h, z4.h
-                ".inst 0x056667f1", // zip2 z17.h, z31.h, z6.h
-                ".inst 0x056867f2", // zip2 z18.h, z31.h, z8.h
-                ".inst 0x056a67f3", // zip2 z19.h, z31.h, z10.h
+                ".inst 0xc164d3ec", // zip {z12.h-z13.h}, z31.h, z4.h
+                ".inst 0xc166d3ee", // zip {z14.h-z15.h}, z31.h, z6.h
+                ".inst 0xc168d3f0", // zip {z16.h-z17.h}, z31.h, z8.h
+                ".inst 0xc16ad3f2", // zip {z18.h-z19.h}, z31.h, z10.h
                 ".inst 0x808c0000", // fmopa za0.s, p0/m, p0/m, z0.s, z12.s
-                ".inst 0x808d0001", // fmopa za1.s, p0/m, p0/m, z0.s, z13.s
-                ".inst 0x808e0002", // fmopa za2.s, p0/m, p0/m, z0.s, z14.s
-                ".inst 0x808f0003", // fmopa za3.s, p0/m, p0/m, z0.s, z15.s
-                ".inst 0x056563f4", // zip1 z20.h, z31.h, z5.h
-                ".inst 0x056763f5", // zip1 z21.h, z31.h, z7.h
-                ".inst 0x056963f6", // zip1 z22.h, z31.h, z9.h
-                ".inst 0x056b63f7", // zip1 z23.h, z31.h, z11.h
-                ".inst 0x80900020", // fmopa za0.s, p0/m, p0/m, z1.s, z16.s
-                ".inst 0x80910021", // fmopa za1.s, p0/m, p0/m, z1.s, z17.s
-                ".inst 0x80920022", // fmopa za2.s, p0/m, p0/m, z1.s, z18.s
+                ".inst 0x808e0001", // fmopa za1.s, p0/m, p0/m, z0.s, z14.s
+                ".inst 0x80900002", // fmopa za2.s, p0/m, p0/m, z0.s, z16.s
+                ".inst 0x80920003", // fmopa za3.s, p0/m, p0/m, z0.s, z18.s
+                ".inst 0xc165d3f4", // zip {z20.h-z21.h}, z31.h, z5.h
+                ".inst 0xc167d3f6", // zip {z22.h-z23.h}, z31.h, z7.h
+                ".inst 0xc169d3f8", // zip {z24.h-z25.h}, z31.h, z9.h
+                ".inst 0xc16bd3fa", // zip {z26.h-z27.h}, z31.h, z11.h
+                ".inst 0x808d0020", // fmopa za0.s, p0/m, p0/m, z1.s, z13.s
+                ".inst 0x808f0021", // fmopa za1.s, p0/m, p0/m, z1.s, z15.s
+                ".inst 0x80910022", // fmopa za2.s, p0/m, p0/m, z1.s, z17.s
                 ".inst 0x80930023", // fmopa za3.s, p0/m, p0/m, z1.s, z19.s
-                ".inst 0x056567f8", // zip2 z24.h, z31.h, z5.h
-                ".inst 0x056767f9", // zip2 z25.h, z31.h, z7.h
-                ".inst 0x056967fa", // zip2 z26.h, z31.h, z9.h
-                ".inst 0x056b67fb", // zip2 z27.h, z31.h, z11.h
                 ".inst 0x80940040", // fmopa za0.s, p0/m, p0/m, z2.s, z20.s
-                ".inst 0x80950041", // fmopa za1.s, p0/m, p0/m, z2.s, z21.s
-                ".inst 0x80960042", // fmopa za2.s, p0/m, p0/m, z2.s, z22.s
-                ".inst 0x80970043", // fmopa za3.s, p0/m, p0/m, z2.s, z23.s
-                ".inst 0x80980060", // fmopa za0.s, p0/m, p0/m, z3.s, z24.s
-                ".inst 0x80990061", // fmopa za1.s, p0/m, p0/m, z3.s, z25.s
-                ".inst 0x809a0062", // fmopa za2.s, p0/m, p0/m, z3.s, z26.s
+                ".inst 0x80960041", // fmopa za1.s, p0/m, p0/m, z2.s, z22.s
+                ".inst 0x80980042", // fmopa za2.s, p0/m, p0/m, z2.s, z24.s
+                ".inst 0x809a0043", // fmopa za3.s, p0/m, p0/m, z2.s, z26.s
+                ".inst 0x80950060", // fmopa za0.s, p0/m, p0/m, z3.s, z21.s
+                ".inst 0x80970061", // fmopa za1.s, p0/m, p0/m, z3.s, z23.s
+                ".inst 0x80990062", // fmopa za2.s, p0/m, p0/m, z3.s, z25.s
                 ".inst 0x809b0063", // fmopa za3.s, p0/m, p0/m, z3.s, z27.s
                 "subs x13, x13, #4",
                 "b.ne 3b",
