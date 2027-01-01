@@ -451,7 +451,8 @@ fn load_weights<T: TensorSource + ?Sized>(
     })
 }
 
-struct SuccessCache<T> {
+/// A value that is made at its first use. A failure is not kept: the next call tries again.
+pub(crate) struct SuccessCache<T> {
     value: Mutex<Option<Arc<T>>>,
 }
 
@@ -464,12 +465,12 @@ impl<T> Default for SuccessCache<T> {
 }
 
 impl<T> SuccessCache<T> {
-    fn get_or_try_init(
+    pub(crate) fn get_or_try_init(
         &self,
         initialize: impl FnOnce() -> Result<T, InferenceError>,
     ) -> Result<Arc<T>, InferenceError> {
         let mut value = self.value.lock().map_err(|_| {
-            InferenceError::Inference("EmbeddingGemma 2 vision weight cache lock poisoned".into())
+            InferenceError::Inference("EmbeddingGemma 2 weight cache lock poisoned".into())
         })?;
         if let Some(loaded) = value.as_ref() {
             return Ok(Arc::clone(loaded));
@@ -537,7 +538,6 @@ impl LazyVision {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn unavailable() -> Self {
         Self {
             checkpoint: None,

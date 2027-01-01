@@ -1609,14 +1609,14 @@ name = "lattice-encoder"
 version = "0.24.0"
 
 [[package]]
-name = "lattice-encoder-embeddinggemma2"
+name = "lattice-encoder-e5-small"
 version = "0.24.0"
 dependencies = [
  "lattice-encoder",
 ]
 
 [[package]]
-name = "lattice-encoder-e5-small"
+name = "lattice-encoder-embeddinggemma2"
 version = "0.24.0"
 dependencies = [
  "lattice-encoder",

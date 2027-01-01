@@ -4,14 +4,17 @@
 // constructor signatures take many scalar dimensions, and index loops address several arrays.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+mod checkpoint;
 pub mod config;
 pub mod encoder;
 pub mod family;
 pub mod image;
 pub mod metal;
 pub mod model;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod storage;
 mod vision;
+mod words;
 
 #[doc(inline)]
 pub use encoder::EmbeddingGemma2Encoder;

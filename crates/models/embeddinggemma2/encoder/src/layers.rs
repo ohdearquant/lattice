@@ -28,10 +28,11 @@ use tests::probes::direct;
 pub(crate) const W: usize = 512;
 pub(crate) const F: usize = 2048;
 const H: usize = 4;
-const OUT: usize = 768;
+pub(crate) const OUT: usize = 768;
 pub(crate) const LAYERS: usize = 24;
 const GROUP: usize = 4 * PANEL;
 const TILE: usize = 128;
+/// The longest text of the strict encoder, and the rows of the position tables that are kept.
 pub(crate) const MAX_TOKENS: usize = 2048;
 pub(crate) const MATRICES: usize = 136_708_096;
 pub(crate) const GAINS: usize = 76_824;
@@ -39,7 +40,6 @@ pub(crate) const GAINS: usize = 76_824;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
     Shape,
-    Length(usize),
     Number,
     Stopped,
 }
@@ -78,28 +78,45 @@ impl Tower {
         Ok(Self {
             matrices,
             gains: gains.iter().copied().map(widen).collect(),
-            positions: Positions::new(),
+            positions: Positions::new(MAX_TOKENS),
         })
     }
 
+    /// The sums of the first `columns` output columns, which is [`W`] or [`OUT`].
     pub(crate) fn sum(
+        &self,
+        scaled: &[f32],
+        columns: usize,
+        work: &mut Workspace,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<f32>, Error> {
+        valid_rows(scaled)?;
+        self.encode(scaled, columns, work, stop, None)
+    }
+
+    /// Every output row, `[rows, OUT]`.
+    pub(crate) fn states(
         &self,
         scaled: &[f32],
         work: &mut Workspace,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<f32>, Error> {
-        valid_rows(scaled)?;
-        self.encode(scaled, work, stop, None)
+        let m = valid_rows(scaled)?;
+        self.encode(scaled, OUT, work, stop, None)?;
+        Ok(work.first[..m * OUT].to_vec())
     }
 
+    // Leaves the output rows at the start of `work.first`.
     fn encode<'a>(
         &'a self,
         scaled: &[f32],
+        columns: usize,
         work: &mut Workspace,
         stop: &mut dyn FnMut() -> bool,
         team: Option<&team::Team<'a, '_>>,
     ) -> Result<Vec<f32>, Error> {
-        let mut sum = vec![0.; W];
+        debug_assert!(columns == W || columns == OUT);
+        let mut sum = vec![0.; columns];
         dispatch(Encode::Sum {
             tower: self,
             scaled,
@@ -117,8 +134,8 @@ fn valid_rows(scaled: &[f32]) -> Result<usize, Error> {
         return Err(Error::Shape);
     }
     let m = scaled.len() / W;
-    if !(2..=MAX_TOKENS).contains(&m) {
-        return Err(Error::Length(m));
+    if m == 0 {
+        return Err(Error::Shape);
     }
     require(finite(scaled))?;
     Ok(m)
@@ -322,6 +339,13 @@ impl Pass for Encode<'_, '_, '_> {
             panel: (space(&mut work.panel, F * GROUP), hardware),
             team,
         };
+        let longer;
+        let positions = if m <= tower.positions.rows() {
+            &tower.positions
+        } else {
+            longer = Positions::new(m);
+            &longer
+        };
         let mut gains = tower.gains.as_slice();
         let ple_norm = take(&mut gains, W);
         for layer in 0..LAYERS {
@@ -341,8 +365,8 @@ impl Pass for Encode<'_, '_, '_> {
             require(rms::<L>(query, take(&mut gains, d)))?;
             require(rms::<L>(key, take(&mut gains, d)))?;
             require(rms::<L>(value, &[1.; W][..d]))?;
-            tower.positions.turn(query, width, d);
-            tower.positions.turn(key, W, d);
+            positions.turn(query, width, d);
+            positions.turn(key, W, d);
             let (kv, tail) = shared.split_at_mut(need.kv);
             let (scores, room) = tail.split_at_mut(need.scores);
             Heads {
@@ -381,12 +405,13 @@ impl Pass for Encode<'_, '_, '_> {
             }
         }
         require(rms::<L>(h, take(&mut gains, W)))?;
-        // The other 256 output columns have no path to the first 512 means.
-        let (x, room) = shared.split_at_mut(n);
-        w.project::<L>(h, x, room)?;
-        debug_assert_eq!(w.weights.len(), (OUT - W) * W);
+        // The last 256 output columns have no path to the first 512 means.
+        let columns = sum.len();
+        let states = &mut first[..m * columns];
+        w.project::<L>(h, states, shared)?;
+        debug_assert_eq!(w.weights.len(), (OUT - columns) * W);
         debug_assert!(gains.is_empty());
-        for row in x.chunks_exact(W) {
+        for row in states.chunks_exact(columns) {
             for (s, v) in sum.iter_mut().zip(row) {
                 *s += v;
             }

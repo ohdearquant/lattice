@@ -199,6 +199,67 @@ fn real_file_checks_roles_count_mean_and_retry() {
     }
 }
 
+#[test]
+#[ignore = "requires the published checkpoint and the converted file with its SHA-256"]
+fn the_published_checkpoint_gives_the_bits_of_the_converted_file() {
+    use lattice_model_embeddinggemma2::model::{
+        EmbeddingGemma2Model, EmbeddingGemma2Part, EmbeddingGemma2Task,
+    };
+
+    let converted = open();
+    let directory = std::env::var_os("EG2_MODEL_DIR").unwrap();
+    let model = EmbeddingGemma2Model::from_model_dir(directory.as_ref()).unwrap();
+    let long = "The release moved to next week, so the dinner on Friday stays. ".repeat(60);
+    let texts = [
+        "team dinner Friday",
+        "What did Anna say about moving the release to next week?",
+        "换行\n和标记<eos> 🐈",
+        "fn main() { println!(\"{}\", 6 * 7); }",
+        &long,
+    ];
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for (role, task) in [
+        (Role::Query, EmbeddingGemma2Task::Query),
+        (Role::Passage, EmbeddingGemma2Task::Document),
+    ] {
+        let vectors = converted.embed(role, &texts, || false).unwrap();
+        let means = converted.means(role, &texts, || false).unwrap();
+        let mut batch = Vec::new();
+        for (i, text) in texts.iter().enumerate() {
+            let text = task.format(text);
+            let ids = model.tokenize(&text).unwrap();
+            assert_eq!(ids, converted.tokenize(role, texts[i]).unwrap());
+            let all = model
+                .encode_parts_at_widths(
+                    &[EmbeddingGemma2Part::Text(text)],
+                    &[512, 768],
+                    &mut || false,
+                )
+                .unwrap();
+            let want = bits(&vectors.rows[i].vector);
+            assert_eq!(bits(&all.embeddings[0]), want);
+            assert_eq!(
+                bits(&all.pre_normalization[..512]),
+                bits(&means.rows[i].values)
+            );
+            assert_eq!(bits(&model.encode_ids(&ids, Some(512)).unwrap()), want);
+            assert_eq!(
+                bits(&model.encode_ids(&ids, None).unwrap()),
+                bits(&all.embeddings[1])
+            );
+            batch.push(ids);
+        }
+        for (row, want) in model
+            .encode_ids_batch(&batch, 512)
+            .unwrap()
+            .iter()
+            .zip(&vectors.rows)
+        {
+            assert_eq!(bits(row), bits(&want.vector));
+        }
+    }
+}
+
 struct Loan {
     width: usize,
     refuse: bool,

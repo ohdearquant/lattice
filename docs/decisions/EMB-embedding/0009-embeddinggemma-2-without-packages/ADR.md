@@ -36,8 +36,9 @@ MB for pictures and sound.
 A text of 12 pieces takes 1.65 billion products, 6.5 times as many as multilingual-e5-small. It also reads every matrix
 once, so a short question waits for the memory about as long as for the arithmetic.
 
-`lattice-model-embeddinggemma2` runs the model today, with the packages of the library crates. It keeps the matrices in
-32 bits and also runs pictures.
+`lattice-model-embeddinggemma2` runs the model with the packages of the library crates and also runs pictures. Up to
+version 0.24 it had layers of its own on the processor, with the matrices in 32 bits. Since version 0.25 it runs the layers
+of this crate (D8).
 
 ## Assumptions
 
@@ -201,6 +202,9 @@ token of 16 bytes and a limit of 93 × 2,046 bytes. It is ignored by default bec
 In 20 of the 24 layers a piece looks at no more than 512 pieces on each side. That window is part of the model and no
 limit of the caller.
 
+The layers of D8, without a tokenizer, take any number of rows. `lattice-model-embeddinggemma2` keeps the 8,192 of the
+model card as its default with them.
+
 The model card allows 8,192. The products of the four other layers grow with the square of the length, so a text that
 long takes far more than four times as long as one of 2,048 pieces, and it gives one vector for some ten pages.
 
@@ -213,17 +217,25 @@ pieces were left out, a text of 190,278 bytes or fewer is refused for its byte l
 a longer one reaches tokenization, a length error omits its byte length or piece count as applicable, or a converted file
 holds a spelling longer than 93 bytes.
 
-### D8: Only the strict entry point
+### D8: One entry point for text, and the layers for a program with its own rows
 
-multilingual-e5-small has two entry points, because the older one cuts long texts. This crate has the strict one alone:
+multilingual-e5-small has two entry points, because the older one cuts long texts. This crate has the strict one alone for text:
 a pin for the file, a role for each text, an error in place of a vector that is not right, and a check whether to stop
 before each layer. The words before a text are the ones the model card gives for a search, with `title: none` for a
 passage. That is how appendix 01 was measured.
 
-Comes from: a choice of this record, so that no second way exists that cuts. The words before a text are those of the
-model card.
+The layers alone are public as `TextLayers`. They take input rows, read the tensors of the published checkpoint through the
+caller and give the sum of the output rows in up to 768 columns, or the rows themselves.
+`lattice-model-embeddinggemma2` uses them for every text and for the rows of a picture, so the model has one way through its
+layers on the processor, with one set of bits and one copy of the weights. Rows are no text. The pin, the role and the
+limits of a text are then the work of the caller.
 
-Violated when: a text is encoded without a role, or a request to stop waits for more than one layer.
+Comes from: one entry for text is a choice of this record, so that no second way exists that cuts. The words before a text
+are those of the model card. The layers are public because the limit on the memory in D5 is meant for the library too, and
+a second copy of the layers with its own weights would miss it.
+
+Violated when: a text is encoded by this crate without a role, a request to stop waits for more than one layer, or the two
+crates give different bits for the same pieces on one backend.
 
 ### D9: The README names the license, and a comparison is made
 
@@ -266,6 +278,8 @@ Violated when: the README does not name both.
 - D3 appendix 02
 - D6 appendix 01
 - D7 test `crates/encoder/src/strict.rs::only_the_start_of_a_long_passage_is_read_where_the_caller_asks`
+- D8 test
+  `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::the_published_checkpoint_gives_the_bits_of_the_converted_file`
 - D7 test
   `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::byte_budget_covers_literal_space_markers_and_added_tokens`
 

@@ -1,10 +1,16 @@
 //! Tests for the EmbeddingGemma 2 text encoder.
 //!
-//! Every numeric test compares the model with a plain f64 implementation written in this
-//! file from the reference model's definition. The reference helpers below call nothing from
-//! the code under test: no shared kernels, no shared rope or mask logic.
+//! The checkpoints here are far smaller than the published one, whose shape is built into the
+//! CPU text encoder. A plain f64 implementation, written in this file from the reference model's
+//! definition, runs their text layers, so these tests check what surrounds the layers: loading,
+//! word and image rows, pooling, widths, batches and cancellation. The Metal tests compare the
+//! GPU layers with the same f64 implementation. The CPU layers have their own tests in
+//! `lattice-encoder-embeddinggemma2`.
 
 use super::*;
+use crate::checkpoint::{detect_prefix, load_bf16_tensor};
+use crate::config::EmbeddingGemma2LayerKind;
+use lattice_weights::half_bits::bf16_bits_to_f32;
 use std::collections::HashMap;
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -236,18 +242,66 @@ fn tiny_cfg() -> EmbeddingGemma2Config {
     EmbeddingGemma2Config::from_config_json_str(TINY_CONFIG).expect("tiny config parses")
 }
 
-struct Fixture {
+/// The text layers in f64, with the tensors of one checkpoint by their name without a prefix.
+pub(super) struct Reference {
     cfg: EmbeddingGemma2Config,
     tensors: HashMap<String, Vec<f32>>,
-    model: EmbeddingGemma2Model,
 }
 
-impl Fixture {
+impl Reference {
+    pub(super) fn load(
+        file: &mut SafetensorsFile,
+        cfg: &EmbeddingGemma2Config,
+    ) -> Result<Self, InferenceError> {
+        let prefix = detect_prefix(file, cfg)?;
+        let tensors = synth_tensors(cfg, "", 0)
+            .into_iter()
+            .map(|(name, shape, _)| {
+                let bits = load_bf16_tensor(file, &format!("{prefix}{name}"), &shape)?;
+                Ok((name, bits.into_iter().map(bf16_bits_to_f32).collect()))
+            })
+            .collect::<Result<_, InferenceError>>()?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            tensors,
+        })
+    }
+
     fn w(&self, name: &str) -> &[f32] {
-        let key = format!("{PREFIX}{name}");
         self.tensors
-            .get(&key)
-            .unwrap_or_else(|| panic!("fixture has no tensor {key}"))
+            .get(name)
+            .unwrap_or_else(|| panic!("fixture has no tensor {name}"))
+    }
+
+    pub(super) fn states(&self, rows: &[f32], stop: &mut dyn FnMut() -> bool) -> Option<Vec<f32>> {
+        let states = ref_states_of_rows(self, to64(rows), stop)?;
+        Some(states.into_iter().map(|v| v as f32).collect())
+    }
+
+    pub(super) fn sums(
+        &self,
+        rows: &[f32],
+        width: usize,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<f32>> {
+        let mut sums = row_sums(&self.states(rows, stop)?, self.cfg.embedding_dim);
+        sums.truncate(width);
+        Some(sums)
+    }
+}
+
+struct Fixture {
+    reference: Reference,
+    model: EmbeddingGemma2Model,
+    /// Metal builds read the CPU text layers from here on first use.
+    _directory: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Reference;
+
+    fn deref(&self) -> &Reference {
+        &self.reference
     }
 }
 
@@ -257,49 +311,31 @@ fn fixture() -> Fixture {
     fixture_from(cfg, list)
 }
 
-/// A fixture whose per-layer signal is tiny, so the RMSNorm epsilon is comparable to the mean
-/// square it normalizes. Away from that regime a norm cancels any constant factor in front of it,
-/// so the `hidden^-0.5` factor of the per-layer projection cannot show up in the output.
-fn fixture_with_small_per_layer_signal() -> Fixture {
-    let cfg = tiny_cfg();
-    let mut list = synth_tensors(&cfg, PREFIX, 7);
-    for (name, _, values) in &mut list {
-        let factor = if name.ends_with("ple.per_layer_model_projection.weight") {
-            SMALL_PLE_PROJECTION
-        } else if name.ends_with("ple_block.per_layer_projection.weight") {
-            SMALL_PLE_BLOCK_PROJECTION
-        } else {
-            continue;
-        };
-        for v in values.iter_mut() {
-            *v = bf16(*v * factor);
-        }
+fn fixture_from(cfg: EmbeddingGemma2Config, list: Vec<NamedTensor>) -> Fixture {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("model.safetensors");
+    std::fs::write(&path, safetensors_bytes(&list, &[])).expect("writes");
+    let model = model_from_path(&path, &cfg).expect("synthetic checkpoint loads");
+    let tensors = list
+        .into_iter()
+        .map(|(name, _, values)| (name[PREFIX.len()..].to_string(), values))
+        .collect();
+    Fixture {
+        reference: Reference { cfg, tensors },
+        model,
+        _directory: directory,
     }
-    fixture_from(cfg, list)
 }
 
-const SMALL_PLE_PROJECTION: f32 = 2.6e-4;
-const SMALL_PLE_BLOCK_PROJECTION: f32 = 3e-3;
-
-fn fixture_from(cfg: EmbeddingGemma2Config, list: Vec<NamedTensor>) -> Fixture {
-    let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[]))
-        .expect("synthetic checkpoint is valid safetensors");
-    let weights = load_weights(&mut file, &cfg).expect("synthetic checkpoint loads");
-    let tensors = list.into_iter().map(|(n, _, v)| (n, v)).collect();
-    Fixture {
-        cfg: cfg.clone(),
-        tensors,
-        model: EmbeddingGemma2Model {
-            cfg,
-            weights,
-            tokenizer: None,
-            max_tokens: Some(EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS),
-            vision: LazyVision::unavailable(),
-            image_parts: None,
-            load_report: None,
-            normalization: Normalization::L2,
-        },
-    }
+/// A model over the text tower of a checkpoint file, loaded as
+/// [`EmbeddingGemma2Model::from_model_dir`] does.
+fn model_from_path(
+    path: &Path,
+    cfg: &EmbeddingGemma2Config,
+) -> Result<EmbeddingGemma2Model, InferenceError> {
+    let checkpoint = Arc::new(Checkpoint::open(path)?);
+    let mut file = checkpoint.parse()?;
+    EmbeddingGemma2Model::from_checkpoint(cfg.clone(), checkpoint, &mut file)
 }
 
 // ---------------------------------------------------------------------------
@@ -362,11 +398,7 @@ fn to64(x: &[f32]) -> Vec<f64> {
 }
 
 /// Per-layer signal for every layer, laid out `[t, layers, per_layer]` as the reference reshapes it.
-fn ref_ple(fx: &Fixture, emb: &[f64], t: usize) -> Vec<f64> {
-    ref_ple_scaled(fx, emb, t, (fx.cfg.hidden_size as f64).powf(-0.5))
-}
-
-fn ref_ple_scaled(fx: &Fixture, emb: &[f64], t: usize, scale: f64) -> Vec<f64> {
+fn ref_ple(fx: &Reference, emb: &[f64], t: usize) -> Vec<f64> {
     let cfg = &fx.cfg;
     let (hidden, p, nl) = (
         cfg.hidden_size,
@@ -381,12 +413,12 @@ fn ref_ple_scaled(fx: &Fixture, emb: &[f64], t: usize, scale: f64) -> Vec<f64> {
         nl * p,
     );
     for v in proj.iter_mut() {
-        *v *= scale;
+        *v *= (hidden as f64).powf(-0.5);
     }
     rms_rows(&proj, p, Some(fx.w("ple.per_layer_projection_norm.weight")))
 }
 
-fn layer_signal(fx: &Fixture, ple: &[f64], t: usize, l: usize) -> Vec<f64> {
+fn layer_signal(fx: &Reference, ple: &[f64], t: usize, l: usize) -> Vec<f64> {
     let (p, nl) = (fx.cfg.hidden_size_per_layer_input, fx.cfg.num_hidden_layers);
     (0..t)
         .flat_map(|r| ple[(r * nl + l) * p..(r * nl + l) * p + p].to_vec())
@@ -394,7 +426,7 @@ fn layer_signal(fx: &Fixture, ple: &[f64], t: usize, l: usize) -> Vec<f64> {
 }
 
 /// One encoder layer on `h [t, hidden]` with this layer's per-layer signal `pli [t, per_layer]`.
-fn ref_layer(fx: &Fixture, l: usize, h: &[f64], pli: &[f64]) -> Vec<f64> {
+fn ref_layer(fx: &Reference, l: usize, h: &[f64], pli: &[f64]) -> Vec<f64> {
     let cfg = &fx.cfg;
     let hidden = cfg.hidden_size;
     let p = cfg.hidden_size_per_layer_input;
@@ -514,7 +546,7 @@ fn ref_layer(fx: &Fixture, l: usize, h: &[f64], pli: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn ref_embeddings(fx: &Fixture, ids: &[u32]) -> Vec<f64> {
+fn ref_embeddings(fx: &Reference, ids: &[u32]) -> Vec<f64> {
     let hidden = fx.cfg.hidden_size;
     let table = fx.w("embed_tokens.weight");
     let scale = (hidden as f64).sqrt();
@@ -528,28 +560,34 @@ fn ref_embeddings(fx: &Fixture, ids: &[u32]) -> Vec<f64> {
 }
 
 /// Per-token states `[t, embedding_dim]`.
-fn ref_states(fx: &Fixture, ids: &[u32]) -> Vec<f64> {
-    ref_states_with_ple_scale(fx, ids, (fx.cfg.hidden_size as f64).powf(-0.5))
+fn ref_states(fx: &Reference, ids: &[u32]) -> Vec<f64> {
+    ref_states_of_rows(fx, ref_embeddings(fx, ids), &mut || false).expect("never stopped")
 }
 
-fn ref_states_with_ple_scale(fx: &Fixture, ids: &[u32], ple_scale: f64) -> Vec<f64> {
+fn ref_states_of_rows(
+    fx: &Reference,
+    emb: Vec<f64>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Option<Vec<f64>> {
     let cfg = &fx.cfg;
-    let t = ids.len();
-    let emb = ref_embeddings(fx, ids);
-    let ple = ref_ple_scaled(fx, &emb, t, ple_scale);
+    let t = emb.len() / cfg.hidden_size;
+    let ple = ref_ple(fx, &emb, t);
     let mut h = emb;
     for l in 0..cfg.num_hidden_layers {
+        if stop() {
+            return None;
+        }
         let pli = layer_signal(fx, &ple, t, l);
         h = ref_layer(fx, l, &h, &pli);
     }
     let h = rms_rows(&h, cfg.hidden_size, Some(fx.w("norm.weight")));
-    lin(
+    Some(lin(
         &h,
         t,
         cfg.hidden_size,
         fx.w("embedding_projection.weight"),
         cfg.embedding_dim,
-    )
+    ))
 }
 
 /// Mean over tokens, the leading `dim` entries, then L2.
@@ -583,39 +621,8 @@ fn max_diff32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Forward parity with the scalar reference
+// The whole model over the f64 layers
 // ---------------------------------------------------------------------------
-
-fn layer_parity(l: usize) {
-    let fx = fixture();
-    let t = 9;
-    let hidden = fx.cfg.hidden_size;
-    let h0 = rand_vec(t * hidden, 11 + l as u64, 2.0);
-    let emb = rand_vec(t * hidden, 99, 2.0);
-    let (cos, sin) = fx.model.rope_table(l, t);
-    let mut h = h0.clone();
-    fx.model.run_layer(l, &mut h, &emb, &cos, &sin);
-
-    let ple = ref_ple(&fx, &to64(&emb), t);
-    let want = ref_layer(&fx, l, &to64(&h0), &layer_signal(&fx, &ple, t, l));
-    let diff = max_diff(&h, &want);
-    assert!(
-        diff < 1e-5,
-        "layer {l} differs from the scalar reference by {diff}"
-    );
-}
-
-#[test]
-fn sliding_layer_matches_scalar_reference() {
-    layer_parity(0);
-    layer_parity(2);
-}
-
-#[test]
-fn full_layer_matches_scalar_reference() {
-    layer_parity(1);
-    layer_parity(3);
-}
 
 #[test]
 fn whole_model_matches_scalar_reference() {
@@ -639,121 +646,9 @@ fn whole_model_matches_scalar_reference() {
     }
 }
 
-#[test]
-fn the_per_layer_projection_scale_is_applied() {
-    let fx = fixture_with_small_per_layer_signal();
-    let right = (fx.cfg.hidden_size as f64).powf(-0.5);
-    let want = ref_states_with_ple_scale(&fx, &IDS, right);
-    let without_scale = ref_states_with_ple_scale(&fx, &IDS, 1.0);
-
-    // Control: in this fixture a missing scale changes the reference output by a wide margin.
-    let sensitivity = want
-        .iter()
-        .zip(&without_scale)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f64::max);
-    assert!(
-        sensitivity > 1e-2,
-        "fixture is not sensitive to the per-layer scale (reference moves by {sensitivity})"
-    );
-
-    let got = fx.model.token_states(&IDS).expect("forward runs");
-    let diff = max_diff(&got, &want);
-    assert!(
-        diff < 1e-5,
-        "token states differ from the scaled scalar reference by {diff}"
-    );
-}
-
 // ---------------------------------------------------------------------------
-// Attention mask
+// Attention of the vision tower
 // ---------------------------------------------------------------------------
-
-/// Largest change in output row `i` of layer `l` when input row `j` is shifted.
-fn influence(fx: &Fixture, l: usize, i: usize, j: usize) -> f32 {
-    let t = 9;
-    let hidden = fx.cfg.hidden_size;
-    let h0 = rand_vec(t * hidden, 5, 1.5);
-    let emb = rand_vec(t * hidden, 6, 1.5);
-    let (cos, sin) = fx.model.rope_table(l, t);
-    let mut base = h0.clone();
-    fx.model.run_layer(l, &mut base, &emb, &cos, &sin);
-    let mut moved = h0;
-    for v in &mut moved[j * hidden..(j + 1) * hidden] {
-        *v += 0.5;
-    }
-    fx.model.run_layer(l, &mut moved, &emb, &cos, &sin);
-    max_diff32(
-        &base[i * hidden..(i + 1) * hidden],
-        &moved[i * hidden..(i + 1) * hidden],
-    )
-}
-
-#[test]
-fn sliding_layer_attends_exactly_to_keys_within_the_window() {
-    let fx = fixture();
-    let w = fx.cfg.sliding_window;
-    assert_eq!(w, 2);
-    for l in [0, 2] {
-        assert_eq!(fx.cfg.layer_types[l], EmbeddingGemma2LayerKind::Sliding);
-        for i in 0..9usize {
-            for j in 0..9usize {
-                if i == j {
-                    continue;
-                }
-                let dist = i.abs_diff(j);
-                let diff = influence(&fx, l, i, j);
-                if dist <= w {
-                    assert!(
-                        diff > 1e-4,
-                        "layer {l}: key {j} at distance {dist} must influence query {i}, saw {diff}"
-                    );
-                } else {
-                    assert!(
-                        diff < 1e-6,
-                        "layer {l}: key {j} at distance {dist} must not influence query {i}, saw {diff}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn full_layer_attends_to_every_key() {
-    let fx = fixture();
-    for l in [1, 3] {
-        assert_eq!(fx.cfg.layer_types[l], EmbeddingGemma2LayerKind::Full);
-        for i in 0..9usize {
-            for j in 0..9usize {
-                if i == j {
-                    continue;
-                }
-                let diff = influence(&fx, l, i, j);
-                assert!(
-                    diff > 1e-4,
-                    "layer {l}: key {j} must influence query {i} at distance {}, saw {diff}",
-                    i.abs_diff(j)
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn attention_is_not_causal() {
-    let fx = fixture();
-    let a = fx.model.token_states(&IDS).expect("forward runs");
-    let mut changed = IDS;
-    changed[8] = 30;
-    let b = fx.model.token_states(&changed).expect("forward runs");
-    let dim = fx.cfg.embedding_dim;
-    let first_row = max_diff32(&a[..dim], &b[..dim]);
-    assert!(
-        first_row > 1e-4,
-        "changing the last token must change the first token's state, saw {first_row}"
-    );
-}
 
 /// Naive masked attention in f64 over `[seq, heads, hd]` inputs.
 fn naive_attention(
@@ -929,23 +824,6 @@ fn matryoshka_truncation_is_the_renormalized_prefix() {
 }
 
 #[test]
-fn the_forward_pass_has_no_length_limit_of_its_own() {
-    let fx = fixture();
-    let long: Vec<u32> = (0..EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS + 37)
-        .map(|i| (i * 7 % 32) as u32)
-        .collect();
-    let all = fx
-        .model
-        .encode_ids(&long, None)
-        .expect("a sequence past the default limit embeds whole");
-    let cut = fx
-        .model
-        .encode_ids(&long[..EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS], None)
-        .expect("a sequence at the default limit embeds");
-    assert_ne!(all, cut, "tokens past the default limit must be pooled");
-}
-
-#[test]
 fn invalid_inputs_are_rejected() {
     let fx = fixture();
     assert!(matches!(
@@ -972,18 +850,23 @@ fn invalid_inputs_are_rejected() {
 // Loading
 // ---------------------------------------------------------------------------
 
+/// Loads the text tower of a file with `tensors`, those in `f32_names` stored as F32.
+fn load_tower(tensors: &[NamedTensor], f32_names: &[&str]) -> Result<(), InferenceError> {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("model.safetensors");
+    std::fs::write(&path, safetensors_bytes(tensors, f32_names)).expect("writes");
+    model_from_path(&path, &tiny_cfg())?.text_pass().map(|_| ())
+}
+
 #[test]
 fn loader_finds_the_text_tower_under_any_known_prefix() {
     let cfg = tiny_cfg();
     for prefix in ["model.language_model.", "model.", ""] {
         let list = synth_tensors(&cfg, prefix, 7);
-        let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[])).expect("valid");
-        assert!(load_weights(&mut file, &cfg).is_ok(), "prefix {prefix:?}");
+        assert!(load_tower(&list, &[]).is_ok(), "prefix {prefix:?}");
     }
-    let list = synth_tensors(&cfg, "elsewhere.", 7);
-    let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[])).expect("valid");
     assert!(matches!(
-        load_weights(&mut file, &cfg),
+        load_tower(&synth_tensors(&cfg, "elsewhere.", 7), &[]),
         Err(InferenceError::MissingTensor(_))
     ));
 }
@@ -994,9 +877,8 @@ fn loader_rejects_a_missing_tensor_a_wrong_shape_and_a_wrong_dtype() {
 
     let mut list = synth_tensors(&cfg, PREFIX, 7);
     list.retain(|(n, _, _)| !n.ends_with("layers.2.mlp.up_proj.weight"));
-    let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[])).expect("valid");
     assert!(matches!(
-        load_weights(&mut file, &cfg),
+        load_tower(&list, &[]),
         Err(InferenceError::MissingTensor(_))
     ));
 
@@ -1008,44 +890,88 @@ fn loader_rejects_a_missing_tensor_a_wrong_shape_and_a_wrong_dtype() {
             *values = vec![0.0; 16 * 8];
         }
     }
-    let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[])).expect("valid");
     assert!(matches!(
-        load_weights(&mut file, &cfg),
+        load_tower(&list, &[]),
         Err(InferenceError::ShapeMismatch { .. })
     ));
 
     let list = synth_tensors(&cfg, PREFIX, 7);
-    let target = format!("{PREFIX}norm.weight");
-    let mut file =
-        SafetensorsFile::from_bytes(safetensors_bytes(&list, &[target.as_str()])).expect("valid");
-    assert!(matches!(
-        load_weights(&mut file, &cfg),
-        Err(InferenceError::Inference(_))
-    ));
+    for name in ["norm.weight", "embed_tokens.weight"] {
+        let target = format!("{PREFIX}{name}");
+        assert!(matches!(
+            load_tower(&list, &[target.as_str()]),
+            Err(InferenceError::Inference(message)) if message.contains(name)
+        ));
+    }
 }
 
 #[test]
 fn token_table_keeps_the_checkpoint_bf16_bits() {
-    let cfg = tiny_cfg();
-    let list = synth_tensors(&cfg, PREFIX, 7);
-    let name = format!("{PREFIX}embed_tokens.weight");
-    let values = list
-        .iter()
-        .find(|(n, _, _)| *n == name)
-        .map(|(_, _, v)| v.clone())
-        .expect("synthetic table");
-    let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[])).expect("valid");
-    let weights = load_weights(&mut file, &cfg).expect("synthetic checkpoint loads");
-    assert_eq!(weights.embed_tokens.len(), cfg.vocab_size * cfg.hidden_size);
-    for (index, (&bits, &value)) in weights.embed_tokens.iter().zip(&values).enumerate() {
-        assert_eq!(bits, (value.to_bits() >> 16) as u16, "entry {index}");
+    let fx = fixture();
+    let values = fx.w("embed_tokens.weight");
+    let all: Vec<u32> = (0..fx.cfg.vocab_size as u32).collect();
+    let mut rows = vec![0.0; values.len()];
+    fx.model
+        .words
+        .gather(&all, 1.0, &mut rows)
+        .expect("every row");
+    for (index, (row, value)) in rows.iter().zip(values).enumerate() {
+        assert_eq!(row.to_bits(), value.to_bits(), "entry {index}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_keeps_serving_and_a_changed_one_is_refused() {
+    use std::os::unix::fs::FileExt;
+
+    let fx = fixture();
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("model.safetensors");
+    let bytes = safetensors_bytes(&synth_tensors(&fx.cfg, PREFIX, 7), &[]);
+    std::fs::write(&path, &bytes).expect("writes");
+    let model = model_from_path(&path, &fx.cfg).expect("loads");
+    // A new file under the same name is another file; the open one still has the old rows.
+    std::fs::remove_file(&path).expect("removes");
+    std::fs::write(&path, b"another file").expect("writes");
+    assert_eq!(
+        model.encode_ids(&IDS, None).expect("the open file"),
+        fx.model.encode_ids(&IDS, None).expect("its twin")
+    );
+
+    std::fs::write(&path, &bytes).expect("writes");
+    let served = model_from_path(&path, &fx.cfg).expect("loads");
+    served.encode_ids(&IDS, None).expect("unchanged file");
+    let fresh = model_from_path(&path, &fx.cfg).expect("loads");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("opens");
+    let last = bytes.len() as u64 - 1;
+    file.write_all_at(&bytes[bytes.len() - 1..], last)
+        .expect("writes one byte");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    file.set_modified(later).expect("sets the time");
+    for model in [&served, &fresh] {
+        assert!(matches!(
+            model.encode_ids(&IDS, None),
+            Err(InferenceError::InvalidSafetensors(message)) if message.contains("was changed after")
+        ));
     }
 
-    let mut file =
-        SafetensorsFile::from_bytes(safetensors_bytes(&list, &[name.as_str()])).expect("valid");
+    let model = model_from_path(&path, &fx.cfg).expect("loads the changed file");
+    file.set_len(last).expect("cuts the file");
+    file.set_modified(later).expect("keeps the time");
+    assert!(model.encode_ids(&IDS, None).is_err());
+}
+
+#[test]
+fn a_file_with_a_non_finite_word_value_is_refused() {
+    let mut list = synth_tensors(&tiny_cfg(), PREFIX, 7);
+    list[0].2[100] = f32::INFINITY;
     assert!(matches!(
-        load_weights(&mut file, &cfg),
-        Err(InferenceError::Inference(message)) if message.contains("embed_tokens.weight")
+        load_tower(&list, &[]),
+        Err(InferenceError::InvalidSafetensors(message)) if message.contains("embed_tokens.weight")
     ));
 }
 
@@ -1278,7 +1204,7 @@ fn the_token_limit_keeps_both_wrapping_tokens_and_cuts_the_text() {
         ));
     }
 
-    // Default: the 8192 limit counts the wrapping tokens and truncates instead of failing.
+    // Default: the limit counts the wrapping tokens and truncates instead of failing.
     let long = "a".repeat(EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS + 100);
     let capped = fx
         .model
@@ -1442,65 +1368,16 @@ fn image_rows_land_in_the_marker_slots_without_a_text_scale() {
 
     for (slot, id) in [(first_image, BOI_TOKEN), (first_end, EOI_TOKEN)] {
         let delimiter = &combined[slot * hidden..(slot + 1) * hidden];
-        let raw = &fx.model.weights.embed_tokens[id as usize * hidden..(id as usize + 1) * hidden];
+        let table = fx.w("embed_tokens.weight");
+        let raw = &table[id as usize * hidden..(id as usize + 1) * hidden];
         for (index, (&gathered, &embedding)) in delimiter.iter().zip(raw).enumerate() {
             assert_eq!(
                 gathered,
-                bf16_bits_to_f32(embedding) * fx.cfg.embed_scale,
+                embedding * fx.cfg.embed_scale,
                 "delimiter {id} lane {index}"
             );
         }
     }
-}
-
-#[test]
-fn per_layer_signal_is_derived_from_the_combined_rows() {
-    let fx = fixture_with_image_parts();
-    let encoding = fx
-        .model
-        .encode_parts_at_widths(
-            &[
-                EmbeddingGemma2Part::Text("a".into()),
-                EmbeddingGemma2Part::Image(tiny_rgb8(48, 200)),
-            ],
-            &[8],
-            &mut || false,
-        )
-        .expect("mixed parts run through the public encoder");
-    let ids = &encoding.input_ids;
-    let slots = ids
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, &id)| (id == IMAGE_TOKEN).then_some(slot))
-        .collect::<Vec<_>>();
-    assert!(!slots.is_empty());
-    assert_eq!(slots.len(), encoding.counts.image_rows);
-    let combined = fx
-        .model
-        .combine_rows(ids, &slots, &encoding.image_rows)
-        .expect("combined rows for the same public input");
-    let scaled = fx.model.scaled_embeddings(ids).unwrap();
-
-    let mut from_combined = combined.clone();
-    fx.model
-        .run_text_encoder(&mut from_combined, &combined, ids.len(), &mut || false)
-        .unwrap();
-    let expected = fx.model.project_states(&from_combined, ids.len()).unwrap();
-
-    let mut from_scaled = combined.clone();
-    fx.model
-        .run_text_encoder(&mut from_scaled, &scaled, ids.len(), &mut || false)
-        .unwrap();
-    let wrong_rows = fx.model.project_states(&from_scaled, ids.len()).unwrap();
-
-    assert_ne!(
-        expected, wrong_rows,
-        "the fixture must distinguish the two per-layer row inputs after projection"
-    );
-    assert_eq!(
-        encoding.token_states, expected,
-        "the public encoder must derive its per-layer signal from the combined rows"
-    );
 }
 
 #[test]
@@ -1634,7 +1511,13 @@ fn encoder_adapter_embeds_the_ids_it_counts_in_input_order() {
 
     const WIDTH: usize = 4;
     const LIMIT: usize = 4;
-    let limited = |fx: Fixture| fx.model.with_max_tokens(Some(LIMIT)).unwrap();
+    let limited = |fx: Fixture| {
+        let model = fx.model.with_max_tokens(Some(LIMIT)).unwrap();
+        model
+            .text_pass()
+            .expect("reads the layers from the fixture's file");
+        model
+    };
     let model = Arc::new(limited(fixture_with_tokenizer()));
     let reference = limited(fixture_with_tokenizer());
     let encoder = EmbeddingGemma2Encoder::new(Arc::clone(&model), Some(WIDTH)).unwrap();
@@ -1656,13 +1539,11 @@ fn encoder_adapter_embeds_the_ids_it_counts_in_input_order() {
     assert_eq!(outputs.len(), inputs.len());
     for (text, output) in inputs.iter().zip(&outputs) {
         let (_, counts) = reference.tokenize_with_counts(text).unwrap();
-        // encode_texts packs the batch into one forward, so its sums are reassociated
-        // relative to a single-text encode (see assert_batch_matches_per_sequence).
-        let diff = max_diff32(
+        assert_eq!(
             output.vector(),
-            &reference.encode(text, Some(WIDTH)).unwrap(),
+            reference.encode(text, Some(WIDTH)).unwrap(),
+            "{text:?}"
         );
-        assert!(diff < 1e-5, "{text:?} differs from encode by {diff}");
         assert_eq!(
             (
                 output.usage().before_truncation(),
@@ -1787,44 +1668,15 @@ fn reported_directory_load_failure_does_not_return_a_model() {
 }
 
 // ---------------------------------------------------------------------------
-// Packed batch encoding
+// Batches
 // ---------------------------------------------------------------------------
 
 fn cycled_ids(len: usize, start: u32) -> Vec<u32> {
     (0..len as u32).map(|i| 1 + (start + i * 7) % 31).collect()
 }
 
-/// Packing changes the row count of every matrix product, so f32 sums are reassociated and the
-/// packed and per-sequence results can differ in the last bits (about 1.6e-6 on this fixture,
-/// with each path within about 1.2e-6 of the f64 reference). Both are held to the scalar
-/// reference bound the other whole-model tests use; a packing error moves an embedding by
-/// orders of magnitude more.
-fn assert_batch_matches_per_sequence(fx: &Fixture, batch: &[Vec<u32>], width: usize) {
-    let packed = fx
-        .model
-        .encode_ids_batch(batch, width)
-        .expect("packed encode runs");
-    assert_eq!(packed.len(), batch.len());
-    for (ids, got) in batch.iter().zip(&packed) {
-        let reference = ref_embedding(&ref_states(fx, ids), fx.cfg.embedding_dim, width);
-        let diff = max_diff(got, &reference);
-        assert!(
-            diff < 1e-5,
-            "sequence of {} tokens differs from the scalar reference by {diff}",
-            ids.len()
-        );
-        let single = fx.model.encode_ids(ids, Some(width)).expect("encode runs");
-        let diff = max_diff32(got, &single);
-        assert!(
-            diff < 1e-5,
-            "sequence of {} tokens differs from per-sequence encode by {diff}",
-            ids.len()
-        );
-    }
-}
-
 #[test]
-fn packed_batch_matches_per_sequence_encode() {
+fn a_batch_gives_the_bits_of_one_sequence_at_a_time() {
     let fx = fixture();
     let batch = vec![
         IDS.to_vec(),
@@ -1832,329 +1684,29 @@ fn packed_batch_matches_per_sequence_encode() {
         IDS.iter().rev().copied().collect(),
         vec![9],
         cycled_ids(13, 4),
+        cycled_ids(300, 2),
     ];
-    assert_batch_matches_per_sequence(&fx, &batch, fx.model.dimensions());
-    assert_batch_matches_per_sequence(&fx, &batch, 6);
-}
-
-#[test]
-fn packed_batch_splits_at_the_token_budget() {
-    let fx = fixture();
-    let third = PACKED_FORWARD_MAX_TOKENS / 3;
-    let batch = vec![
-        cycled_ids(third, 0),
-        cycled_ids(third, 1),
-        cycled_ids(third, 2),
-        cycled_ids(third + 2, 3),
-        cycled_ids(PACKED_FORWARD_MAX_TOKENS + 5, 4),
-        cycled_ids(5, 5),
-    ];
-    assert_batch_matches_per_sequence(&fx, &batch, fx.model.dimensions());
-}
-
-#[test]
-fn packed_batch_of_nothing_is_empty_and_checks_the_width() {
-    let fx = fixture();
+    for width in [fx.model.dimensions(), 6] {
+        let together = fx
+            .model
+            .encode_ids_batch(&batch, width)
+            .expect("batch runs");
+        assert_eq!(together.len(), batch.len());
+        for (ids, got) in batch.iter().zip(&together) {
+            let alone = fx.model.encode_ids(ids, Some(width)).expect("encode runs");
+            assert_eq!(got, &alone, "{} tokens", ids.len());
+            let want = ref_embedding(&ref_states(&fx, ids), fx.cfg.embedding_dim, width);
+            let diff = max_diff(got, &want);
+            assert!(diff < 1e-5, "{} tokens differ by {diff}", ids.len());
+        }
+    }
+    assert!(fx.model.encode_ids_batch(&[], 6).expect("empty").is_empty());
+    assert!(fx.model.encode_ids_batch(&[IDS.to_vec()], 0).is_err());
     assert!(
         fx.model
-            .encode_ids_batch(&[], 6)
-            .expect("empty batch")
-            .is_empty()
+            .encode_ids_batch(&[IDS.to_vec(), vec![]], 6)
+            .is_err()
     );
-    assert!(fx.model.encode_ids_batch(&[IDS.to_vec()], 0).is_err());
-}
-
-mod layer_scratch_tests {
-    use super::*;
-
-    struct RestoreScratchState(Option<ScratchTestState>);
-
-    impl Drop for RestoreScratchState {
-        fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
-                SCRATCH_TEST.with(|state| state.replace(previous));
-            }
-        }
-    }
-
-    fn observed<R>(mode: ScratchTestMode, operation: impl FnOnce() -> R) -> (R, ScratchTestEvents) {
-        let previous = SCRATCH_TEST.with(|state| {
-            state.replace(ScratchTestState {
-                mode: Some(mode),
-                ..ScratchTestState::default()
-            })
-        });
-        let _restore = RestoreScratchState(Some(previous));
-        let result = operation();
-        let events = SCRATCH_TEST.with(|state| std::mem::take(&mut state.borrow_mut().events));
-        (result, events)
-    }
-
-    fn same_bits(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert_eq!(actual.len(), expected.len());
-            assert!(expected.iter().all(|value| value.is_finite()));
-            assert!(expected.iter().any(|value| *value != 0.0));
-            for (actual, expected) in actual.iter().zip(expected) {
-                assert_eq!(actual.to_bits(), expected.to_bits());
-            }
-        }
-    }
-
-    fn complete(events: &ScratchTestEvents) {
-        assert_eq!(events.layers, [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn fresh_storage_positive_control() {
-        let fx = fixture();
-        let (output, events) = observed(ScratchTestMode::Fresh, || {
-            fx.model.encode_ids_at_widths(&IDS, &[10]).unwrap()
-        });
-        complete(&events);
-        assert!(events.constructions >= 4);
-        assert!(output[0].iter().all(|value| value.is_finite()));
-        assert!(output[0].windows(2).any(|pair| pair[0] != pair[1]));
-        println!("GEMMA_SCRATCH_FRESH_CONTROL_COMPLETE");
-    }
-
-    #[test]
-    fn actual_encode_reuses_layer_storage() {
-        let fx = fixture();
-        let (expected, _) = observed(ScratchTestMode::Fresh, || {
-            fx.model.encode_ids_at_widths(&IDS, &[10]).unwrap()
-        });
-        let (actual, events) = observed(ScratchTestMode::Normal, || {
-            fx.model.encode_ids_at_widths(&IDS, &[10]).unwrap()
-        });
-        same_bits(&actual, &expected);
-        complete(&events);
-        assert!(
-            events.constructions > 0,
-            "normal CPU encode did not record storage"
-        );
-        assert_eq!(
-            events.constructions, 1,
-            "the encoder sizes its layer scratch once, to the largest layer"
-        );
-        println!("GEMMA_SCRATCH_REUSE_COMPLETE");
-    }
-
-    #[test]
-    fn text_encode_and_all_widths_match_fresh_storage_bits() {
-        let fx = fixture_with_tokenizer();
-        let widths: Vec<usize> = (1..=fx.cfg.embedding_dim).collect();
-        let (expected, _) = observed(ScratchTestMode::Fresh, || {
-            vec![fx.model.encode("abc", None).unwrap()]
-        });
-        let (actual, events) = observed(ScratchTestMode::Normal, || {
-            vec![fx.model.encode("abc", None).unwrap()]
-        });
-        same_bits(&actual, &expected);
-        complete(&events);
-        assert!(events.constructions > 0 && events.constructions <= 2);
-        let (expected, _) = observed(ScratchTestMode::Fresh, || {
-            fx.model.encode_ids_at_widths(&IDS, &widths).unwrap()
-        });
-        let (actual, events) = observed(ScratchTestMode::Normal, || {
-            fx.model.encode_ids_at_widths(&IDS, &widths).unwrap()
-        });
-        same_bits(&actual, &expected);
-        assert_eq!(actual.iter().map(Vec::len).collect::<Vec<_>>(), widths);
-        complete(&events);
-        println!("GEMMA_SCRATCH_TEXT_WIDTHS_COMPLETE");
-    }
-
-    #[test]
-    fn active_and_tail_poison_match_fresh_storage_bits() {
-        for fx in [fixture(), fixture_with_small_per_layer_signal()] {
-            let widths: Vec<usize> = (1..=fx.cfg.embedding_dim).collect();
-            for ids in [IDS.to_vec(), cycled_ids(129, 3)] {
-                let (expected, _) = observed(ScratchTestMode::Fresh, || {
-                    fx.model.encode_ids_at_widths(&ids, &widths).unwrap()
-                });
-                for mode in [
-                    ScratchTestMode::Active,
-                    ScratchTestMode::TailA,
-                    ScratchTestMode::TailB,
-                ] {
-                    let (actual, events) = observed(mode, || {
-                        fx.model.encode_ids_at_widths(&ids, &widths).unwrap()
-                    });
-                    same_bits(&actual, &expected);
-                    complete(&events);
-                    if mode == ScratchTestMode::Active {
-                        assert!(events.active_poison > 0);
-                    } else {
-                        assert!(events.tail_poison > 0 && events.tail_checks > 0);
-                    }
-                }
-            }
-        }
-        println!("GEMMA_SCRATCH_POISON_COMPLETE");
-    }
-
-    #[test]
-    fn packed_tile_remainder_matches_fresh_storage_bits() {
-        let fx = fixture();
-        let batch = [IDS.to_vec(), cycled_ids(129, 3), vec![3, 17, 5]];
-        let (expected, _) = observed(ScratchTestMode::Fresh, || {
-            fx.model.encode_ids_batch(&batch, 6).unwrap()
-        });
-        for mode in [
-            ScratchTestMode::Normal,
-            ScratchTestMode::Active,
-            ScratchTestMode::TailA,
-            ScratchTestMode::TailB,
-        ] {
-            let (actual, events) = observed(mode, || fx.model.encode_ids_batch(&batch, 6).unwrap());
-            same_bits(&actual, &expected);
-            complete(&events);
-            if mode == ScratchTestMode::Active {
-                assert!(events.active_poison > 0);
-            }
-            if matches!(mode, ScratchTestMode::TailA | ScratchTestMode::TailB) {
-                assert!(events.tail_poison > 0 && events.tail_checks > 0);
-            }
-        }
-        println!("GEMMA_SCRATCH_PACKED_COMPLETE");
-    }
-
-    #[test]
-    fn cancellation_preserves_checkpoints_and_call_ownership() {
-        let fx = fixture();
-        let expected = fx.model.encode_ids_at_widths(&IDS, &[10]).unwrap();
-        for stop in 0usize..=4 {
-            let mut polls = 0;
-            let (result, events) = observed(ScratchTestMode::Normal, || {
-                let mut hidden = fx.model.scaled_embeddings(&IDS).unwrap();
-                let rows = hidden.clone();
-                fx.model
-                    .run_text_encoder(&mut hidden, &rows, IDS.len(), &mut || {
-                        let cancelled = polls == stop;
-                        polls += 1;
-                        cancelled
-                    })
-            });
-            let expected_message = if stop == 0 {
-                "cancelled before the text encoder".to_string()
-            } else {
-                format!("cancelled before text layer {}", stop - 1)
-            };
-            match result {
-                Err(InferenceError::Inference(message)) => assert_eq!(message, expected_message),
-                other => panic!("unexpected cancellation result: {other:?}"),
-            }
-            assert_eq!(polls, stop + 1);
-            assert_eq!(
-                events.layers,
-                (0..stop.saturating_sub(1)).collect::<Vec<_>>()
-            );
-            if stop <= 1 {
-                assert_eq!(events.constructions, 0);
-            }
-            let (actual, events) = observed(ScratchTestMode::Normal, || {
-                fx.model.encode_ids_at_widths(&IDS, &[10]).unwrap()
-            });
-            same_bits(&actual, &expected);
-            complete(&events);
-            assert!(events.constructions > 0 && events.constructions <= 2);
-        }
-        println!("GEMMA_SCRATCH_CANCELLATION_COMPLETE");
-    }
-    #[test]
-    fn actual_encode_absolute_scratch_placement() {
-        let fx = fixture();
-        let (output, events) = observed(ScratchTestMode::Placement, || {
-            fx.model.encode_ids_at_widths(&IDS, &[10]).unwrap()
-        });
-        complete(&events);
-        assert_eq!(output.len(), 1);
-        assert_eq!(output[0].len(), 10);
-        assert!(output[0].iter().all(|value| value.is_finite()));
-        assert!(output[0].windows(2).any(|pair| pair[0] != pair[1]));
-        assert_eq!(
-            events.placements.len(),
-            24,
-            "scratch placement stage coverage"
-        );
-        assert_eq!(
-            events
-                .placements
-                .iter()
-                .map(|event| event.leaves.len())
-                .sum::<usize>(),
-            72,
-            "scratch placement leaf coverage"
-        );
-        for (layer, stages) in events.placements.chunks_exact(6).enumerate() {
-            let (q, tile_ctx, attention_len) = [(144, 36, 752), (288, 72, 1072)][layer % 2];
-            let expected = [
-                ("attention", vec![("q", q), ("k", 72), ("v", 72)]),
-                ("attention-input", vec![("x", 72)]),
-                (
-                    "attention-work",
-                    vec![
-                        ("qh", q),
-                        ("kh", 72),
-                        ("vh", 72),
-                        ("scores", 81),
-                        ("tile-context", tile_ctx),
-                    ],
-                ),
-                ("attention-output", vec![("context", q), ("output", 72)]),
-                (
-                    "ffn",
-                    vec![("x", 72), ("gate", 144), ("up", 144), ("output", 72)],
-                ),
-                ("ple", vec![("input", 54), ("gate", 54), ("output", 72)]),
-            ];
-            for (event, (stage, leaves)) in stages.iter().zip(expected) {
-                assert_eq!(event.layer, layer);
-                assert_eq!(event.stage, stage);
-                assert_eq!(event.leaves.len(), leaves.len());
-                let mut previous_end = 0;
-                for ((name, pointer, length), (expected_name, expected_len)) in
-                    event.leaves.iter().zip(leaves)
-                {
-                    assert_eq!(*name, expected_name);
-                    assert_eq!(
-                        *length, expected_len,
-                        "active extent layer={layer} stage={stage} leaf={name}"
-                    );
-                    let bytes = pointer
-                        .checked_sub(event.arena)
-                        .expect("slice before arena");
-                    assert_eq!(bytes % std::mem::size_of::<f32>(), 0);
-                    let offset = bytes / std::mem::size_of::<f32>();
-                    let end = offset.checked_add(*length).expect("slice end overflow");
-                    assert!(end <= event.extent, "slice outside arena");
-                    assert!(offset >= previous_end, "overlapping live scratch leaves");
-                    previous_end = end;
-                    assert_eq!(
-                        offset % 16,
-                        0,
-                        "relative scratch placement layer={layer} stage={stage} leaf={name}"
-                    );
-                    assert_eq!(
-                        pointer % 64,
-                        0,
-                        "absolute scratch placement layer={layer} stage={stage} leaf={name}"
-                    );
-                }
-            }
-            let queries = &stages[0];
-            let projection = &stages[3];
-            assert_eq!(
-                queries.leaves[0].1, projection.leaves[0].1,
-                "context must reuse query storage in layer {layer}"
-            );
-            assert_eq!(queries.extent, attention_len);
-            assert_eq!(projection.extent, attention_len);
-        }
-        println!("GEMMA_SCRATCH_ABSOLUTE_PLACEMENT_COMPLETE");
-    }
 }
 
 #[test]
@@ -2203,48 +1755,4 @@ fn external_rows_reject_bad_positions_and_shapes() {
                 .is_err()
         );
     }
-}
-
-/// A layer sizes its attention scratch from the longest segment of the batch, so every
-/// shorter segment's tiling has to fit inside that extent.
-#[test]
-fn attention_tile_extent_of_the_longest_segment_covers_every_shorter_one() {
-    for window in [None, Some(0), Some(2), Some(64), Some(512)] {
-        for longest in 0..=3 * ATTN_QUERY_TILE {
-            let (tile, keys) = attention_tile_extent(longest, window);
-            for seq in [0, 1, longest / 2, longest.saturating_sub(1), longest] {
-                let (t, k) = attention_tile_extent(seq.min(longest), window);
-                assert!(
-                    t <= tile && k <= keys,
-                    "window {window:?}, longest {longest}, seq {seq}"
-                );
-            }
-        }
-    }
-}
-
-// The refusal is a `debug_assert!`, so a release build has no message to match.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "attention scratch is smaller than the tiling")]
-fn attention_into_refuses_scores_smaller_than_its_tiling() {
-    let (seq, heads, hd) = (4usize, 1usize, 2usize);
-    let x = vec![0.5f32; seq * heads * hd];
-    let mut out = vec![0f32; seq * heads * hd];
-    let (tile, keys) = attention_tile_extent(seq, None);
-    let mut scores = vec![0f32; tile * keys - 1];
-    let mut ctx = vec![0f32; tile * hd];
-    bidirectional_attention_into(
-        &x,
-        &x,
-        &x,
-        &mut out,
-        &mut scores,
-        &mut ctx,
-        seq,
-        heads,
-        1,
-        hd,
-        None,
-    );
 }

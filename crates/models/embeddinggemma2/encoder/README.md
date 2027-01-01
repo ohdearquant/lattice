@@ -2,8 +2,8 @@
 
 The CPU text encoder for EmbeddingGemma 2. It uses the Rust standard library and
 [`lattice-encoder`](../../../encoder/README.md), which has no dependencies. It produces one vector of 512 numbers per text.
-The [decision](../../../../docs/decisions/EMB-embedding/0009-embeddinggemma-2-without-packages/ADR.md) sets the checks for
-publication. This crate is under development.
+The [decision record](../../../../docs/decisions/EMB-embedding/0009-embeddinggemma-2-without-packages/ADR.md) gives the
+reasons and the limits. The API is unstable.
 
 ## Open and use a converted file
 
@@ -56,6 +56,15 @@ truncation from before opening until the last request finishes. If the host cann
 the checked word bytes in memory and closes the file. This costs another 268,435,456 bytes. Both forms retain the
 matrices in BF16, expand a few columns at a time and use f32 for the products. The two position tables together take
 6 MiB and are computed once per open model.
+
+## Run the layers over your own rows
+
+`TextLayers` is for a program that reads the published checkpoint itself or puts other rows, such as image rows, between
+the words. `TextLayers::read` asks for each tensor by name and shape. `sums` adds up the output rows in the first 1 to
+768 columns, and `states` returns every row. Equal rows give the bits of `StrictEncoder`. A call takes any number of
+rows. The model is published for up to 8,192 tokens, and the 2,048 of `StrictEncoder` are a limit of that entry only. For
+more than 2,048 rows the position tables are computed for the call. `lattice-model-embeddinggemma2` runs text on the CPU
+this way.
 
 ## Borrow threads for one text
 

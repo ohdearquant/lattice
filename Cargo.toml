@@ -51,6 +51,7 @@ repository = "https://github.com/ohdearquant/lattice"
 
 [workspace.dependencies]
 lattice-encoder = { version = "0.24.0", path = "crates/encoder" }
+lattice-encoder-embeddinggemma2 = { version = "0.24.0", path = "crates/models/embeddinggemma2/encoder" }
 lattice-fann = { version = "0.24.0", path = "crates/fann" }
 lattice-lora = { version = "0.24.0", path = "crates/lora" }
 lattice-simd = { version = "0.24.0", path = "crates/simd" }
@@ -191,8 +192,8 @@ missing_safety_doc = "warn"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "allow"
 
-# The test suites of these crates run CPU kernels, tokenization, transport codecs and Metal runtime checks;
-# unoptimized, they dominate test time. Debug assertions and overflow checks stay on.
+# The test suites run the CPU kernels, tokenization, transport codecs, Metal runtime checks, weight files and
+# hashes of these packages; unoptimized, they dominate test time. Debug assertions and overflow checks stay on.
 [profile.dev.package.lattice-compute]
 opt-level = 3
 
@@ -200,6 +201,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.lattice-encoder-e5-small]
+opt-level = 3
+
+[profile.dev.package.lattice-encoder-embeddinggemma2]
 opt-level = 3
 
 [profile.dev.package.lattice-metal-runtime]
@@ -221,6 +225,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.lattice-transport]
+opt-level = 3
+
+[profile.dev.package.lattice-weights]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 # Shipped binaries: `cargo build --profile dist`. One codegen unit and whole-program LTO make the

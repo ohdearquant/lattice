@@ -21,6 +21,7 @@ metal-gpu = ["dep:metal", "dep:objc", "dep:bytemuck", "dep:lattice-metal-runtime
 [dependencies]
 lattice-arch.workspace = true
 lattice-compute.workspace = true
+lattice-encoder-embeddinggemma2.workspace = true
 lattice-inference-core.workspace = true
 lattice-model-io.workspace = true
 lattice-tokenizer.workspace = true
@@ -36,7 +37,7 @@ bytemuck = { workspace = true, optional = true }
 lattice-metal-runtime = { workspace = true, optional = true }
 
 [dev-dependencies]
-# The encoder is unpublished. Omit it and the conversion targets from the packaged crate.
+# A path alone: the packaged crate leaves out this entry and the targets that use the writer.
 lattice-encoder-embeddinggemma2 = { path = "encoder", features = ["write"] }
 sha2.workspace = true
 tempfile.workspace = true

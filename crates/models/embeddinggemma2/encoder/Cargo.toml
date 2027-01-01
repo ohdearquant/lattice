@@ -9,8 +9,6 @@ repository.workspace = true
 description = "The EmbeddingGemma 2 text encoder on the CPU, with no outside packages"
 keywords = ["embeddings", "sentence-encoder", "semantic-search", "gemma", "no-dependencies"]
 categories = ["mathematics", "science", "text-processing"]
-# Not published: the crate name is not final.
-publish = false
 
 [features]
 write = []
