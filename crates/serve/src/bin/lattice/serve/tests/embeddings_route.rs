@@ -14,11 +14,11 @@ pub(super) fn post_embeddings(body: serde_json::Value) -> axum::http::Request<Bo
 
 pub(super) fn state_with_embedder() -> AppState {
     let mut state = tiny_state(64);
-    state.embedding_model = Some(
+    state.embedding_model = Some(LoadedEmbedder::Pooled(
         lattice_serve::serve::embeddings::test_support::tiny_embedding_handle(
             tiny_embedding_model(),
         ),
-    );
+    ));
     state
 }
 
@@ -213,6 +213,92 @@ async fn happy_path_text_only() {
     assert_eq!(value["data"][0]["object"], "embedding");
     assert_eq!(value["data"][0]["index"], 0);
     assert_eq!(value["data"][0]["embedding"].as_array().unwrap().len(), 8);
+}
+
+/// A server whose `--embedding-model` is a text encoder, and the encoder itself.
+fn text_encoder_app() -> (
+    tempfile::TempDir,
+    axum::Router,
+    lattice_serve::serving_embeddings::TextEmbeddingHandle,
+) {
+    let root = tempfile::tempdir().expect("temporary fixture root");
+    let dir = root.path().join("encoder");
+    lattice_inference::bert_pooling_fixture::write_checkpoint(&dir).expect("fixture checkpoint");
+    let embedder = crate::load_embedder(&dir, true).expect("the encoder must load");
+    let LoadedEmbedder::Text { model, model_id } = &embedder else {
+        panic!("a BERT model type must select the text encoder");
+    };
+    assert_eq!(model_id, "encoder");
+    let model = model.clone();
+    let mut state = tiny_state(64);
+    state.embedding_model = Some(embedder);
+    (root, router(state), model)
+}
+
+#[tokio::test]
+async fn a_text_encoder_answers_with_its_own_vectors_name_and_counts() {
+    let (_root, app, model) = text_encoder_app();
+    let input = lattice_inference::bert_pooling_fixture::INPUTS.map(str::to_owned);
+    let response = app
+        .clone()
+        .oneshot(post_embeddings(serde_json::json!({"input": input})))
+        .await
+        .expect("router must return a response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = json_body(response).await;
+    let expected = model.encode_batch(&input).unwrap();
+    let tokens: usize = model.count_batch(&input).iter().map(|c| c.embedded).sum();
+    assert_eq!(value["model"], "encoder");
+    assert_eq!(value["usage"]["prompt_tokens"], tokens);
+    let rows = value["data"].as_array().unwrap();
+    assert_eq!(rows.len(), input.len());
+    for (index, (row, vector)) in rows.iter().zip(&expected).enumerate() {
+        assert_eq!(row["index"], index);
+        assert_eq!(row["embedding"], serde_json::json!(vector));
+        assert!(row.get("space").is_none());
+    }
+
+    let mut request = post_embeddings(serde_json::json!({"input": input}));
+    request
+        .headers_mut()
+        .insert("lattice-embedding-identity", "v1".parse().unwrap());
+    let response = app
+        .oneshot(request)
+        .await
+        .expect("router must return a response");
+    let named = json_body(response).await;
+    assert_eq!(named["data"][0]["space"]["status"], "known");
+    assert_eq!(named["data"][0]["backend"], "cpu");
+    assert_eq!(named["data"][0]["embedding"], rows[0]["embedding"]);
+}
+
+#[tokio::test]
+async fn a_text_encoder_refuses_what_it_does_not_take() {
+    let (_root, app, model) = text_encoder_app();
+    let long = "a ".repeat(model.max_context() + 1);
+    for (body, code) in [
+        (
+            serde_json::json!({"input": ["a", {"type": "image_url", "image_url": {"url": tiny_png_data_uri(0)}}]}),
+            "vision_unsupported",
+        ),
+        (
+            serde_json::json!({"input": "a", "pooling": "last_token"}),
+            "invalid_pooling",
+        ),
+        (serde_json::json!({"input": ["a", ""]}), "invalid_input"),
+        (
+            serde_json::json!({"input": ["a", long]}),
+            "context_length_exceeded",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(post_embeddings(body))
+            .await
+            .expect("router must return a response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{code}");
+        assert_eq!(json_body(response).await["error"]["code"], code);
+    }
 }
 
 #[tokio::test]

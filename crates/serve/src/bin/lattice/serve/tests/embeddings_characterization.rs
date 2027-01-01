@@ -11,7 +11,7 @@ mod identity;
 
 fn checkpoint_app(path: &std::path::Path, identify: bool) -> axum::Router {
     let mut state = tiny_state(64);
-    state.embedding_model = Some(crate::load_pooled_embedder(path, identify).unwrap());
+    state.embedding_model = Some(crate::load_embedder(path, identify).unwrap());
     router(state)
 }
 
@@ -298,7 +298,7 @@ async fn pooled_route_precedence_keeps_the_current_refusal_order() {
         router(no_model_state),
         post_embeddings(json!({"input": "a"})),
         StatusCode::BAD_REQUEST,
-        "embeddings require a loaded vision-language checkpoint; restart this server with \u{60}--model\u{60} pointed at a vision-language checkpoint directory to enable this route",
+        "embeddings require a loaded embedding model; restart this server with \u{60}--embedding-model\u{60} pointed at an embedding model directory, or with \u{60}--model\u{60} pointed at a vision-language checkpoint directory, to enable this route",
         "invalid_request_error",
         "vision_unsupported",
     )

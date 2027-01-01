@@ -462,9 +462,11 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         #[arg(long)]
         router_learn: bool,
         /// Directory to load the embedding model from, instead of the served
-        /// model's own directory (ADR-094 decision 1, amendment 2).
+        /// model's own directory (ADR-094 decision 1, amendment 2): an
+        /// EmbeddingGemma 2 or BERT-family model for text, or a Qwen3.5
+        /// vision-language checkpoint for text and images.
         ///
-        /// Required by `--router-state`, and the reason is a contradiction in
+        /// The last of these is required by `--router-state`, and the reason is a contradiction in
         /// the unamended design: routing applies adapters, adapters need the
         /// Metal backend, only a Q4 directory reaches it -- and a Q4 directory
         /// is exactly what the embeddings loader refuses, because it reads an
@@ -732,6 +734,27 @@ fn load_pooled_embedder(
     })
 }
 
+/// The embedding model in `directory`: an encoder when its model type names one, and otherwise the
+/// pooled decoder of a vision-language checkpoint.
+fn load_embedder(directory: &Path, identify: bool) -> Result<serve::LoadedEmbedder, String> {
+    let Some(plan) = lattice_serve::serving_provider::plan_claimed_text_embeddings(directory)
+        .map_err(|error| error.to_string())?
+    else {
+        return load_pooled_embedder(directory, identify).map(serve::LoadedEmbedder::Pooled);
+    };
+    let model = if identify {
+        plan.load_identified()
+    } else {
+        plan.load()
+    }?;
+    let model_id = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("embedding")
+        .to_owned();
+    Ok(serve::LoadedEmbedder::Text { model, model_id })
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -935,12 +958,19 @@ async fn main() {
             } else if let (Some(embedding_source), Some(embedding_directory)) =
                 (embedding_source, embedding_directory)
             {
-                let result = load_pooled_embedder(embedding_directory, embedding_identity);
+                let result = load_embedder(embedding_directory, embedding_identity);
                 match result {
                     Ok(embedding_model) => {
+                        let (kind, dimensions) = match &embedding_model {
+                            serve::LoadedEmbedder::Pooled(model) => {
+                                ("pooled", model.representation().dimensions)
+                            }
+                            serve::LoadedEmbedder::Text { model, .. } => {
+                                ("text", model.representation().dimensions)
+                            }
+                        };
                         eprintln!(
-                            "Embeddings enabled: pooled {}-dim vectors from {embedding_source}.",
-                            embedding_model.representation().dimensions
+                            "Embeddings enabled: {kind} {dimensions}-dim vectors from {embedding_source}."
                         );
                         Some(embedding_model)
                     }
@@ -1037,10 +1067,14 @@ async fn main() {
                         // Unreachable rather than merely unlikely: an
                         // explicitly named --embedding-model that fails to
                         // load exits above. It says so instead of unwrapping.
-                        let Some(embedder) = embedding_model.as_ref() else {
-                            fail(
+                        let embedder = match embedding_model.as_ref() {
+                            Some(serve::LoadedEmbedder::Pooled(embedder)) => embedder,
+                            Some(serve::LoadedEmbedder::Text { .. }) => fail(
+                                "--router-state needs an f16 Qwen3.5 checkpoint in --embedding-model; this directory holds a text embedding model.",
+                            ),
+                            None => fail(
                                 "--embedding-model was given but no embedding model is loaded; this is a bug in the startup ordering.",
-                            );
+                            ),
                         };
                         let representation = embedder.representation();
                         // The identity RECORDED for the embedder, and it is

@@ -127,9 +127,12 @@ Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
   `document_instruction()` return the text, and `embed_query()` and `embed_passage()` add it.
 - **Length.** Longer input is cut at the limit in the table. Qwen3-Embedding's own configuration
   allows more positions than the 2,048 tokens used here.
-- **Images.** EmbeddingGemma 2 embeds images and text in one space. `lattice serve` can also embed
-  text and images through a Qwen3.5 vision-language embedding checkpoint, see
-  [`/v1/embeddings`](serve-http-api.md#post-v1embeddings).
+- **Images.** EmbeddingGemma 2 embeds images and text in one space, in the library and in the
+  `embed` program.
+- **Over HTTP and in the `lattice` command.** `lattice embed --model <dir>` and
+  `lattice serve --embedding-model <dir>` take EmbeddingGemma 2 and the BERT-family models for text.
+  `lattice serve` can also embed text and images through a Qwen3.5 vision-language embedding
+  checkpoint, see [`/v1/embeddings`](serve-http-api.md#post-v1embeddings).
 - **Your own checkpoint.** A `tokenizer.json` can declare its own regular expression, in the `Split`
   of a BPE tokenizer or in the `Replace` of a SentencePiece normalizer. Lattice runs the ones the
   models above use. For any other, turn on the `declared-patterns` feature of `lattice-embed`, which

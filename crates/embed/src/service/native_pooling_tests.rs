@@ -2,6 +2,7 @@ use super::*;
 use lattice_compute::pool::BertPooling;
 use lattice_inference::bert_pooling_fixture::{DIMENSIONS, INPUTS, write_checkpoint};
 use std::path::Path;
+use std::sync::Mutex;
 
 fn assert_vector(vector: &[f32], context: &str) {
     assert_eq!(vector.len(), DIMENSIONS, "{context}: dimensions");

@@ -1989,6 +1989,7 @@ dependencies = [
  "lattice-inference",
  "lattice-inference-core",
  "lattice-lora",
+ "lattice-model-embeddinggemma2",
  "lattice-model-inkling2",
  "lattice-model-io",
  "lattice-model-qwen35",

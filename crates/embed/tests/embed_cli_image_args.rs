@@ -565,18 +565,15 @@ fn gemma_images_reject_qwen_options_before_loading() {
 }
 
 #[cfg(feature = "image")]
-#[path = "../src/service/native/identity/gemma_fixture.rs"]
-mod gemma_fixture;
-
-#[cfg(feature = "image")]
 mod images {
-    use super::{embed_cmd, gemma_fixture, json_stdin};
+    use super::{embed_cmd, json_stdin};
     use lattice_embed::service::{EmbeddingSpaceIdentity, IdentityMode};
     use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
     use lattice_embed::{EmbeddingModel, EmbeddingRole, NativeEmbeddingService};
     use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
     use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
     use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part::{Image, Text};
+    use lattice_model_embeddinggemma2::test_support as gemma_fixture;
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -673,7 +670,7 @@ mod images {
         const CHILD: &str = "LATTICE_TEST_EMBED_IDENTITY_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let tmp = tempfile::tempdir().unwrap();
-            gemma_fixture::write_checkpoint(tmp.path());
+            gemma_fixture::write_checkpoint(tmp.path()).unwrap();
             let child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -727,7 +724,7 @@ mod images {
     fn gemma_images_refuse_bad_inputs_and_text_only_checkpoint() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        gemma_fixture::write_checkpoint(dir);
+        gemma_fixture::write_checkpoint(dir).unwrap();
         let path = png(dir, "input.png", [0, 0, 0]);
         let refuses = |reason: &str| {
             let r = batch(dir, &[&path])

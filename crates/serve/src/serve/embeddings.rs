@@ -1,8 +1,10 @@
-//! `POST /v1/embeddings`: pooled text and image embeddings from a loaded
-//! Qwen3.5 vision-language checkpoint (used by the `lattice` binary's
-//! `--embeddings-model`), plus a separate, GPU-independent OpenAI-compatible
-//! `/v1/embeddings` wire contract for the standalone `lattice_serve` daemon's
-//! own `--embedding-model` (issue #584), which serves through
+//! `POST /v1/embeddings` for both server binaries.
+//!
+//! The `lattice` binary serves text and image embeddings from a loaded Qwen3.5
+//! vision-language checkpoint, or text embeddings from a text model named by
+//! `--embedding-model` (EmbeddingGemma 2 or a BERT-family encoder). The
+//! standalone `lattice_serve` daemon has its own text-only wire contract for its
+//! `--embedding-model` (issue #584), which serves through
 //! `lattice_inference::model::bert::BertModel` rather than the vision-language loader
 //! (`crate::serving_provider::providers::qwen::embedding`).
 //!
@@ -24,7 +26,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::serving_embeddings::{PooledEmbeddingHandle, PooledEmbeddingService};
+use crate::serving_embeddings::{
+    PooledEmbeddingHandle, PooledEmbeddingService, TextEmbeddingHandle,
+};
 use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, IdentityMode};
 use lattice_arch::family::Backend;
 use lattice_inference::error::InferenceError;
@@ -417,6 +421,63 @@ pub fn pooled_response(
         model: model_id,
         usage,
     })
+}
+
+/// Embeds text items through an encoder that has its own pooling, after the same window and
+/// batch checks as the `lattice_serve` route.
+///
+/// # Errors
+///
+/// [`ApiError::BadRequest`]: `vision_unsupported` for an image item, `invalid_input` for an empty
+/// text, `context_length_exceeded` and `batch_token_budget_exceeded` for too many tokens in one
+/// text or in all. An encoding failure maps through [`map_embedding_error`].
+#[doc(hidden)]
+pub fn text_response(
+    model: &TextEmbeddingHandle,
+    items: Vec<NormalizedEmbeddingItem>,
+    model_id: &str,
+    identify: bool,
+) -> Result<Value, ApiError> {
+    let texts = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            NormalizedEmbeddingItem::Text(text) if text.is_empty() => Err(ApiError::BadRequest {
+                message: format!("input[{index}] must not be empty"),
+                code: "invalid_input",
+            }),
+            NormalizedEmbeddingItem::Text(text) => Ok(text),
+            NormalizedEmbeddingItem::Image(_) => Err(ApiError::BadRequest {
+                message: format!(
+                    "input[{index}] is an image; the loaded embedding model '{model_id}' takes \
+                     text only on this route"
+                ),
+                code: "vision_unsupported",
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let counts = model.count_batch(&texts);
+    let window = model.max_context();
+    for (index, counts) in counts.iter().enumerate() {
+        check_embeddings_item_fits_window(index, counts.pre_truncation, window)?;
+    }
+    let prompt_tokens = counts.iter().map(|counts| counts.embedded).sum();
+    check_embeddings_total_tokens(prompt_tokens)?;
+    let (vectors, evidence) = if identify {
+        let (vectors, space, backend) = model
+            .encode_batch_identified(&texts)
+            .map_err(map_embedding_error)?;
+        (vectors, Some((space, backend)))
+    } else {
+        let vectors = model.encode_batch(&texts).map_err(map_embedding_error)?;
+        (vectors, None)
+    };
+    Ok(build_text_response(
+        model_id,
+        &vectors,
+        prompt_tokens as u64,
+        evidence,
+    ))
 }
 
 fn datum(index: usize, embedding: Vec<f32>) -> EmbeddingDatum {
