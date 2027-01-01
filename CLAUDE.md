@@ -243,7 +243,7 @@ current main during review, not just against the PR's own diff.
 ## What Not To Do
 
 - Do not guess the public API of any crate — read `src/lib.rs` first.
-- Do not add CUDA support or ONNX dependencies.
+- Do not add CUDA support to inference, or ONNX dependencies. Pretraining may have an optional CUDA backend (ADR-115).
 - Do not use `unwrap()` in library code.
 - Do not add comments explaining WHAT the code does.
 - Do not create new crates without explicit approval.
