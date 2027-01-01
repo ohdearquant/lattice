@@ -1,4 +1,4 @@
-use crate::piece_table::{RowIndex, hash_of};
+use crate::piece_table::RowIndex;
 use lattice_inference_core::InferenceError;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -29,9 +29,7 @@ impl MergeRows {
         for rank in 0..self.rows.len() {
             let pair = self.pair(rank);
             // A duplicate pair must keep its first (highest-priority) rank.
-            index.insert(hash_of(pair), rank as u32, |row| {
-                self.pair(row as usize) == pair
-            });
+            index.insert(pair, rank as u32, |row| self.pair(row as usize) == pair);
         }
         Ranks { rows: self, index }
     }
@@ -82,10 +80,7 @@ impl Node {
 fn pair_rank(ranks: &Ranks, combined: &str, split: usize) -> Option<usize> {
     let pair = (combined, split);
     let is_pair = |row| ranks.rows.pair(row as usize) == pair;
-    ranks
-        .index
-        .get(hash_of(pair), is_pair)
-        .map(|rank| rank as usize)
+    ranks.index.get(pair, is_pair).map(|rank| rank as usize)
 }
 
 pub(crate) fn apply(ranks: &Ranks, symbols: impl IntoIterator<Item = String>) -> Vec<String> {

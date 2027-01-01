@@ -3,12 +3,14 @@
 use crate::common::invert_vocab;
 use lattice_inference_core::InferenceError;
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash, RandomState};
 
 /// Row numbers found by the hash of their key. At most half of the slots are used.
 #[derive(Debug, Clone)]
 pub(crate) struct RowIndex {
     slots: Vec<u32>,
+    /// Random for each table, so a file cannot be made whose keys all meet in one slot.
+    hasher: RandomState,
 }
 
 impl RowIndex {
@@ -18,13 +20,14 @@ impl RowIndex {
     pub(crate) fn for_rows(rows: usize) -> Self {
         Self {
             slots: vec![Self::FREE; (rows * 2).next_power_of_two()],
+            hasher: RandomState::new(),
         }
     }
 
     /// The row `is_key` accepts, or the free slot where it would go.
-    fn probe(&self, hash: u64, is_key: impl Fn(u32) -> bool) -> Result<u32, usize> {
+    fn probe(&self, key: impl Hash, is_key: impl Fn(u32) -> bool) -> Result<u32, usize> {
         let mask = self.slots.len() - 1;
-        let mut slot = hash as usize & mask;
+        let mut slot = self.hasher.hash_one(key) as usize & mask;
         loop {
             match self.slots[slot] {
                 Self::FREE => return Err(slot),
@@ -34,13 +37,18 @@ impl RowIndex {
         }
     }
 
-    pub(crate) fn get(&self, hash: u64, is_key: impl Fn(u32) -> bool) -> Option<u32> {
-        self.probe(hash, is_key).ok()
+    pub(crate) fn get(&self, key: impl Hash, is_key: impl Fn(u32) -> bool) -> Option<u32> {
+        self.probe(key, is_key).ok()
     }
 
     /// Adds `row` and returns true, or returns false when its key is already there.
-    pub(crate) fn insert(&mut self, hash: u64, row: u32, is_key: impl Fn(u32) -> bool) -> bool {
-        match self.probe(hash, is_key) {
+    pub(crate) fn insert(
+        &mut self,
+        key: impl Hash,
+        row: u32,
+        is_key: impl Fn(u32) -> bool,
+    ) -> bool {
+        match self.probe(key, is_key) {
             Ok(_) => false,
             Err(slot) => {
                 self.slots[slot] = row;
@@ -48,12 +56,6 @@ impl RowIndex {
             }
         }
     }
-}
-
-pub(crate) fn hash_of(key: impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// A vocabulary in id order: the piece of an id, and the id of a piece.
@@ -117,7 +119,7 @@ impl PieceTable {
                     text, ends, index, ..
                 } = &mut table;
                 let is_piece = |row| piece_at(text, ends, row as usize) == Some(piece);
-                if !index.insert(hash_of(piece), id, is_piece) {
+                if !index.insert(piece, id, is_piece) {
                     return None;
                 }
             }
@@ -128,8 +130,7 @@ impl PieceTable {
 
     /// The id of `piece`. An empty piece is never found.
     pub(crate) fn id(&self, piece: &str) -> Option<u32> {
-        self.index
-            .get(hash_of(piece), |row| self.piece(row) == Some(piece))
+        self.index.get(piece, |row| self.piece(row) == Some(piece))
     }
 
     /// The piece of `id`, empty for an unused id below [`Self::slots`].
@@ -199,6 +200,18 @@ mod tests {
             assert_eq!(table.piece(7), None);
             assert_eq!(table.id("abb"), None);
         }
+    }
+
+    #[test]
+    fn two_tables_put_the_same_keys_in_different_slots() {
+        let slots = || {
+            let mut index = RowIndex::for_rows(64);
+            for row in 0..64 {
+                assert!(index.insert(row, row, |other| other == row));
+            }
+            index.slots
+        };
+        assert_ne!(slots(), slots());
     }
 
     #[test]
