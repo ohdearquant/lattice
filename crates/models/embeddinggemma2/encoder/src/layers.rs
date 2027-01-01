@@ -57,6 +57,14 @@ pub(crate) fn widen(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
+/// The cosines, then the sines, of `rows` positions: 256 values each for the layers that see a
+/// window, then 512 values each for the others.
+pub(crate) fn positions(rows: usize) -> Vec<f32> {
+    let Positions { mut sliding, full } = Positions::new(rows);
+    sliding.extend(full);
+    sliding
+}
+
 fn take<'a, T>(data: &mut &'a [T], n: usize) -> &'a [T] {
     let (slice, rest) = data.split_at(n);
     *data = rest;
@@ -64,22 +72,34 @@ fn take<'a, T>(data: &mut &'a [T], n: usize) -> &'a [T] {
 }
 
 pub(crate) struct Tower {
-    matrices: Vec<u16>,
+    matrices: Box<dyn AsRef<[u16]> + Send + Sync>,
     gains: Vec<f32>,
     positions: Positions,
 }
 
 impl Tower {
-    pub(crate) fn new(matrices: Vec<u16>, gains: &[u16]) -> Result<Self, Error> {
-        if matrices.len() != MATRICES || gains.len() != GAINS {
+    pub(crate) fn new(
+        matrices: impl AsRef<[u16]> + Send + Sync + 'static,
+        gains: &[u16],
+    ) -> Result<Self, Error> {
+        let values = matrices.as_ref();
+        if values.len() != MATRICES || gains.len() != GAINS {
             return Err(Error::Shape);
         }
-        require(matrices.iter().chain(gains).all(|x| x & 0x7f80 != 0x7f80))?;
+        require(values.iter().chain(gains).all(|x| x & 0x7f80 != 0x7f80))?;
         Ok(Self {
-            matrices,
+            matrices: Box::new(matrices),
             gains: gains.iter().copied().map(widen).collect(),
             positions: Positions::new(MAX_TOKENS),
         })
+    }
+
+    pub(crate) fn matrices(&self) -> &[u16] {
+        (*self.matrices).as_ref()
+    }
+
+    pub(crate) fn gains(&self) -> &[f32] {
+        &self.gains
     }
 
     /// The sums of the first `columns` output columns, which is [`W`] or [`OUT`].
@@ -335,7 +355,7 @@ impl Pass for Encode<'_, '_, '_> {
         let shared = space(&mut work.shared, need.shared);
         let mut w = Matrices {
             rows: m,
-            weights: &tower.matrices,
+            weights: tower.matrices(),
             panel: (space(&mut work.panel, F * GROUP), hardware),
             team,
         };

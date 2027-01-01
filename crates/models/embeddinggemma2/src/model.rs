@@ -20,7 +20,7 @@ use crate::checkpoint::Checkpoint;
 use crate::config::{EmbeddingGemma2Config, ImagePartsConfig, image_parts_config};
 use crate::image::{EmbeddingGemma2Rgb8Image, PreparedImage, prepare_image};
 use crate::metal::{MetalEmbeddingGemma2State, VisionTimings};
-use crate::vision::{LazyVision, SuccessCache, VisionStages, VisionWeights};
+use crate::vision::{LazyVision, VisionStages, VisionWeights};
 use crate::words::WordTable;
 use lattice_arch::encoder::Normalization;
 use lattice_arch::multimodal::placeholder_scatter::scatter_rows;
@@ -31,11 +31,12 @@ use lattice_tokenizer::common::{EmbeddingTokenCounts, Tokenizer};
 use lattice_tokenizer::gemma_bpe::GemmaBpeTokenizer;
 use lattice_weights::bounded_config::read_config_json_bounded;
 use lattice_weights::f32_weights::SafetensorsFile;
+use lattice_weights::file_text::FileText;
 use std::path::Path;
 use std::sync::Arc;
 use text::TextPass;
 
-mod text;
+pub(crate) mod text;
 
 /// Default token limit applied by [`EmbeddingGemma2Model::tokenize`]. Longer text is truncated,
 /// never rejected. See [`EmbeddingGemma2Model::with_max_tokens`] to change or remove it.
@@ -456,7 +457,7 @@ pub struct EmbeddingGemma2Model {
     checkpoint: Arc<Checkpoint>,
     /// The token table. Only the gathered rows are widened to f32.
     words: WordTable,
-    text: SuccessCache<TextPass>,
+    text: Arc<TextPass>,
     tokenizer: Option<TextTokenizer>,
     max_tokens: Option<usize>,
     vision: LazyVision,
@@ -534,6 +535,19 @@ impl EmbeddingGemma2Model {
                 dir.display()
             )));
         }
+        // The tokenizer comes first: its text and the matrices are then never in memory together.
+        let file = FileText::read(&tokenizer_path)?;
+        let text = file.text()?;
+        let tokenizer_input = observe.as_mut().map(|observer| {
+            lattice_weights::consumed::ConsumedBytes::capture(
+                text.as_bytes(),
+                "tokenizer.json",
+                *observer,
+            )
+        });
+        let tokenizer =
+            TextTokenizer::from_tokenizer_json_str(text, cfg.bos_token_id, cfg.eos_token_id)?;
+        drop(file);
         let checkpoint = Arc::new(Checkpoint::open(&weights_path)?);
         let (mut file, weights_input) = if let Some(observer) = observe.as_mut() {
             let (file, report) =
@@ -549,19 +563,7 @@ impl EmbeddingGemma2Model {
         };
         let mut model = Self::from_checkpoint(cfg, checkpoint, &mut file)?;
         drop(file);
-        let text = std::fs::read_to_string(&tokenizer_path).map_err(InferenceError::Io)?;
-        let tokenizer_input = observe.as_mut().map(|observer| {
-            lattice_weights::consumed::ConsumedBytes::capture(
-                text.as_bytes(),
-                "tokenizer.json",
-                *observer,
-            )
-        });
-        model.tokenizer = Some(TextTokenizer::from_tokenizer_json_str(
-            &text,
-            model.cfg.bos_token_id,
-            model.cfg.eos_token_id,
-        )?);
+        model.tokenizer = Some(tokenizer);
         model.image_parts = image_parts_config(&config_json, model.cfg.vocab_size);
         model.vision = LazyVision::from_checkpoint(
             config_json,
@@ -587,31 +589,26 @@ impl EmbeddingGemma2Model {
         checkpoint: Arc<Checkpoint>,
         file: &mut SafetensorsFile,
     ) -> Result<Self, InferenceError> {
-        let model = Self {
-            words: WordTable::new(file, &checkpoint, &cfg)?,
+        let words = WordTable::new(file, &checkpoint, &cfg)?;
+        let text = Arc::new(TextPass::load(file, &cfg)?);
+        checkpoint.unchanged()?;
+        Ok(Self {
+            words,
             cfg,
             checkpoint,
-            text: SuccessCache::default(),
+            text,
             tokenizer: None,
             max_tokens: Some(EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS),
             vision: LazyVision::unavailable(),
             image_parts: None,
             load_report: None,
             normalization: Normalization::L2,
-        };
-        // A build with Metal reads the layers for the CPU at the first call that runs there, so a
-        // program that embeds on the GPU holds one copy of them.
-        #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
-        model.text_pass()?;
-        Ok(model)
+        })
     }
 
-    fn text_pass(&self) -> Result<Arc<TextPass>, InferenceError> {
-        self.text.get_or_try_init(|| {
-            let pass = TextPass::load(&mut self.checkpoint.parse()?, &self.cfg)?;
-            self.checkpoint.unchanged()?;
-            Ok(pass)
-        })
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn text_pass(&self) -> &Arc<TextPass> {
+        &self.text
     }
 
     #[allow(
@@ -737,7 +734,7 @@ impl EmbeddingGemma2Model {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let width = widths.iter().copied().max().unwrap_or(1);
-        let sums = self.text_pass()?.sums(rows, width, should_cancel)?;
+        let sums = self.text.sums(rows, width, should_cancel)?;
         self.finish(&sums, rows.len() / self.cfg.hidden_size, widths)
     }
 
@@ -758,9 +755,9 @@ impl EmbeddingGemma2Model {
 
     /// As [`EmbeddingGemma2Model::encode_ids_batch`], on the GPU through `state`, which must have
     /// been built from this model. Consecutive sequences are packed into shared forward passes of
-    /// up to [`PACKED_FORWARD_MAX_TOKENS`] tokens, each one command buffer; a longer sequence runs
-    /// alone. Positions restart and attention stays within each sequence. Mean pooling and
-    /// normalization run on the host.
+    /// up to [`PACKED_FORWARD_MAX_TOKENS`] tokens; a longer sequence runs alone. Positions restart
+    /// and attention stays within each sequence, so every embedding has the bits it gets on the
+    /// CPU. Mean pooling and normalization run on the host.
     pub fn encode_ids_batch_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
@@ -775,36 +772,15 @@ impl EmbeddingGemma2Model {
             let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
             let ids: Vec<u32> = pack.iter().flatten().copied().collect();
             let embeddings = self.scaled_embeddings(&ids)?;
-            let states = state.forward_segments(&embeddings, &segments)?;
-            self.pool_segments(&states, &segments, width, &mut out)?;
+            for (sums, tokens) in state
+                .sums(&embeddings, &segments, width)?
+                .iter()
+                .zip(segments)
+            {
+                out.append(&mut self.finish(sums, tokens, &[width])?);
+            }
         }
         Ok(out)
-    }
-
-    /// Pools each packed sequence's rows of `states` (`[tokens, embedding_dim]`, sequences back
-    /// to back with token counts `segments`) at `width` and appends the embeddings to `out`.
-    fn pool_segments(
-        &self,
-        states: &[f32],
-        segments: &[usize],
-        width: usize,
-        out: &mut Vec<Vec<f32>>,
-    ) -> Result<(), InferenceError> {
-        let dim = self.cfg.embedding_dim;
-        let mut row = 0;
-        for &len in segments {
-            let rows = states.get(row * dim..(row + len) * dim).ok_or_else(|| {
-                InferenceError::Inference(
-                    "packed states are shorter than the packed rows".to_string(),
-                )
-            })?;
-            let mut v = self.pool_widths(rows, len, &[width])?;
-            out.push(v.pop().ok_or_else(|| {
-                InferenceError::Inference("packed encode produced no embedding".to_string())
-            })?);
-            row += len;
-        }
-        Ok(())
     }
 
     /// Builds the combined token layout from the ordered parts.
@@ -907,16 +883,6 @@ impl EmbeddingGemma2Model {
             }
         }
         Ok(())
-    }
-
-    /// As [`EmbeddingGemma2Model::finish`], from the rows `[tokens, embedding_dim]` themselves.
-    fn pool_widths(
-        &self,
-        states: &[f32],
-        tokens: usize,
-        widths: &[usize],
-    ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        self.finish(&row_sums(states, self.cfg.embedding_dim), tokens, widths)
     }
 
     /// The L2-normalized leading `width` dimensions, for each entry of `widths`, of the mean of
@@ -1058,7 +1024,7 @@ impl EmbeddingGemma2Model {
         let (input_ids, image_slots) = self.assemble_ids(parts, &soft_rows_per_part)?;
         let combined = self.combine_rows(&input_ids, &image_slots, &image_rows)?;
         let tokens = input_ids.len();
-        let states = self.text_pass()?.states(&combined, should_cancel)?;
+        let states = self.text.states(&combined, should_cancel)?;
         let sums = row_sums(&states, self.cfg.embedding_dim);
         let embeddings = self.finish(&sums, tokens, widths)?;
         let pre_normalization = sums.iter().map(|sum| sum / tokens as f32).collect();
@@ -1114,8 +1080,7 @@ impl EmbeddingGemma2Model {
         self.check_widths(widths)?;
         state.check_model(self)?;
         let combined = self.combine_external_rows(ids, rows)?;
-        let states = state.forward(&combined, ids.len())?;
-        self.pool_widths(&states, ids.len(), widths)
+        self.finish_metal(state, &combined, widths)
     }
 
     /// Hard-token rows with `rows` scattered over their placeholder positions.
@@ -1143,11 +1108,11 @@ impl EmbeddingGemma2Model {
     /// row-major `[ids.len(), embedding_dim]`.
     pub fn token_states(&self, ids: &[u32]) -> Result<Vec<f32>, InferenceError> {
         let rows = self.scaled_embeddings(ids)?;
-        self.text_pass()?.states(&rows, &mut || false)
+        self.text.states(&rows, &mut || false)
     }
 
-    /// Per-token states as [`EmbeddingGemma2Model::token_states`], computed on the GPU in f32
-    /// through `state`, which must have been built from this model with
+    /// Per-token states with the bits of [`EmbeddingGemma2Model::token_states`], computed on the
+    /// GPU through `state`, which must have been built from this model with
     /// [`MetalEmbeddingGemma2State::new`]. Requires macOS and the `metal-gpu` feature; the CPU
     /// path stays the default.
     ///
@@ -1159,12 +1124,11 @@ impl EmbeddingGemma2Model {
     ) -> Result<Vec<f32>, InferenceError> {
         state.check_model(self)?;
         let embeddings = self.scaled_embeddings(ids)?;
-        state.forward(&embeddings, ids.len())
+        state.states(&embeddings)
     }
 
-    /// As [`EmbeddingGemma2Model::encode_ids_at_widths`], with the forward pass on the GPU.
-    /// Mean pooling and normalization run on the host over the `[tokens, embedding_dim]` states
-    /// read back from the GPU.
+    /// As [`EmbeddingGemma2Model::encode_ids_at_widths`] and with the same bits, with the text
+    /// layers on the GPU. Mean pooling and normalization run on the host.
     pub fn encode_ids_at_widths_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
@@ -1172,8 +1136,21 @@ impl EmbeddingGemma2Model {
         widths: &[usize],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.check_widths(widths)?;
-        let states = self.token_states_metal(state, ids)?;
-        self.pool_widths(&states, ids.len(), widths)
+        state.check_model(self)?;
+        self.finish_metal(state, &self.scaled_embeddings(ids)?, widths)
+    }
+
+    /// One embedding per entry of `widths` of the input rows `rows`, which run on the GPU.
+    fn finish_metal(
+        &self,
+        state: &mut MetalEmbeddingGemma2State,
+        rows: &[f32],
+        widths: &[usize],
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let tokens = rows.len() / self.cfg.hidden_size;
+        let width = widths.iter().copied().max().unwrap_or(1);
+        let sums = state.sums(rows, &[tokens], width)?;
+        self.finish(&sums.concat(), tokens, widths)
     }
 
     /// Token embeddings times `embed_scale`, row-major `[ids.len(), hidden_size]`. Rejects an
@@ -1195,11 +1172,6 @@ impl EmbeddingGemma2Model {
         let mut h = vec![0f32; ids.len() * hidden];
         self.words.gather(ids, cfg.embed_scale, &mut h)?;
         Ok(h)
-    }
-
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-    pub(crate) fn checkpoint(&self) -> &Arc<Checkpoint> {
-        &self.checkpoint
     }
 }
 
@@ -1228,7 +1200,7 @@ fn packed_ranges(batch: &[Vec<u32>]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The sum of the `dim` wide rows, added in their order as the text encoder adds them.
-fn row_sums(states: &[f32], dim: usize) -> Vec<f32> {
+pub(crate) fn row_sums(states: &[f32], dim: usize) -> Vec<f32> {
     let mut sums = vec![0f32; dim];
     for row in states.chunks_exact(dim) {
         for (sum, v) in sums.iter_mut().zip(row) {

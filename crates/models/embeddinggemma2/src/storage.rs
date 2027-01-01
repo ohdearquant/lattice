@@ -1,90 +1,27 @@
-//! Page-aligned storage of the text-tower weights of the Metal state.
+//! Page-aligned memory for the matrices of the text layers.
 
+use lattice_encoder_embeddinggemma2::TextLayers;
 use lattice_inference_core::InferenceError;
 use lattice_weights::aligned_f32::AlignedF32;
-use std::ops::Deref;
 
-/// One large text-tower matrix in page-aligned storage, which a buffer of the Metal state wraps
-/// in place, so the matrix is resident once. Under test its release is recorded in [`drop_log`],
-/// so the recorded event is this storage's own drop, wherever the field that holds it is declared.
-#[derive(Debug)]
-pub(crate) struct WeightStorage(AlignedF32);
+/// The BF16 matrices on whole pages, which the GPU can read in place.
+pub(crate) struct Pages(AlignedF32);
 
-impl WeightStorage {
-    /// Move `values` into new page-aligned storage; `values` is released before this returns.
-    pub(crate) fn from_vec(values: Vec<f32>) -> Result<Self, InferenceError> {
-        let mut storage = AlignedF32::zeroed(values.len())?;
-        storage.copy_from_slice(&values);
-        Ok(Self(storage))
-    }
-
-    /// Bytes owned: whole pages, at least four per value.
-    pub(crate) fn allocation_bytes(&self) -> usize {
-        self.0.allocation_bytes()
+impl Pages {
+    pub(crate) fn new() -> Result<Self, InferenceError> {
+        const { assert!(TextLayers::MATRIX_VALUES.is_multiple_of(2)) };
+        AlignedF32::zeroed(TextLayers::MATRIX_VALUES / 2).map(Self)
     }
 }
 
-impl Deref for WeightStorage {
-    type Target = [f32];
-
-    fn deref(&self) -> &[f32] {
-        &self.0
+impl AsRef<[u16]> for Pages {
+    fn as_ref(&self) -> &[u16] {
+        bytemuck::cast_slice(&self.0)
     }
 }
 
-#[cfg(test)]
-impl Drop for WeightStorage {
-    fn drop(&mut self) {
-        drop_log::record(drop_log::WEIGHT_STORAGE);
-    }
-}
-
-/// Per-thread record of the order in which weight owners are released.
-#[cfg(test)]
-pub(crate) mod drop_log {
-    use std::cell::RefCell;
-
-    /// Recorded when a [`super::WeightStorage`] is released.
-    pub(crate) const WEIGHT_STORAGE: &str = "weight storage";
-    /// Recorded by a [`Probe`] with this label once a Metal state has released its weight buffers.
-    pub(crate) const METAL_BUFFERS: &str = "metal weight buffers";
-
-    std::thread_local! {
-        static EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(crate) fn record(event: &'static str) {
-        EVENTS.with(|events| events.borrow_mut().push(event));
-    }
-
-    /// Return and clear this thread's events.
-    pub(crate) fn take() -> Vec<&'static str> {
-        EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
-    }
-
-    /// Records its label when dropped.
-    pub(crate) struct Probe(pub(crate) &'static str);
-
-    impl Drop for Probe {
-        fn drop(&mut self) {
-            record(self.0);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lattice_weights::aligned_f32::PAGE_BYTES;
-
-    #[test]
-    fn storage_keeps_the_values_on_a_page_and_records_its_release() {
-        drop_log::take();
-        let storage = WeightStorage::from_vec(vec![1.0, -2.0, 3.5]).unwrap();
-        assert_eq!(&storage[..], &[1.0, -2.0, 3.5]);
-        assert_eq!(storage.as_ptr() as usize % PAGE_BYTES, 0);
-        assert!(drop_log::take().is_empty());
-        drop(storage);
-        assert_eq!(drop_log::take(), vec![drop_log::WEIGHT_STORAGE]);
+impl AsMut<[u16]> for Pages {
+    fn as_mut(&mut self) -> &mut [u16] {
+        bytemuck::cast_slice_mut(&mut self.0)
     }
 }

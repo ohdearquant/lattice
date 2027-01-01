@@ -260,6 +260,45 @@ fn the_published_checkpoint_gives_the_bits_of_the_converted_file() {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[test]
+#[ignore = "requires the published checkpoint and a Metal device"]
+fn the_gpu_gives_the_bits_of_the_processor_with_the_published_weights() {
+    use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
+    use lattice_model_embeddinggemma2::model::{EmbeddingGemma2Model, EmbeddingGemma2Task};
+
+    let _gpu = lattice_metal_runtime::measurement::gpu_test_lock();
+    let directory = std::env::var_os("EG2_MODEL_DIR").unwrap();
+    let model = EmbeddingGemma2Model::from_model_dir(directory.as_ref()).unwrap();
+    let mut gpu = MetalEmbeddingGemma2State::new(&model).unwrap();
+    let sentence = "The release moved to next week, so the dinner on Friday stays. ";
+    let batch: Vec<_> = [0, 1, 2, 7, 40, 200]
+        .into_iter()
+        .map(|n| {
+            let text = format!("{}换行\n和标记<eos> 🐈", sentence.repeat(n));
+            model
+                .tokenize(&EmbeddingGemma2Task::Document.format(&text))
+                .unwrap()
+        })
+        .collect();
+    // The last one is longer than the rows that one command takes.
+    assert!(batch[5].len() > 2048);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for width in [512, 768] {
+        let cpu = model.encode_ids_batch(&batch, width).unwrap();
+        let together = model
+            .encode_ids_batch_metal(&mut gpu, &batch, width)
+            .unwrap();
+        for ((ids, want), row) in batch.iter().zip(&cpu).zip(&together) {
+            assert_eq!(bits(row), bits(want), "{} tokens in a batch", ids.len());
+            let alone = model
+                .encode_ids_at_widths_metal(&mut gpu, ids, &[width])
+                .unwrap();
+            assert_eq!(bits(&alone[0]), bits(want), "{} tokens alone", ids.len());
+        }
+    }
+}
+
 struct Loan {
     width: usize,
     refuse: bool,

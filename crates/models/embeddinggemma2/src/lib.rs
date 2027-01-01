@@ -15,7 +15,7 @@ pub mod model;
 mod space;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod storage;
-#[cfg(feature = "test-utils")]
+#[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod test_support;
 mod vision;
@@ -44,4 +44,8 @@ pub mod shaders {
     pub const GEMM_F32_SG: &str = lattice_metal_runtime::msl::GEMM_F32_SG;
     /// The unchanged `attention_sg_hd64.metal` source.
     pub const ATTENTION_SG_HD64: &str = include_str!("../shaders/attention_sg_hd64.metal");
+    /// The unchanged `eg2_text.metal` source.
+    pub const TEXT: &str = include_str!("../shaders/eg2_text.metal");
+    /// The unchanged `eg2_text_tensor.metal` source.
+    pub const TEXT_TENSOR: &str = include_str!("../shaders/eg2_text_tensor.metal");
 }
