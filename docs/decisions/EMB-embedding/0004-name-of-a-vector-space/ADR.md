@@ -89,12 +89,17 @@ of them change, the name of both changes.
 The processor or the graphics processor is not in the name. The result tells for each vector where it was computed, if
 that is known. The text, the path of the files and other names of the model are not in it either.
 
+This rests on a prediction: with one name, each processor stays less than 1e-3 away from the same stored vectors,
+measured as 1 minus the cosine. If a model reaches that limit on one kind of processor, the processor goes back into the
+name for that class of models. Four BERT models were measured on arm64 and x86-64 and stay under
+it ([appendix 07](appendix/07-one-name-on-two-processors.md)). The other models are open.
+
 A change of the code can move vectors although nothing in the table changes. For that each family has an output
 revision, for example `bert-native-output-v2`. A change that moves vectors raises it. No test can find a forgotten one,
 so the description of such a change says which revision it raises or why it raises none.
 
-Violated when: a change moves the vectors of a model and its name stays, or a setting that was asked for and ignored
-changes the name.
+Violated when: a change moves the vectors of a model and its name stays, a setting that was asked for and ignored changes
+the name, or a model reaches the limit on one kind of processor and the processor stays out of its name.
 
 ### D5: There is one way to write a name
 
@@ -181,6 +186,7 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
 - D2 test `native/identity/tests/load.rs::tensor_data_only_edit_is_invisible_to_header_and_visible_to_default_full`
 - D2 test `native/identity/tests/load.rs::digest_requests_and_same_open_replacements_bind_the_real_successful_model`
 - D2 appendix 02
+- D2 test `native/identity/qwen_tests.rs::qwen_index_mapping_and_copy_bind_identified_vectors`
 - D3 test `native/identity/tests.rs::native_identity_survives_nested_hits_after_file_replacement`
 - D3 test `native/identity/tests/load.rs::concurrent_initialization_publishes_one_identity`
 - D3 test `cached/tests.rs::identity_cache_forwards_misses_and_never_relabels_hits`
@@ -188,7 +194,10 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
 - D4 test `native/identity/tests/load.rs::valid_header_size_config_and_tokenizer_changes_have_independent_ids`
 - D4 test `native/identity/tests.rs::paraphrase_truncation_limit_is_pinned_to_its_identity_version`
 - D4 test `native/identity/gemma_tests.rs::gemma_identified_batch_reports_its_backend_per_vector`
+- D4 test `crates/embed/tests/embed_drift_baseline.rs::embedding_drift_vs_frozen_baselines`, run on arm64 and x86-64
+- D4 appendix 07
 - D5 test `crates/arch/src/embedding_space/tests.rs::canonical_golden_all_fields_and_types`
+- D5 test `crates/arch/src/embedding_space/tests.rs::index_artifact_uses_appended_wire_tag`
 - D5 test `crates/arch/src/embedding_space/tests.rs::malformed_recipes_are_separate_from_sensitivity`
 - D5 test `native/identity/tests/tokenizer.rs::hash_led_merges_change_the_identity_and_other_merges_files_keep_theirs`
 - D6 test `native/identity/tests.rs::every_embedding_model_has_the_expected_identity_family`
@@ -206,6 +215,8 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
   Issue 3460.
 - D4: BERT models will move to the exact GELU function. That raises the revision of the BERT family, and every stored
   vector of such a model has to be computed again. Issue 4114.
+- D4: the distance between processors is not measured for Qwen3-Embedding and EmbeddingGemma 2, and not between the
+  processor and the graphics processor. Issue 4124.
 - D5: `EncoderIdentity` in `lattice-arch` describes the same settings for a model in memory. It is no name for storing.
   Whether the two become one is not decided. Issue 4121.
 - D6: an image in EmbeddingGemma 2 has no name yet. Issue 4126.
@@ -223,3 +234,4 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
 | 04  | [04-the-bytes-of-a-name.md](appendix/04-the-bytes-of-a-name.md)                                               | specification | The bytes that are hashed, and the printed form                   |
 | 05  | [05-what-goes-into-a-name.md](appendix/05-what-goes-into-a-name.md)                                           | specification | The files and settings of each family                             |
 | 06  | [06-the-name-on-the-command-line-and-over-http.md](appendix/06-the-name-on-the-command-line-and-over-http.md) | specification | How to ask for a name, and what comes back                        |
+| 07  | [07-one-name-on-two-processors.md](appendix/07-one-name-on-two-processors.md)                                 | evidence      | How far four models are from stored vectors on arm64 and x86-64   |
