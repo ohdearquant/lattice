@@ -45,6 +45,8 @@ documentation says about them, so also check these against the code being releas
 - [ ] `docs/capability-matrix.md` and `docs/cli-tools.md`: every `lattice` command.
 - [ ] `docs/serve-http-api.md`: every HTTP route.
 - [ ] `docs/getting-started.md`: the install commands, feature flags and the `lattice-embed` version.
+- [ ] `docs/performance.md`: measured on the code of this release, or the previous rows kept with their
+      version and date.
 - [ ] `docs/ROADMAP.md`: what this release finished is no longer listed as next.
 - [ ] `docs/releases/v{VERSION}.md`: written, with the breaking changes first.
 

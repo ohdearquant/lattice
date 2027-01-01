@@ -139,7 +139,8 @@ The [installation guide](apps/macos/INSTALL.md) covers building, installing and 
 ## Benchmarks
 
 Performance depends on hardware, model and context length, so measure on your own machine.
-[docs/benchmarks.md](docs/benchmarks.md) explains the methods and the recorded results. For
+[docs/performance.md](docs/performance.md) compares CPU embedding with ONNX Runtime, PyTorch,
+llama.cpp and OpenVINO. [docs/benchmarks.md](docs/benchmarks.md) explains the methods. For
 example, this runs the vector-math benchmarks and needs no model:
 
 ```bash
@@ -157,6 +158,7 @@ cargo bench -p lattice-embed --bench simd
 | [Quantization](docs/q4-quantization.md)    | 4-bit and QuaRot conversion with a quality check              |
 | [Examples](docs/examples.md)               | Code samples for common tasks                                 |
 | [Architecture](docs/architecture.md)       | Crates, dependencies and design                               |
+| [CPU performance](docs/performance.md)     | Embedding time and memory beside other engines, by release    |
 | [Benchmarks](docs/benchmarks.md)           | Methods and results                                           |
 | [Roadmap](docs/ROADMAP.md)                 | What comes next                                               |
 | [Contributing](docs/CONTRIBUTING.md)       | Building, testing and pull requests                           |
