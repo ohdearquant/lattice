@@ -9,7 +9,7 @@ use crate::bpe::{
     BpeTokenizer, VocabFormat,
     merge::{MergeRows, Ranks},
 };
-use crate::piece_table::{PieceRow, PieceTable};
+use crate::piece_table::PieceTable;
 use crate::sentencepiece::SentencePieceTokenizer;
 use crate::wordpiece::WordPieceTokenizer;
 use lattice_inference_core::InferenceError;
@@ -1344,31 +1344,27 @@ impl<'a> JsonParser<'a> {
     }
 
     /// Read an object of ids by piece, or `None` at the first thing that is not one or for a
-    /// vocabulary [`PieceTable::from_rows`] leaves to the tree.
+    /// vocabulary [`PieceTable::end_piece`] leaves to the tree.
     fn parse_piece_table(&mut self) -> Option<PieceTable> {
         self.skip_whitespace();
         if self.next()? != b'{' {
             return None;
         }
-        let mut text = String::new();
-        let mut rows = Vec::new();
+        let mut table = PieceTable::new();
         loop {
             self.skip_whitespace();
             if self.peek()? == b'}' {
                 self.pos += 1;
                 break;
             }
-            let start = u32::try_from(text.len()).ok()?;
-            self.parse_string_onto(&mut text).ok()?;
-            let end = u32::try_from(text.len()).ok()?;
+            self.parse_string_onto(table.text()).ok()?;
             self.skip_whitespace();
             if self.next()? != b':' {
                 return None;
             }
             self.skip_whitespace();
             let id = self.parse_number().ok()?.as_u64()?;
-            let id = u32::try_from(id).ok()?;
-            rows.push(PieceRow { start, end, id });
+            table.end_piece(u32::try_from(id).ok()?)?;
             self.skip_whitespace();
             match self.next()? {
                 b',' => {}
@@ -1376,7 +1372,7 @@ impl<'a> JsonParser<'a> {
                 _ => return None,
             }
         }
-        PieceTable::from_rows(&text, rows)
+        table.indexed()
     }
 
     /// Read an array of merges, each `"left right"` or `["left", "right"]`, or `None` at the first

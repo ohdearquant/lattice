@@ -87,20 +87,25 @@ pub(crate) fn check_declared<T: TensorSource + ?Sized>(
     Ok(())
 }
 
-/// Fills `out` with the values of a BF16 tensor of the shape `expected`.
+/// Fills `out` with the values of a BF16 tensor of the shape `expected`, from the value `from` on.
 pub(crate) fn load_bf16_tensor(
     source: &mut SafetensorsFile,
     name: &str,
     expected: &[usize],
+    from: usize,
     out: &mut [u16],
 ) -> Result<(), InferenceError> {
     check_declared(source, name, expected)?;
     let (pairs, []) = safetensors_bf16_payload(source, name)?.as_chunks::<2>() else {
         return Err(wrong_length(name, expected));
     };
-    if pairs.len() != out.len() {
+    if pairs.len() != expected.iter().product::<usize>() {
         return Err(wrong_length(name, expected));
     }
+    let pairs = pairs
+        .get(from..)
+        .and_then(|rest| rest.get(..out.len()))
+        .ok_or_else(|| wrong_length(name, expected))?;
     for (value, pair) in out.iter_mut().zip(pairs) {
         *value = u16::from_le_bytes(*pair);
     }

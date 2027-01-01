@@ -1,7 +1,7 @@
 //! The text layers over input rows the caller prepared, for a program that reads the published
 //! checkpoint itself or puts other rows, such as image rows, between the words.
-use crate::layers::{GAINS, MATRICES, OUT, Tower, W, Workspace, positions};
-use crate::tensors::{self, PER_LAYER};
+use crate::layers::{F, GAINS, MATRICES, OUT, Tower, W, Workspace, positions};
+use crate::tensors;
 use crate::{Error, model_result};
 use lattice_encoder::kernels::PANEL;
 
@@ -22,12 +22,13 @@ impl TextLayers {
     pub const MATRIX_VALUES: usize = MATRICES;
 
     /// Reads the layers of the published checkpoint. `tensor` gets a name without the prefix
-    /// `language_model.`, the shape of that tensor and the memory for its BF16 values.
+    /// `language_model.`, the shape of that tensor, a place in it, and the memory for the BF16
+    /// values from that place on. One tensor is read in 24 parts, every other one whole.
     ///
     /// # Errors
     /// Passes on an error of `tensor`. Refuses a value that is not finite.
     pub fn read<E: From<Error>>(
-        tensor: impl FnMut(&str, &[usize], &mut [u16]) -> Result<(), E>,
+        tensor: impl FnMut(&str, &[usize], usize, &mut [u16]) -> Result<(), E>,
     ) -> Result<Self, E> {
         Self::read_into(vec![0u16; MATRICES], tensor)
     }
@@ -40,47 +41,32 @@ impl TextLayers {
     /// As [`TextLayers::read`]. Refuses memory of another length.
     pub fn read_into<E: From<Error>>(
         mut memory: impl AsRef<[u16]> + AsMut<[u16]> + Send + Sync + 'static,
-        mut tensor: impl FnMut(&str, &[usize], &mut [u16]) -> Result<(), E>,
+        mut tensor: impl FnMut(&str, &[usize], usize, &mut [u16]) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut gains = Vec::with_capacity(GAINS);
         for (name, count) in tensors::gains() {
             let from = gains.len();
             gains.resize(from + count, 0);
-            tensor(&name, &[count], &mut gains[from..])?;
+            tensor(&name, &[count], 0, &mut gains[from..])?;
         }
         let mut rest = memory.as_mut();
         let mut panel = Vec::new();
         // One buffer for all of them: freed blocks of this size can stay with the process.
-        let mut own = Vec::new();
-        let mut per_layer = Vec::new();
+        let mut values = Vec::with_capacity(W * F);
         for matrix in tensors::matrices() {
+            let part = matrix.values();
+            values.resize(part.len(), 0);
             let shape = [matrix.outer, matrix.inner];
-            let count = matrix.outer * matrix.inner;
-            let values = if matrix.name == PER_LAYER {
-                if per_layer.is_empty() {
-                    per_layer.resize(count, 0);
-                    tensor(&matrix.name, &shape, &mut per_layer)?;
-                }
-                &per_layer
-            } else {
-                own.resize(count, 0);
-                tensor(&matrix.name, &shape, &mut own)?;
-                &own
-            };
+            tensor(&matrix.name, &shape, part.start, &mut values)?;
             panel.resize(matrix.inner * PANEL, 0);
-            tensors::pack(
-                &values[matrix.values()],
-                matrix.inner,
-                &mut panel,
-                |turned| {
-                    let (panel, later) = std::mem::take(&mut rest)
-                        .split_at_mut_checked(turned.len())
-                        .ok_or(Error::File(MEMORY))?;
-                    panel.copy_from_slice(turned);
-                    rest = later;
-                    Ok::<_, E>(())
-                },
-            )?;
+            tensors::pack(&values, matrix.inner, &mut panel, |turned| {
+                let (panel, later) = std::mem::take(&mut rest)
+                    .split_at_mut_checked(turned.len())
+                    .ok_or(Error::File(MEMORY))?;
+                panel.copy_from_slice(turned);
+                rest = later;
+                Ok::<_, E>(())
+            })?;
         }
         if !rest.is_empty() {
             return Err(Error::File(MEMORY).into());

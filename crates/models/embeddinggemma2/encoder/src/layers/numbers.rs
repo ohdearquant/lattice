@@ -2,7 +2,7 @@
 use super::W;
 use lattice_encoder::lanes::Lanes;
 
-pub(super) struct Positions {
+pub(crate) struct Positions {
     pub(super) sliding: Vec<f32>,
     pub(super) full: Vec<f32>,
 }
@@ -13,10 +13,6 @@ impl Positions {
             sliding: table(rows, 256, 10_000.),
             full: table(rows, 512, 1_000_000.),
         }
-    }
-
-    pub(super) fn rows(&self) -> usize {
-        self.full.len() / W
     }
 
     pub(super) fn turn(&self, rows: &mut [f32], width: usize, dim: usize) {

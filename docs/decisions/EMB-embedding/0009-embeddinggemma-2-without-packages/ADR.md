@@ -232,8 +232,9 @@ limits of a text are then the work of the caller.
 
 On the graphics processor of an Apple machine `lattice-model-embeddinggemma2` runs the same layers with programs of its
 own. They read the matrices of `TextLayers` where they lie, in 16 bits, so there is no second copy of them. `lattice embed`
-with one short sentence took at most 352 MB there on an Apple M6, where version 0.24 took 1,115 MB. Every sum is
-added in the order of the processor, and the tests compare the two bit by bit, each text alone and in a batch. D3 promises
+with one short sentence took at most 331 MB there on an Apple M6, where version 0.24 took 1,116 MB. Every sum is
+added in the order of the processor, and the tests compare the two bit by bit, each text alone and in a batch. A sum that
+is not finite is an error on both, whichever columns the caller asked for. D3 promises
 no more than its limit between the two, because another graphics processor can round differently. There is no request to
 stop on this path. Up to 2,048 rows are two commands, the first of them one layer. Above that each layer is a command of
 its own, so that the screen is still drawn.

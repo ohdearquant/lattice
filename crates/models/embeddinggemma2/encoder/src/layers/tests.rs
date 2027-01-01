@@ -76,7 +76,7 @@ fn gate_bounds() {
 fn positions_match_the_model_angle() {
     const ROWS: usize = 8192;
     let angles = Positions::new(ROWS);
-    assert_eq!(angles.rows(), ROWS);
+    assert_eq!(angles.full.len(), ROWS * W);
     for (table, d, theta) in [
         (&angles.sliding, 256, 1e4_f64),
         (&angles.full, 512, 1e6_f64),
@@ -251,10 +251,7 @@ fn refuses_invalid_shapes_and_checks_stop() {
     let tiny = Tower {
         matrices: Box::new(Vec::new()),
         gains: vec![1.; W],
-        positions: Positions {
-            sliding: Vec::new(),
-            full: Vec::new(),
-        },
+        positions: OnceLock::new(),
     };
     let mut work = Workspace::default();
     for rows in [&[][..], &[0.; 3], &[0.; W + 1]] {

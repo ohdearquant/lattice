@@ -30,7 +30,7 @@ fn pass() -> &'static Arc<TextPass> {
     static PASS: OnceLock<Arc<TextPass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let mut seed = 0;
-        let layers = TextLayers::read_into(Pages::new().unwrap(), |name, shape, out| {
+        let layers = TextLayers::read_into(Pages::new().unwrap(), |name, shape, _, out| {
             // A query norm near the published one keeps several keys in the softmax.
             let (middle, spread) = match name {
                 _ if shape.len() == 2 => (0.0, 0.1),
@@ -199,4 +199,33 @@ fn buffers_grow_in_steps_up_to_a_full_pack() {
         assert_eq!(capacity(rows), step);
     }
     assert_eq!(capacity(1025), 1025);
+}
+
+/// Every output row is finite here, and the sum of the second column is not. It is an error even
+/// where the caller asks for the first column alone.
+#[test]
+fn a_sum_out_of_range_is_refused_as_on_the_cpu() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let layers = TextLayers::read_into(Pages::new().unwrap(), |name, shape, _, out| {
+        out.fill(if shape.len() == 1 { 0x3f80 } else { 0 });
+        if name == "embedding_projection.weight" {
+            (out[0], out[W as usize]) = (0x3f80, 0x7f40);
+        }
+        Ok::<_, lattice_encoder_embeddinggemma2::Error>(())
+    });
+    let pass = Arc::new(TextPass::Encoder(layers.unwrap()));
+    let rows = vec![1.0; 2 * W as usize];
+    let go = &mut || false;
+    assert!(pass.sums(&rows[..W as usize], 1, go).is_ok());
+    assert!(pass.sums(&rows, 1, go).is_err());
+    assert!(pass.states(&rows, go).is_err());
+    for units in [true, false] {
+        let mut state = TextState::with_units(&pass, units).unwrap();
+        assert!(state.sums(&rows, &[1, 1], 1).is_ok());
+        assert!(state.sums(&rows, &[2], 1).is_err());
+        assert!(state.states(&rows).is_err());
+    }
 }

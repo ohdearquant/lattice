@@ -30,8 +30,8 @@ impl TextPass {
         let memory = crate::storage::Pages::new()?;
         #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
         let memory = vec![0u16; TextLayers::MATRIX_VALUES];
-        TextLayers::read_into(memory, |name, shape, out| {
-            load_bf16_tensor(file, &format!("{prefix}{name}"), shape, out).map_err(ReadError)
+        TextLayers::read_into(memory, |name, shape, from, out| {
+            load_bf16_tensor(file, &format!("{prefix}{name}"), shape, from, out).map_err(ReadError)
         })
         .map(Self::Encoder)
         .map_err(|ReadError(error)| error)

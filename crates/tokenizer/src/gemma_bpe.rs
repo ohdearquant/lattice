@@ -1073,13 +1073,15 @@ mod tests {
         let file = |model: &str| {
             unknown_spelling_fixture("", "").replace(r#""vocab":{},"merges":[]"#, model)
         };
-        let vocab = r#""vocab":{"<pad>":0,"a":2,"b":1,"\u2581":3,"ab":5,"\u2581ab":4,"<unk>":7}"#;
+        let vocab = r#""vocab":{"<pad>":0,"b":1,"a":2,"\u2581":3,"\u2581ab":4,"ab":5,"<unk>":7}"#;
         let lifted = [
             format!(r#"{vocab},"merges":["a b",["\u2581","ab"],"a b"]"#),
             format!(r#""merges": [ ["a" , "b"] , ] , {vocab}"#),
             format!(r#""vocab":{{"a":0}},"merges":["b a"],{vocab},"merges":["a b"]"#),
         ];
         let from_tree = [
+            // Ids that do not rise.
+            r#""vocab":{"b":1,"a":0,"ab":2},"merges":["a b"]"#.to_owned(),
             // A repeated piece keeps its last id.
             r#""vocab":{"a":0,"b":1,"a":2},"merges":["a b"]"#.to_owned(),
             r#""vocab":{"a":0,"b":0},"merges":["a b"]"#.to_owned(),

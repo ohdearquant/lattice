@@ -42,6 +42,9 @@ const WINDOW: u32 = 512;
 /// Most rows of a pass in two commands.
 const NEAR: u32 = 2048;
 
+/// Most rows of a pass. The matrix units take a place in a buffer as a signed 32-bit number.
+const MOST_ROWS: usize = i32::MAX as usize / (2 * F as usize);
+
 /// A matrix product in groups of `columns` by `rows` results.
 struct Product {
     pipeline: ComputePipelineState,
@@ -187,6 +190,16 @@ fn capacity(rows: usize) -> usize {
     if rows <= middle { middle } else { top }
 }
 
+/// The sum of each column of `states`. As on the CPU one that is not finite is an error, whichever
+/// columns the caller wants. It is not finite either if a single value is not.
+fn finite_sums(states: &[f32], columns: u32) -> Result<Vec<f32>> {
+    let sums = row_sums(states, columns as usize);
+    if sums.iter().all(|v| v.is_finite()) {
+        return Ok(sums);
+    }
+    Err(runtime("forward pass produced a non-finite value"))
+}
+
 /// How far the encoding of a pass has come in the matrices and in the gains.
 #[derive(Clone, Copy)]
 struct Position {
@@ -259,9 +272,9 @@ impl TextState {
                 .map(|len| {
                     let (own, later) = states.split_at(len * columns as usize);
                     states = later;
-                    let mut sums = row_sums(own, columns as usize);
+                    let mut sums = finite_sums(own, columns)?;
                     sums.truncate(width);
-                    sums
+                    Ok(sums)
                 })
                 .collect()
         })
@@ -269,7 +282,10 @@ impl TextState {
 
     /// Every output row of one text.
     pub(super) fn states(&mut self, rows: &[f32]) -> Result<Vec<f32>> {
-        self.run(rows, &[rows.len() / W as usize], OUT, <[f32]>::to_vec)
+        self.run(rows, &[rows.len() / W as usize], OUT, |states| {
+            finite_sums(states, OUT)?;
+            Ok(states.to_vec())
+        })
     }
 
     /// Hands the first `columns` values of every output row to `read`.
@@ -278,7 +294,7 @@ impl TextState {
         rows: &[f32],
         lengths: &[usize],
         columns: u32,
-        read: impl FnOnce(&[f32]) -> T,
+        read: impl FnOnce(&[f32]) -> Result<T>,
     ) -> Result<T> {
         if lengths.is_empty() || lengths.contains(&0) {
             return Err(invalid("cannot embed an empty token sequence"));
@@ -289,6 +305,9 @@ impl TextState {
         let count = count
             .filter(|n| n.checked_mul(W as usize) == Some(rows.len()))
             .ok_or_else(|| invalid(format!("the input must hold {W} values per token")))?;
+        if count > MOST_ROWS {
+            return Err(invalid(format!("{count} tokens are more than {MOST_ROWS}")));
+        }
         if !rows.iter().all(|v| v.is_finite()) {
             return Err(invalid("the input contains a non-finite value"));
         }
@@ -322,11 +341,7 @@ impl TextState {
                 self.ctx.run(|enc| encode(enc, layer..layer + 1))?;
             }
         }
-        let states = as_f32(&scratch.packed, count * columns as usize)?;
-        if !states.iter().all(|v| v.is_finite()) {
-            return Err(runtime("forward pass produced a non-finite value"));
-        }
-        let result = read(states);
+        let result = read(as_f32(&scratch.packed, count * columns as usize)?)?;
         if scratch.rows <= PACKED_FORWARD_MAX_TOKENS {
             self.scratch = Some(scratch);
         }
