@@ -19,29 +19,48 @@ trap 'rm -rf "$tmp"' EXIT
 
 compile() {
     rustc --edition 2024 --target x86_64-unknown-linux-gnu --crate-type rlib -C opt-level=3 \
-        -C codegen-units="$units" --emit asm,metadata --out-dir "$tmp/$units" "$@"
+        -C codegen-units="$units" --emit asm,metadata "$@"
 }
 
-# The two passes of a model are compiled with the crate of that model. Inlining depends on how a
-# crate is divided: 16 units is the default, 1 is common in releases.
-for units in 1 16; do
-    mkdir "$tmp/$units"
-    compile --crate-name lattice_encoder "$root/crates/encoder/src/lib.rs"
-    compile --crate-name lattice_encoder_e5_small \
-        --extern lattice_encoder="$tmp/$units/liblattice_encoder.rmeta" \
-        "$root/crates/models/bert/encoder/src/lib.rs"
-    awk -v units="$units" '
+# Keep the shared assembly in the scan for unexpected calls. Only the selected model can
+# satisfy its own two instruction counts, even when both models use the same shared build.
+check_model() {
+    case "$model" in
+        lattice-encoder-e5-small) crate=lattice_encoder_e5_small; family=bert ;;
+        lattice-encoder-embeddinggemma2) crate=lattice_encoder_embeddinggemma2; family=embeddinggemma2 ;;
+        *) echo "Unknown encoder $model" >&2; exit 2 ;;
+    esac
+    mkdir "$dir/$model"
+    compile --out-dir "$dir/$model" --crate-name "$crate" \
+        --extern lattice_encoder="$dir/liblattice_encoder.rmeta" \
+        "$root/crates/models/$family/encoder/src/lib.rs"
+    awk -v encoder="$model" -v units="$units" '
         # A symbol owns the lines from its label to its .size line.
         FNR == 1 || $1 == ".size" { name = "" }
         /^[A-Za-z_$][^ \t:]*:/ { name = $1; sub(/:.*/, "", name); sub(/\.llvm\.[0-9]+$/, "", name) }
         /fmaf/ {
-            if (name ~ /^_[RZ]N.*15lattice_encoder5lanes8dispatch(17h[0-9a-f]+E)?$/) other++
-            else { print "C library fused multiply-add in " (name ? name : "unknown code: " $0); bad = 1 }
+            if (name !~ /^_[RZ]N.*15lattice_encoder5lanes8dispatch(17h[0-9a-f]+E)?$/) {
+                print encoder " has C library fused multiply-add in " (name ? name : "unknown code: " $0)
+                bad = 1
+            } else if (own) other++
         }
-        $1 ~ /^vfmadd/ && name ~ /^_[RZ]N.*15lattice_encoder5lanes8dispatch5fused(17h[0-9a-f]+E)?$/ { fused++ }
+        own && $1 ~ /^vfmadd/ && name ~ /^_[RZ]N.*15lattice_encoder5lanes8dispatch5fused(17h[0-9a-f]+E)?$/ { fused++ }
         END {
-            if (!other || !fused) { print "The two forward passes were not found"; bad = 1 }
-            if (!bad) print "Encoder with AVX2 and FMA, " units " codegen units: " fused " fused instructions, no fmaf outside the pass for other processors"
+            if (!other || !fused) { print encoder " lacks one or both forward passes"; bad = 1 }
+            if (!bad) print encoder " with AVX2 and FMA, " units " codegen units: " fused " fused instructions, no fmaf outside the pass for other processors"
             exit bad
-        }' "$tmp/$units"/*.s
+        }' "$dir"/*.s own=1 "$dir/$model"/*.s
+}
+
+if [ "$#" -eq 0 ]; then
+    set -- lattice-encoder-e5-small lattice-encoder-embeddinggemma2
+fi
+# Inlining depends on how a crate is divided. Check both a single unit and the default 16.
+for units in 1 16; do
+    dir=$tmp/$units
+    mkdir "$dir"
+    compile --out-dir "$dir" --crate-name lattice_encoder "$root/crates/encoder/src/lib.rs"
+    for model do
+        check_model
+    done
 done

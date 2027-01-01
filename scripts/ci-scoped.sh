@@ -88,8 +88,12 @@ if in_scope lattice-embed; then
     ./scripts/check-embed-minimal.sh
 fi
 
-if in_scope lattice-encoder-e5-small && [ "$(uname -sm)" = "Linux x86_64" ]; then
-    ./scripts/check-encoder-fma.sh
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    set --
+    for encoder in lattice-encoder-e5-small lattice-encoder-embeddinggemma2; do
+        if in_scope "$encoder"; then set -- "$@" "$encoder"; fi
+    done
+    if [ "$#" -gt 0 ]; then ./scripts/check-encoder-fma.sh "$@"; fi
 fi
 
 if in_scope lattice-inference || in_scope lattice-embed; then

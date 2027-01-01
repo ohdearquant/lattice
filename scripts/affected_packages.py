@@ -118,6 +118,9 @@ def scope(
         candidates = [n for n, d in dirs.items() if d != "." and (path + "/").startswith(d + "/")]
         if candidates:
             owners.add(max(candidates, key=lambda n: len(dirs[n])))
+        elif path == "scripts/check-encoder-fma.sh":
+            # A change to the assembly check must exercise both users of the shared kernels.
+            owners.add("lattice-encoder")
         elif path in SCOPE_INPUTS or not (path.startswith(NO_BUILD_DIRS) or path in NO_BUILD_FILES):
             wide.append(path)
     if wide:
