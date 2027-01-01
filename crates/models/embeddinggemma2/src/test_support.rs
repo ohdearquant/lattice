@@ -1,4 +1,4 @@
-//! A synthetic EmbeddingGemma 2 checkpoint for native identity tests.
+//! A synthetic EmbeddingGemma 2 checkpoint for tests that load a model from a directory.
 //!
 //! The CPU text encoder runs the published shape only, so the text layers have that shape. Their
 //! matrices are zero and lie in a hole of the file, which then takes a few pages on disk. A vector
@@ -30,6 +30,7 @@ fn config() -> String {
     }
     format!(
         r#"{{
+  "model_type": "embedding_gemma2",
   "vocab_size": {WORDS},
   "hidden_size": {HIDDEN},
   "intermediate_size": 2048,
@@ -163,9 +164,9 @@ const TINY_TOKENIZER: &str = r#"{
 
 /// Writes `config.json`, `tokenizer.json` and `model.safetensors`. The first value in the payload
 /// of the last one is the first value of the first word.
-pub(super) fn write_checkpoint(dir: &Path) {
-    std::fs::write(dir.join("config.json"), config()).unwrap();
-    std::fs::write(dir.join("tokenizer.json"), TINY_TOKENIZER).unwrap();
+pub fn write_checkpoint(dir: &Path) -> std::io::Result<()> {
+    std::fs::write(dir.join("config.json"), config())?;
+    std::fs::write(dir.join("tokenizer.json"), TINY_TOKENIZER)?;
     let (written, zeros) = (written(), zeros());
     let mut entries = Vec::new();
     let mut end = 0;
@@ -181,13 +182,13 @@ pub(super) fn write_checkpoint(dir: &Path) {
         ));
     }
     let header = format!("{{{}}}", entries.join(","));
-    let mut file = File::create(dir.join("model.safetensors")).unwrap();
-    file.write_all(&(header.len() as u64).to_le_bytes())
-        .unwrap();
-    file.write_all(header.as_bytes()).unwrap();
+    let mut file = File::create(dir.join("model.safetensors"))?;
+    file.write_all(&(header.len() as u64).to_le_bytes())?;
+    file.write_all(header.as_bytes())?;
     for (_, _, values) in &written {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        file.write_all(&bytes).unwrap();
+        file.write_all(&bytes)?;
     }
-    file.set_len((8 + header.len() + end) as u64).unwrap();
+    file.set_len((8 + header.len() + end) as u64)?;
+    Ok(())
 }

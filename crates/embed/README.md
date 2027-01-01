@@ -49,6 +49,17 @@ let embedding = service.embed_one("Hello, world!", EmbeddingModel::default()).aw
 assert_eq!(embedding.len(), 384);
 ```
 
+This runs on the CPU. On a Mac, EmbeddingGemma 2 and Qwen3-Embedding also run on the GPU:
+
+```toml
+[dependencies]
+lattice-embed = { version = "*", features = ["metal-gpu"] }
+```
+
+The feature is off by default because it adds the Metal packages to the build. The code above stays
+the same, the service takes the GPU by itself, and a batch that fails there runs again on the CPU. On
+other systems the models stay on the CPU.
+
 ### CachedEmbeddingService
 
 Wraps any `EmbeddingService` with LRU caching. Identical texts return cached embeddings.

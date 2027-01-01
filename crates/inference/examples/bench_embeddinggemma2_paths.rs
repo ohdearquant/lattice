@@ -9,8 +9,8 @@
 //! Each text case runs one token sequence of exactly `n` tokens (beginning and end tokens
 //! included), cut from one tokenized synthetic document. A batch case runs `--batch` such
 //! sequences, each cut at a different offset. The host arm embeds a batch the way the
-//! embedding service does, through `encode_ids_batch`, one sequence after the other; the Metal
-//! arm embeds it through `encode_ids_batch_metal`, which packs the same sequences into shared forward
+//! embedding service does, through `encode_ids_batch`, each sequence on one thread and several
+//! at a time; the Metal arm embeds it through `encode_ids_batch_metal`, which packs the same sequences into shared forward
 //! passes on the GPU. The image case runs one synthetic RGB8 image of
 //! `--image-size` square pixels through `encode_parts_at_widths` and
 //! `encode_parts_at_widths_metal` (`--image-size 0` skips it); on the Metal arm only the

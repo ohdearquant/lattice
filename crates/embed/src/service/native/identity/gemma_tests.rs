@@ -3,8 +3,7 @@ use crate::model::ModelConfig;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-#[path = "gemma_fixture.rs"]
-mod fixture;
+use lattice_model_embeddinggemma2::test_support as fixture;
 
 /// Every load holds the text layers in their published size, so one test loads at a time.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -36,7 +35,7 @@ async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let fresh = || service(dir.path(), Some(32), IdentityMode::Full);
     let ordinary = embed(&fresh(), EmbeddingRole::Generic).await;
     let ordered = fresh().load_with_ordered_l2().await.unwrap();
@@ -48,11 +47,12 @@ async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
     assert!(matches!(changed.identity, EmbeddingSpaceIdentity::Known(_)));
     assert!(!ordinary.identity.known_match(&changed.identity));
     assert_eq!(changed.embeddings[0].len(), 32);
-    let LoadedModel::EmbeddingGemma2 { model, .. } = ordered.ensure_model().await.unwrap() else {
+    let LoadedModel::EmbeddingGemma2 { embedder, .. } = ordered.ensure_model().await.unwrap()
+    else {
         panic!("Gemma load arm required")
     };
     assert_eq!(
-        model.normalization().policy_name(true),
+        embedder.model().normalization().policy_name(true),
         "l2-ordered-f64-v1-after-prefix-dimension"
     );
 }
@@ -61,7 +61,7 @@ async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
 async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
     let (generic, concurrent) = tokio::join!(
         embed(&model, EmbeddingRole::Generic),
@@ -109,12 +109,12 @@ async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
 async fn gemma_full_identity_changes_for_each_consumed_input() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let baseline_dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(baseline_dir.path());
+    fixture::write_checkpoint(baseline_dir.path()).unwrap();
     let baseline_service = service(baseline_dir.path(), None, IdentityMode::Full);
     let baseline = embed(&baseline_service, EmbeddingRole::Generic).await;
     for kind in ["config", "tokenizer", "weights"] {
         let dir = tempfile::tempdir().unwrap();
-        fixture::write_checkpoint(dir.path());
+        fixture::write_checkpoint(dir.path()).unwrap();
         match kind {
             "config" | "tokenizer" => {
                 let name = if kind == "config" {
@@ -161,7 +161,7 @@ async fn gemma_full_identity_changes_for_each_consumed_input() {
 async fn gemma_failed_load_returns_no_identified_batch() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), b"invalid").unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
     let result = model
@@ -264,7 +264,7 @@ fn expected_full_digest(dir: &Path, program: &str, weights: (usize, [u8; 32])) -
 async fn gemma_identified_digest_matches_independent_load_recipe() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let weights = weight_recipe(dir.path());
     let expected = expected_full_digest(dir.path(), "gemma-bpe-text-bos-eos-v2", weights);
     let previous = expected_full_digest(dir.path(), "gemma-bpe-text-bos-eos-v1", weights);
@@ -285,7 +285,7 @@ async fn gemma_identified_digest_matches_independent_load_recipe() {
 fn gemma_descriptor_rejects_backend_key_in_witness() {
     let _turn = ONE_AT_A_TIME.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let model = lattice_model_embeddinggemma2::model::EmbeddingGemma2Model::from_model_dir_with_full_report(dir.path(), &mut |_| {}).unwrap();
     let recipe = super::gemma::gemma_descriptor(&model, None, IdentityMode::Full)
         .unwrap()
@@ -315,7 +315,7 @@ async fn gemma_identified_batch_reports_its_backend_per_vector() {
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
     let output = model
         .embed_identified(

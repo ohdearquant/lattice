@@ -14,14 +14,21 @@ workspace version; the workspace release notes are in
 
 - **Breaking:** the `local` feature, a no-op that enabled nothing. A manifest that lists `features = ["local"]` for `lattice-embed` drops it (#3098).
 
+### Added
+
+- The README says how to turn on the GPU for EmbeddingGemma 2 and Qwen3-Embedding on a Mac (`features = ["metal-gpu"]`) and why the feature is off by default (#4217).
+
 ### Fixed
 
+- Saved Qwen3-Embedding vectors carry the full identity of the model that made them, so vectors of another checkpoint or another configuration are no longer read back. Vectors saved by earlier versions are computed again once; the old `embed_qwen3-embedding-*.bin` files can be deleted (#4219).
 - `Int4Vector::from_f32` and `Int4Params::from_vector` keep the quantization levels of finite inputs whose largest magnitude exceeds `f32::MAX / 2`. The scale used to overflow to zero there and every value quantized to the same level. `Int4Vector::to_f32` dequantizes such a vector to finite values within `[-max_abs, max_abs]`. Inputs below that bound quantize and dequantize exactly as before (#3045).
 - `approximate_cosine_distance_prepared` returns `SimdError::PackedLengthMismatch` for a binary vector whose packed buffer is shorter than its dimension count needs, where it used to return a distance far above 2.0 as a result. `EmbedError` converts it to `InvalidInput` (#3038).
 - The prepared INT4 operations (`approximate_cosine_distance_prepared`, `approximate_dot_product_prepared`, `approximate_int4_batch_prepared` and `approximate_int4_batch_prepared_into`) return `SimdError::PackedLengthMismatch` for an INT4 vector whose packed buffer is shorter than its dimension count needs, where they used to return a cosine distance of 1.0 or a dot product of 0.0 as a result (#3184).
 
 ### Changed
 
+- **Breaking for stored vectors:** EmbeddingGemma 2 text runs on the CPU through `lattice-encoder-embeddinggemma2`, and its vectors belong to the space `embeddinggemma2-native-text-v2`. Stored vectors of `embeddinggemma2-native-text-v1` have to be computed again. The CPU path takes the published shape of the model only and refuses any other checkpoint (#4203).
+- **Breaking for stored vectors:** vectors of the BERT-family models belong to `bert-native-output-v3`. Stored vectors of `bert-native-output-v2` have to be computed again.
 - `EmbedError` and `SimdError` now implement the standard error traits directly. Both crates drop `thiserror` while preserving error messages and conversions.
 - The crate's normal dependency graph is smaller. With `default-features = false, features = ["native"]` a macOS or Linux build has 21 external packages instead of 78, and with the default features 72 instead of 112 on macOS and 65 instead of 108 on Linux (distinct package versions in `cargo tree -e normal`).
 - Rayon is behind the new `parallel` feature, which is on by default. **A build with `default-features = false` runs on the calling thread until it names `parallel`.** On macOS Accelerate still uses its own threads.

@@ -6,16 +6,23 @@
 
 mod checkpoint;
 pub mod config;
+pub mod embedder;
 pub mod encoder;
 pub mod family;
 pub mod image;
 pub mod metal;
 pub mod model;
+mod space;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod storage;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_support;
 mod vision;
 mod words;
 
+#[doc(inline)]
+pub use embedder::EmbeddingGemma2Embedder;
 #[doc(inline)]
 pub use encoder::EmbeddingGemma2Encoder;
 #[doc(inline)]
