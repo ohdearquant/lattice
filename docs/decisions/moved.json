@@ -1,0 +1,11 @@
+[
+  { "old": "ADR-006", "new": ["GEN0002"] },
+  { "old": "ADR-011", "new": ["GEN0001"] },
+  { "old": "ADR-014", "new": ["EMB0002"] },
+  { "old": "ADR-015", "new": ["EMB0002"] },
+  { "old": "ADR-017", "new": ["EMB0002"] },
+  { "old": "ADR-050", "new": ["GEN0002"] },
+  { "old": "ADR-051", "new": ["GEN0002"] },
+  { "old": "ADR-052", "new": ["GEN0002"] },
+  { "old": "ADR-074", "new": ["GEN0002"] }
+]
