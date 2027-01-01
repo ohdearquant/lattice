@@ -7,7 +7,7 @@
 use lattice_arch::encoder::Normalization;
 use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
-    ProjectionWeight, Q8Projection, Q8ProjectionScratch, add_bias, add_bias_gelu, layer_norm,
+    ProjectionWeight, Q8Projection, Q8ProjectionScratch, add_bias, add_bias_gelu_erf, layer_norm,
     matmul_bt, residual_add_layer_norm,
 };
 use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
@@ -999,7 +999,7 @@ impl BertModel {
 
     /// Hook-aware internal full transformer forward pass.
     ///
-    /// The FFN intermediate stage always uses the fused `add_bias_gelu`
+    /// The FFN intermediate stage always uses the fused `add_bias_gelu_erf`
     /// kernel (#675) instead of separate `add_bias`/`gelu` passes, including
     /// when a real `lora` adapter is active: `LoraHook::apply` only adds
     /// `scale * B @ (A @ x)` into the buffer, a delta that depends on the
@@ -1642,7 +1642,7 @@ fn apply_ffn_intermediate_lora_and_activation(
         hidden_size,
         intermediate_size,
     );
-    add_bias_gelu(ffn_intermediate, bias, intermediate_size);
+    add_bias_gelu_erf(ffn_intermediate, bias, intermediate_size);
 }
 
 /// Managed models whose `config.json` changes how the weights are read: a

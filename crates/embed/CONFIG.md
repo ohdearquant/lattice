@@ -82,7 +82,7 @@ Runtime configuration pairing a model with an optional MRL truncation dimension.
 | `query_instruction()`    | `Option<&str>` | Query prefix for asymmetric retrieval; BGE/E5/Qwen3 `Some`, MiniLM `None` — `model.rs:227` |
 | `document_instruction()` | `Option<&str>` | E5 `"passage: "`; `None` for others — `model.rs:242`                                       |
 | `model_id()`             | `&str`         | HuggingFace ID — `model.rs:248`                                                            |
-| `key_version()`          | `&str`         | `"v3"` for Qwen3/OpenAI, `"v1.5"` for BGE/E5 — `model.rs:272`                              |
+| `key_version()`          | `&str`         | `"v3"` for Qwen3/OpenAI, `"v1.6"` for BGE/E5 — `model.rs:272`                              |
 
 ### String Parsing
 

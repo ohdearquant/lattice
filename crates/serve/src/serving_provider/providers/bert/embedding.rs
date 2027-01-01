@@ -350,7 +350,7 @@ mod tests {
         };
         assert_eq!(
             id.to_string(),
-            "lattice-embedding-space:v1:full:sha256:c03257b246af765d2ff09e7b9613b4f18375bf7a2255fd7d4238e680fd9c1256"
+            "lattice-embedding-space:v1:full:sha256:142e9449ca17ec7e55694a3372684c00fcacb4acc4a5235d7e842972674c14f7"
         );
     }
 
@@ -375,7 +375,7 @@ mod tests {
         };
         assert_eq!(
             id.to_string(),
-            "lattice-embedding-space:v1:full:sha256:8ce50a1ce78488d5c63b3c6fe8a7be5d545fccf94be7988d0234ec0e38b0b457"
+            "lattice-embedding-space:v1:full:sha256:9093d8a9c036c2a791a1c7c9a640e86045058841b5a82b8edc51535ae58e1695"
         );
         let (empty, unavailable, backend) = handle.encode_batch_identified(&[]).unwrap();
         assert!(empty.is_empty());

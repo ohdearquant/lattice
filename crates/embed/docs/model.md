@@ -249,8 +249,8 @@ The model version values currently divide the registry into these families:
 
 | Key version | Models                                                  |
 | ----------- | ------------------------------------------------------- |
-| `v1.5`      | BGE and multilingual E5 variants                        |
-| `v2`        | Both MiniLM variants                                    |
+| `v1.6`      | BGE and multilingual E5 variants                        |
+| `v2.1`      | Both MiniLM variants                                    |
 | `v3`        | Both Qwen3-Embedding variants and `TextEmbedding3Small` |
 | `v1`        | `EmbeddingGemma2`                                       |
 
@@ -373,7 +373,7 @@ callers should select a role instead of copying these strings ad hoc.
 
 With the `native` feature, BGE selects CLS pooling and E5 and MiniLM select masked mean pooling.
 Qwen and the remote model return no BERT pooling choice because their inference paths own that
-operation. `key_version()` groups BGE/E5 as `v1.5`, MiniLM as `v2`, and Qwen/remote as `v3` for
+operation. `key_version()` groups BGE/E5 as `v1.6`, MiniLM as `v2.1`, and Qwen/remote as `v3` for
 cache identity; it is not a substitute for the provider model identifier.
 
 `Display` emits the canonical lowercase model name. `FromStr` lowercases, trims, converts
