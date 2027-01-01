@@ -120,7 +120,7 @@ fn matrix<L: Lanes>() {
     let mut w = Matrices {
         weights: &b,
         rows: m,
-        panel: &mut panel,
+        panel: (&mut panel, None),
         team: None,
     };
     let mut out = vec![f32::NAN; m * n];
@@ -308,6 +308,112 @@ fn scratch_covers_every_phase_without_retaining_separate_maxima() {
             assert_eq!(s.shared, *live.iter().max().unwrap());
             assert!(s.shared >= previous);
             previous = s.shared;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+pub(super) mod probes {
+    use crate::layers::{GAINS, MATRICES, Sme2, Tower, W, Workspace, team};
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+    use std::thread::{Builder, Scope, ScopedJoinHandle};
+
+    // Test the values sent to the dependency. Cargo builds the dependency
+    // without cfg(test), so its hardware queries have a separate unit test.
+    thread_local! {
+        static COUNTS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+    }
+
+    pub(in crate::layers) fn participant(hardware: Option<&Sme2>) {
+        if hardware.is_some() {
+            let [n, calls, borrowed, grants] = COUNTS.get();
+            COUNTS.set([n + 1, calls, borrowed, grants]);
+        }
+    }
+
+    pub(in crate::layers) fn direct(
+        left: (Option<&Sme2>, &[f32]),
+        weights: &[u16],
+        out: &mut [f32],
+        rows: usize,
+        inner: usize,
+        cols: usize,
+        stride: usize,
+    ) -> bool {
+        let used = lattice_encoder::lanes::multiply_bf16_probed(
+            left, weights, out, rows, inner, cols, stride,
+        );
+        let [n, calls, borrowed, grants] = COUNTS.get();
+        COUNTS.set([
+            n,
+            calls + 1,
+            borrowed + usize::from(left.0.is_some()),
+            grants + usize::from(used),
+        ]);
+        used
+    }
+
+    struct Loan {
+        width: usize,
+        refuse: bool,
+        reports: Arc<Mutex<Vec<[usize; 4]>>>,
+    }
+
+    impl team::Workers for Loan {
+        fn width(&self) -> usize {
+            self.width
+        }
+        fn running(&self) -> bool {
+            true
+        }
+        fn start<'s, 'e: 's>(
+            &self,
+            scope: &'s Scope<'s, 'e>,
+            action: &'s mut (dyn FnMut() + Send),
+        ) -> std::io::Result<ScopedJoinHandle<'s, ()>> {
+            if self.refuse {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let reports = self.reports.clone();
+            Builder::new().spawn_scoped(scope, move || {
+                action();
+                reports.lock().unwrap().push(COUNTS.get());
+            })
+        }
+    }
+
+    #[test]
+    #[ignore = "full synthetic tower, requires SME2 on each participant"]
+    fn hardware_query_counts() {
+        let tower = Tower::new(vec![0x3a80; MATRICES], &vec![0x3f80; GAINS]).unwrap();
+        let input = vec![1.; 12 * W];
+        COUNTS.set([0; 4]);
+        let plain = tower
+            .sum(&input, &mut Workspace::default(), &mut || false)
+            .unwrap();
+        assert_eq!(COUNTS.get(), [1, 241, 241, 241]);
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let want = bits(plain);
+        for (width, refuse) in (1..=8).map(|w| (w, false)).chain([(6, true)]) {
+            let host = Loan {
+                width,
+                refuse,
+                reports: Arc::default(),
+            };
+            COUNTS.set([0; 4]);
+            let sum = tower.sum_parallel(&input, &host).unwrap();
+            assert_eq!(bits(sum), want);
+            let mut reports = host.reports.lock().unwrap();
+            reports.push(COUNTS.get());
+            let people = if refuse { 1 } else { width };
+            assert_eq!(reports.len(), people);
+            let mut total = 0;
+            for &[n, calls, borrowed, grants] in reports.iter() {
+                assert_eq!([n, borrowed, grants], [1, calls, calls]);
+                total += calls;
+            }
+            assert_eq!(total, if people == 1 { 241 } else { 3336 });
         }
     }
 }

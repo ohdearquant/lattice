@@ -7,8 +7,23 @@ mod tests;
 
 use attention::Heads;
 use lattice_encoder::kernels::{PANEL, Rows, product};
-use lattice_encoder::lanes::{Lanes, Layout, Pass, dispatch};
+use lattice_encoder::lanes::{Lanes, Layout, Pass, Sme2, dispatch};
 use numbers::{Positions, gated, rms};
+
+#[cfg(all(
+    not(test),
+    target_arch = "aarch64",
+    target_os = "macos",
+    target_endian = "little"
+))]
+use lattice_encoder::lanes::multiply_bf16_probed as direct;
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_os = "macos",
+    target_endian = "little"
+))]
+use tests::probes::direct;
 
 pub(crate) const W: usize = 512;
 pub(crate) const F: usize = 2048;
@@ -151,13 +166,15 @@ fn space(buf: &mut Vec<f32>, n: usize) -> &mut [f32] {
     &mut buf[..n]
 }
 
+type Panel<'a> = (&'a mut [f32], Option<&'a Sme2>);
+
 // Right operand layout is [output / PANEL, inner, PANEL]. Keep one small group wide at a time.
 #[inline(always)]
 fn chunk<L: Lanes>(
     row: Rows<'_>,
     turned: &[f32],
     weights: &[u16],
-    panel: &mut [f32],
+    panel: &mut Panel<'_>,
     out: &mut [f32],
     stride: usize,
 ) {
@@ -168,10 +185,10 @@ fn chunk<L: Lanes>(
         && matches!(k, 4 | 8 | 64 | 256 | 512 | 1024 | 2048)
     {
         let rows = out.len().div_ceil(stride);
-        lattice_encoder::lanes::multiply_bf16(turned, weights, out, rows, k, GROUP, stride);
+        direct((panel.1, turned), weights, out, rows, k, GROUP, stride);
         return;
     }
-    let wide = &mut panel[..k * GROUP];
+    let wide = &mut panel.0[..k * GROUP];
     for (dst, &word) in wide.iter_mut().zip(weights) {
         *dst = widen(word);
     }
@@ -185,7 +202,7 @@ fn chunk<L: Lanes>(
 struct Matrices<'w, 'p, 'buf> {
     rows: usize,
     weights: &'w [u16],
-    panel: &'p mut [f32],
+    panel: Panel<'p>,
     team: Option<&'p team::Team<'w, 'buf>>,
 }
 impl Matrices<'_, '_, '_> {
@@ -215,7 +232,7 @@ impl Matrices<'_, '_, '_> {
         if let Some(team) = self.team {
             let cols: usize = outputs.iter().map(|out| out.len() / m).sum();
             let w = take(&mut self.weights, k * cols);
-            return team.columns::<L>(row, w, self.panel, outputs);
+            return team.columns::<L>(row, w, &mut self.panel, outputs);
         }
         if L::MATRIX {
             L::turn(row, m, k, room);
@@ -225,11 +242,11 @@ impl Matrices<'_, '_, '_> {
             let w = take(&mut self.weights, k * n);
             #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
             if L::MATRIX && m <= 2 * PANEL && matches!((k, n), (W, W | 1024 | F) | (1024 | F, W)) {
-                lattice_encoder::lanes::multiply_bf16(room, w, out, m, k, n, n);
+                direct((self.panel.1, room), w, out, m, k, n, n);
                 continue;
             }
             for (i, source) in w.chunks_exact(k * GROUP).enumerate() {
-                chunk::<L>(row, room, source, self.panel, &mut out[i * GROUP..], n);
+                chunk::<L>(row, room, source, &mut self.panel, &mut out[i * GROUP..], n);
             }
         }
         Ok(())
@@ -270,8 +287,19 @@ impl Pass for Encode<'_, '_, '_> {
     type Out = Result<(), Error>;
     #[inline(always)]
     fn run<L: Lanes>(self) -> Self::Out {
+        self.run_probed::<L>(None)
+    }
+    #[inline(always)]
+    fn run_probed<L: Lanes>(self, hardware: Option<&Sme2>) -> Self::Out {
+        #[cfg(all(
+            test,
+            target_arch = "aarch64",
+            target_os = "macos",
+            target_endian = "little"
+        ))]
+        tests::probes::participant(hardware);
         let (tower, scaled, work, stop, team, sum) = match self {
-            Self::Help(team) => return team.help::<L>(),
+            Self::Help(team) => return team.help::<L>(hardware),
             Self::Sum {
                 tower,
                 scaled,
@@ -291,7 +319,7 @@ impl Pass for Encode<'_, '_, '_> {
         let mut w = Matrices {
             rows: m,
             weights: &tower.matrices,
-            panel: space(&mut work.panel, F * GROUP),
+            panel: (space(&mut work.panel, F * GROUP), hardware),
             team,
         };
         let mut gains = tower.gains.as_slice();
