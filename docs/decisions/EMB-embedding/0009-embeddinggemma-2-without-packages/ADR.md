@@ -16,7 +16,8 @@ superseded_by: []
 ## Instruction
 
 EmbeddingGemma 2 is the default model of khive OS and the main work of version 0.25. On an Apple M5 Pro a text of 12
-tokens takes 2 ms from text to vector, under 10 ms on one core, with a third of the memory of version 0.24.
+tokens takes at most 3 ms from text to vector on the graphics processor, and under 10 ms on one core, with a third of
+the memory of version 0.24. The first aim was 2 ms. Since 2027-01-01 it is 3 ms, with the published weights.
 
 khive OS takes no outside packages, so this model needs what [EMB0001](../0001-encoder-without-packages/ADR.md) gives
 multilingual-e5-small.
@@ -53,13 +54,17 @@ once, so a short question waits for the memory about as long as for the arithmet
 
 ### D1: A crate of its own beside the model, for text only
 
-`lattice-encoder-embeddinggemma2` lives in `crates/models/embeddinggemma2/encoder`. It depends on `lattice-encoder` and
-on nothing else. It holds the word pieces, the layers and the file writer of this model. The arithmetic, the checks of a
-file and the strict entry point come from `lattice-encoder` ([EMB0001/D1](../0001-encoder-without-packages/ADR.md)).
+`lattice-encoder-embeddinggemma2` lives in `crates/models/embeddinggemma2/encoder`. In its default build it depends on
+`lattice-encoder` and on nothing else. A feature that is off by default may add what the graphics processor of an Apple
+machine needs. The crate holds the word pieces, the layers and the file writer of this model. The arithmetic, the checks
+of a file and the strict entry point come from `lattice-encoder`
+([EMB0001/D1](../0001-encoder-without-packages/ADR.md)).
 
 Pictures and sound stay in `lattice-model-embeddinggemma2`.
 
-Violated when: the manifest names another dependency, or the crate has code for a picture.
+Comes from: the instruction. That the crate reads text only is a choice of this record.
+
+Violated when: the default build takes another dependency, or the crate has code for a picture.
 
 ### D2: The pieces are those of the published tokenizer, for every text
 
@@ -67,8 +72,10 @@ Within the byte limit of D7 a text gets the pieces that the `tokenizers` library
 exception, also not for a text that spells out one of the 24 marks. The merges run over the whole text at once, because
 this tokenizer does not divide it into words first. So the time must not grow with the square of the length.
 
-Before the crate is published, 35,000 texts are compared, as
+A comparison of 35,000 texts is still to be made, as
 in [EMB0001, appendix 04](../0001-encoder-without-packages/appendix/04-published-pieces.md).
+
+Comes from: the vectors of the published model need its pieces. The bound on the time is a choice of this record.
 
 Violated when: one text gives another piece, or a text twice as long takes four times as long to divide.
 
@@ -90,11 +97,16 @@ The number is written here before the comparison runs, and the 64 texts are not 
 difference above the limit is reported as it is. Neither the limit, the reference nor the code changes to fit it before
 its cause is known.
 
-Equal bits on every processor hold as in [EMB0001/D3](../0001-encoder-without-packages/ADR.md).
+On one backend the same file and the same text give the same bits, as in
+[EMB0001/D3](../0001-encoder-without-packages/ADR.md). Between two backends this limit holds and nothing stricter.
+
 For a matrix test that supplies nonfinite operands, a NaN must occur in the same places on both sides.
 Every other pair must agree bit for bit, including the sign of zero and of infinity. No such test changes the
 strict call. It returns only finite components and refuses a nonfinite result for the whole batch.
 The matrix products assume the default floating-point control settings and make no promise about status flags raised by padded rows.
+
+Comes from: the instruction of EMB0001 asks for the vectors of the published model. The limit comes from the measurement
+in appendix 02.
 
 Violated when: one number of a vector lies further from the reference than the limit, or the limit is changed after the
 comparison has run.
@@ -110,6 +122,8 @@ The rules against damaged files are those of EMB0001/D5, with limits that fit th
 In memory the matrices stay in 16 bits too. They are widened inside the product, a few at a time, and give the same bits
 as matrices in 32 bits. Wide matrices alone would take 547 MB, more than D5 allows.
 
+Comes from: the limit on the memory in D5, and the published numbers are in this form (A3).
+
 Violated when: a value of the file differs from the published one, or a whole matrix lies in memory in 32 bits.
 
 ### D5: What a short question may cost
@@ -120,41 +134,57 @@ three short words. A usual question has 20 to 24 pieces, and its times stand bes
 
 | limit                                           | where                                                                                                                                             |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2 ms in 95 of 100 calls                         | Apple M5 Pro, with as many cores as help                                                                                                          |
+| 3 ms in 95 of 100 calls                         | Apple M5 Pro, on the graphics processor                                                                                                           |
 | under 10 ms in 95 of 100 calls                  | Apple M5 Pro, one thread                                                                                                                          |
-| 40 ms in 95 of 100 calls                        | a processor without a matrix unit, one thread                                                                                                     |
 | a third of the memory of version 0.24.0 at most | Apple M5 Pro, highest use of a fresh process with the same text. For 0.24.0 that is `lattice-model-embeddinggemma2` without the service around it |
 
-One and the same build meets all four, with the vectors of D3. If one is missed, the number is written here, and the
+One and the same build meets all three, with the vectors of D3. If one is missed, the number is written here, and the
 crate is not called finished.
+
+For a processor without a matrix unit this record proposes 40 ms in 95 of 100 calls on one thread. Nobody asked for that
+number, and nothing waits for it.
 
 Weights in 8 bits or a smaller encoder for questions can be faster. They give other vectors. Each of them would be a
 decision of its own, with a name of its own for the vector space and with the questions of appendix 01 as its first
 test.
 
-The first limit needs several cores for one text. The crate starts no thread for it, as in EMB0001/D7. It offers a
-second form of the strict call. That form divides the work of one text into parts and gives them to the application,
-which runs them on threads of its own and says how many it has. The plain form runs on the calling thread alone, and the
-two limits for one thread are limits of the plain form. Both forms give the same bits.
+An application without the graphics processor can still use several cores for one text. The crate starts no thread for
+it, as in EMB0001/D7. It offers a second form of the strict call. That form divides the work of one text into parts and
+gives them to the application, which runs them on threads of its own and says how many it has. The plain form runs on the
+calling thread alone, and the limit for one thread is a limit of the plain form. Both forms give the same bits.
 
-Violated when: one limit is missed in a version that is published as finished, or a limit is met by a variant with other
-vectors.
+Comes from: the instruction. The second form of the call is a choice of this record.
 
-### D6: 512 numbers, and no choice
+Violated when: one of the three limits is missed in a version that is called finished, or a limit is met by a variant
+with other vectors.
 
-The encoder returns 512 numbers for each text, the first 512 of the model's 768. It takes the mean over all pieces
-first, then the first 512 numbers of it, and only then brings the vector to length one. `means` returns the vector
-before that last step, for an application that does it itself. `embed` returns it after. Both state one name for the
-space.
+### D6: The lengths the model was trained for, and 512 by default
+
+The model was trained so that the first 128, 256 or 512 of its 768 numbers are a vector too. The encoder offers these
+four lengths and no other. 512 is the default and the length khive OS takes. The name of the space carries the length, so
+vectors of two lengths are never compared.
+
+The encoder takes the mean over all pieces first, then the first numbers of it, and only then brings the vector to length
+one. `means` returns the vector before that last step, for an application that does it itself. `embed` returns it after.
+Both state one name for the space.
 
 In the 100 crossing questions 512 numbers found 96 and all 768 found 97. 256 found 94, one more loss than the rule
 allowed.
 
-Violated when: a vector has another size, or it is brought to length one twice.
+Comes from: the four lengths are those of the model card (A4). The default is a choice of this record, from the
+measurement in appendix 01.
 
-### D7: At most 2,048 pieces, and nothing is cut
+Violated when: a vector has a length that the model was not trained for, two lengths share one name of a space, or a
+vector is brought to length one twice.
 
-The encoder accepts at most 2,048 pieces, counted with the prefix and both marks. It never cuts a text. An application divides the text.
+### D7: At most 2,048 pieces, and no cut that the caller did not ask for
+
+The encoder reads at most 2,048 pieces, counted with the prefix and both marks. A longer question or passage is refused,
+and the application divides it. An application that keeps one vector for each record can ask for the beginning of a
+passage instead, with a role of its own. The encoder then reads the first 2,047 pieces, the prefix among them, and the
+closing mark, and every row gives the number of pieces read and the number in the whole text. The first version of this
+record refused every longer text. Then the application would have had to find the place of the cut with a tokenizer of its
+own.
 
 A raw text longer than 190,278 UTF-8 bytes cannot fit. Before scanning for blank text or adding a prefix, every call,
 including `count`, refuses it with its byte length and the byte limit. The two marks leave at most 2,046 pieces. The longest
@@ -174,7 +204,12 @@ limit of the caller.
 The model card allows 8,192. The products of the four other layers grow with the square of the length, so a text that
 long takes far more than four times as long as one of 2,048 pieces, and it gives one vector for some ten pages.
 
-Violated when: a vector comes from a part of a text, a text of 190,278 bytes or fewer is refused for its byte length,
+Comes from: the byte limit follows from the pinned vocabulary, and the two checks above hold it. The 2,048 is a choice of
+this record, because the cost of a text grows with the square of its length in four layers. The beginning of a passage was
+asked for by an application that keeps one vector for each record.
+
+Violated when: a vector comes from a part of a text that the caller did not ask to be cut, a row does not say how many
+pieces were left out, a text of 190,278 bytes or fewer is refused for its byte length,
 a longer one reaches tokenization, a length error omits its byte length or piece count as applicable, or a converted file
 holds a spelling longer than 93 bytes.
 
@@ -185,18 +220,24 @@ a pin for the file, a role for each text, an error in place of a vector that is 
 before each layer. The words before a text are the ones the model card gives for a search, with `title: none` for a
 passage. That is how appendix 01 was measured.
 
+Comes from: a choice of this record, so that no second way exists that cuts. The words before a text are those of the
+model card.
+
 Violated when: a text is encoded without a role, or a request to stop waits for more than one layer.
 
-### D9: Published with its license and after a comparison
+### D9: The README names the license, and a comparison is made
 
-The crate is published when the comparison of D2 has run, and 2,048 texts have met the limit of D3. They go from a word
-of one piece to a text that reaches 2,048 pieces with prefix and marks. They are in both roles, in English, Chinese and
-other languages, and among them are program code and texts of rare characters.
+2,048 texts are compared with the reference under the limit of D3. They go from a word of one piece to a text that reaches
+2,048 pieces with prefix and marks. They are in both roles, in English, Chinese and other languages, and among them are
+program code and texts of rare characters. The result is written here, whatever it is.
 
-Its README names the license of the weights, Apache 2.0, and the Gemma Prohibited Use Policy, which the model card asks
+The README of the crate names the license of the weights, Apache 2.0, and the Gemma Prohibited Use Policy, which the model card asks
 a deployment to follow. The crate holds no weights.
 
-Violated when: a version is published without the comparison, or the README does not name both.
+Comes from: the terms of the model card (A1). The comparison is a choice of this record, because 64 texts do not show the
+worst case.
+
+Violated when: the README does not name both.
 
 ## Alternatives
 
@@ -206,8 +247,8 @@ Violated when: a version is published without the comparison, or the README does
 - **Matrices in 32 bits in memory.** The product is simpler. They take twice the memory, and a short question reads
   twice as much.
 - **8,192 pieces.** See D7.
-- **256 numbers.** Half the store. Lost one question more than the rule allowed, so a second set of questions could
-  decide otherwise.
+- **256 numbers by default.** Half the store. Lost one question more than the rule allowed, so a second set of questions
+  could decide otherwise.
 
 ## Consequences
 
@@ -224,15 +265,19 @@ Violated when: a version is published without the comparison, or the README does
 - D3 tests `crates/encoder/src/tests.rs::bf16::verify_edges`, `verify_pairs` and `verify_direct`
 - D3 appendix 02
 - D6 appendix 01
+- D7 test `crates/encoder/src/strict.rs::only_the_start_of_a_long_passage_is_read_where_the_caller_asks`
+- D7 test
+  `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::byte_budget_covers_literal_space_markers_and_added_tokens`
 
 ## Open
 
-- D3: the comparison of 2,048 texts with the reference.
-- D5: all four limits. The first thing that is built is a test of a short question with made-up weights of the real
-  shapes. If it misses 40 ms on a processor without a matrix unit, this record changes before the rest is built.
-- D5: whether the graphics processor helps with the first limit, and whether a crate without packages can use it.
+- D1 and D5: the feature for the graphics processor. The crate does not have it yet.
+- D2, D3 and D9: both comparisons.
+- D5: the three limits in one build, with the numbers written here.
+- D5: the proposed 40 ms on a processor without a matrix unit.
 - D5: a question beside a long passage on a second thread.
-- D2 and D9: both comparisons.
+- D5: a limit for a text of 2,048 pieces, and one for the memory on a phone. None is set.
+- D6: the crate returns 512 numbers today. The other three lengths are not built.
 - D6: what a similarity between two vectors of this space says to a reader. Lattice itself brings the scores of all
   embedding models to one range, and EMB0008 will decide how. This model is not offered to khive OS before its score is
   decided.

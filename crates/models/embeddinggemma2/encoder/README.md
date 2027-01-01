@@ -37,8 +37,12 @@ or `title: none | text:`, then a space. The prefix and both boundary marks count
 The raw text may have up to 190,278 UTF-8 bytes (`MAX_INPUT_BYTES`). Each of the 2,046 pieces left after the two marks
 can cover at most 93 bytes. The prefix uses some of that space. All calls, including `count`, return
 `RequestError::TooManyBytes` with the byte length above that bound, before checking for blank input or tokenizing.
-Within this bound `count` gives the full piece count even when it exceeds 2,048. The other calls refuse such a text
-with `RequestError::TooLong` and that count. Split longer texts in the application. No call truncates input.
+Within this bound `count` gives the full piece count even when it exceeds 2,048. With `Role::Query` and `Role::Passage`
+the other calls refuse such a text with `RequestError::TooLong` and that count, and the application splits it.
+
+With `Role::PassageStart` they read the beginning of a longer passage: the first 2,047 pieces, the prefix among them, and
+the closing mark. Every row says how many pieces were read (`tokens`) and how many the whole text has (`total`), so the
+application sees what was left out. A passage that fits gets the same vector as with `Role::Passage`.
 
 The [reference attention layer](https://github.com/huggingface/transformers/blob/bca8e2bce57fcb10b418a54c37b8585d35449c16/src/transformers/models/embedding_gemma2/modeling_embedding_gemma2.py#L327)
 sets the score scale to 1.0 for both head widths. The converter keeps the original query and key weights.

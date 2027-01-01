@@ -34,6 +34,8 @@ pub trait Model: Sized {
     fn about(&self) -> About<'_>;
     /// The prefix of `role` stands before `text` once.
     fn split(&self, role: Role, text: &str) -> Result<Pieces, Error>;
+    /// The mark after the last piece.
+    fn closing_mark(&self) -> u32;
     /// The sum of the last row of each piece, or nothing when `stop` said so between two layers.
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>;
 }
@@ -137,6 +139,9 @@ pub struct Batch<'a> {
 pub struct Embedding {
     /// Number of tokens read, including prefix and both boundary marks.
     pub tokens: usize,
+    /// Number of tokens of the whole text, counted in the same way. It is more than `tokens` only
+    /// where [`Role::PassageStart`] left out the end.
+    pub total: usize,
     /// Mean pooled in f32 and normalized once with ordered binary64 arithmetic.
     pub vector: Vec<f32>,
 }
@@ -159,6 +164,9 @@ pub struct MeanBatch<'a> {
 pub struct Mean {
     /// Token count including the prefix and both boundary marks.
     pub tokens: usize,
+    /// Number of tokens of the whole text, counted in the same way. It is more than `tokens` only
+    /// where [`Role::PassageStart`] left out the end.
+    pub total: usize,
     /// Finite, nonzero vector of component means in f32.
     pub values: Vec<f32>,
 }
@@ -183,7 +191,7 @@ pub enum RequestError {
         /// Maximum permitted length in bytes.
         limit: usize,
     },
-    /// The first input that would require truncation.
+    /// The first input with too many tokens, in a role that reads a text whole.
     TooLong {
         /// Zero-based position in the batch.
         index: usize,
@@ -330,27 +338,31 @@ impl<M: Model> StrictEncoder<M> {
         Ok(self.pieces(role, text, 0)?.count)
     }
 
-    /// Exact token IDs including the role prefix and both marks.
+    /// Exact token IDs including the role prefix and both marks, as a call of that role reads them.
     ///
     /// # Errors
     /// Rejects inputs over the byte or piece limit, blank or unencodable inputs.
+    /// [`Role::PassageStart`] has no piece limit.
     /// The index for one text is zero.
     /// Overlong errors carry the full count and the limit.
     pub fn tokenize(&self, role: Role, text: &str) -> Result<Vec<u32>, RequestError> {
-        self.checked_ids(role, text, 0)
+        Ok(self.checked_ids(role, text, 0)?.ids)
     }
 
-    fn checked_ids(&self, role: Role, text: &str, index: usize) -> Result<Vec<u32>, RequestError> {
-        let pieces = self.pieces(role, text, index)?;
+    fn checked_ids(&self, role: Role, text: &str, index: usize) -> Result<Pieces, RequestError> {
+        let mut pieces = self.pieces(role, text, index)?;
         let limit = M::LIMIT;
-        if pieces.count > limit {
+        if pieces.count > limit && role == Role::PassageStart {
+            pieces.ids.truncate(limit - 1);
+            pieces.ids.push(self.model.closing_mark());
+        } else if pieces.count > limit {
             return Err(RequestError::TooLong {
                 index,
                 actual: pieces.count,
                 limit,
             });
         }
-        Ok(pieces.ids)
+        Ok(pieces)
     }
 
     /// Apply the prefix once to each raw text. The host bounds batch bytes and
@@ -377,9 +389,13 @@ impl<M: Model> StrictEncoder<M> {
         stop: impl FnMut() -> bool,
         forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
     ) -> Result<Batch<'_>, RequestError> {
-        let rows = self.collect_rows(role, texts, stop, forward, |tokens, mut vector| {
+        let rows = self.collect_rows(role, texts, stop, forward, |tokens, total, mut vector| {
             ordered_mean(&mut vector, tokens, self.identity.dimension as usize)?;
-            Ok(Embedding { tokens, vector })
+            Ok(Embedding {
+                tokens,
+                total,
+                vector,
+            })
         })?;
         Ok(Batch {
             identity: &self.identity,
@@ -412,9 +428,13 @@ impl<M: Model> StrictEncoder<M> {
         stop: impl FnMut() -> bool,
         forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
     ) -> Result<MeanBatch<'_>, RequestError> {
-        let rows = self.collect_rows(role, texts, stop, forward, |tokens, mut values| {
+        let rows = self.collect_rows(role, texts, stop, forward, |tokens, total, mut values| {
             checked_mean(&mut values, tokens, self.identity.dimension as usize)?;
-            Ok(Mean { tokens, values })
+            Ok(Mean {
+                tokens,
+                total,
+                values,
+            })
         })?;
         Ok(MeanBatch {
             identity: &self.identity,
@@ -429,7 +449,7 @@ impl<M: Model> StrictEncoder<M> {
         texts: &[&str],
         mut stop: impl FnMut() -> bool,
         forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
-        finish: impl Fn(usize, Vec<f32>) -> Result<T, Error>,
+        finish: impl Fn(usize, usize, Vec<f32>) -> Result<T, Error>,
     ) -> Result<Vec<T>, RequestError> {
         let check = |stopped: bool| {
             if stopped {
@@ -450,13 +470,13 @@ impl<M: Model> StrictEncoder<M> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut rows = Vec::with_capacity(inputs.len());
-        for ids in inputs {
+        for Pieces { ids, count } in inputs {
             check(stop())?;
             let sums = forward(&self.model, &ids, &mut stop);
             let vector = sums
                 .map_err(RequestError::Model)?
                 .ok_or(RequestError::Stopped)?;
-            rows.push(finish(ids.len(), vector).map_err(RequestError::Model)?);
+            rows.push(finish(ids.len(), count, vector).map_err(RequestError::Model)?);
         }
         check(stop())?;
         Ok(rows)
@@ -565,17 +585,22 @@ mod parallel_tests {
         fn split(&self, role: Role, text: &str) -> Result<Pieces, Error> {
             let mut ids = vec![if role == Role::Query { 2 } else { 3 }];
             ids.extend(text.bytes().map(u32::from));
-            Ok(Pieces {
-                count: ids.len(),
-                ids,
-            })
+            let count = ids.len();
+            ids.truncate(Self::LIMIT);
+            Ok(Pieces { ids, count })
+        }
+        fn closing_mark(&self) -> u32 {
+            1
         }
         fn sums(
             &self,
             ids: &[u32],
             _: &mut dyn FnMut() -> bool,
         ) -> Result<Option<Vec<f32>>, Error> {
-            Ok(Some(vec![ids[0] as f32, -(ids[1] as f32)]))
+            Ok(Some(vec![
+                ids[0] as f32,
+                -(ids[1] as f32 + ids[ids.len() - 1] as f32),
+            ]))
         }
     }
     impl Parallel for Small {
@@ -592,9 +617,8 @@ mod parallel_tests {
             self.sums(ids, &mut || false)
         }
     }
-    #[test]
-    fn both_calls_share_validation_and_rounding() {
-        let encoder = StrictEncoder {
+    fn small() -> StrictEncoder<Small> {
+        StrictEncoder {
             model: Small,
             identity: Identity {
                 model: "small".into(),
@@ -605,7 +629,52 @@ mod parallel_tests {
                 passage_prefix: "d".into(),
                 dimension: 2,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_passage_is_read_where_the_caller_asks() {
+        let encoder = small();
+        let (start, calls) = (Role::PassageStart, Cell::new(0));
+        // One prefix piece and two letters fit. A fourth piece puts the mark in the last place.
+        for (text, ids) in [
+            ("ab", [3, 97, 98]),
+            ("abc", [3, 97, 1]),
+            ("abcd", [3, 97, 1]),
+        ] {
+            let total = text.len() + 1;
+            assert_eq!(encoder.tokenize(start, text).unwrap(), ids);
+            assert_eq!(encoder.count(start, text).unwrap(), total);
+            let sums = encoder.model.sums(&ids, &mut || false).unwrap().unwrap();
+            let means: Vec<f32> = sums.iter().map(|x| x / 3.0).collect();
+            let plain = encoder.means(start, &[text], || false).unwrap();
+            let shared = encoder.means_parallel(start, &[text], &calls).unwrap();
+            for row in [&plain.rows[0], &shared.rows[0]] {
+                assert_eq!((row.tokens, row.total), (3, total));
+                assert_eq!(row.values, means);
+            }
+            let unit = encoder.embed(start, &[text], || false).unwrap();
+            assert_eq!((unit.rows[0].tokens, unit.rows[0].total), (3, total));
+        }
+        for role in [Role::Query, Role::Passage] {
+            assert!(matches!(
+                encoder.embed(role, &["ab", "abc"], || false),
+                Err(RequestError::TooLong {
+                    index: 1,
+                    actual: 4,
+                    limit: 3
+                })
+            ));
+        }
+        assert!(matches!(
+            encoder.embed(start, &["abc", " "], || false),
+            Err(RequestError::Empty { index: 1 })
+        ));
+    }
+
+    #[test]
+    fn both_calls_share_validation_and_rounding() {
+        let encoder = small();
         let calls = Cell::new(0);
         let q = Role::Query;
         assert!(matches!(

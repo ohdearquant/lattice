@@ -194,10 +194,13 @@ impl Tables {
             }
         }
         self.finish(&mut syms, &mut heap, &mut out);
-        emit(&mut out, 1);
+        emit(&mut out, CLOSE);
         out
     }
 }
+
+/// The mark after the last piece.
+pub(crate) const CLOSE: u32 = 1;
 
 struct Symbol {
     id: u32,
