@@ -176,11 +176,10 @@ The manifest declares no features.
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-arch` or `crates/arch/`:
 
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
-- [ADR-104: Embedding Vector-Space Identity](../../docs/adr/ADR-104-embedding-vector-space-identity.md)
 - [ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts](../../docs/adr/ADR-105-lattice-lora.md)
 - [ADR-106: Running Inkling 2 Mini, a Looped Mixture-of-Experts Text Model, on the CPU](../../docs/adr/ADR-106-inkling2-loop-model.md)
 - [ADR-112: One token mean per pretraining update](../../docs/adr/ADR-112-pretraining-loop.md)
-- [ADR-121: Ordered binary64 normalization for exact embedding bytes](../../docs/adr/ADR-121-ordered-embedding-normalization.md)
+- [EMB0004: The name of a vector space, and normalization](../../docs/decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)
 - [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
 - [GEN0002 · Speculative decoding](../../docs/decisions/GEN-generation/0002-speculative-decoding/ADR.md)
 
