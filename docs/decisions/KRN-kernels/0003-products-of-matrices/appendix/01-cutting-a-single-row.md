@@ -26,7 +26,7 @@ compares the medians of both.
 
 The rule was written down before. A size gains if the cut product takes at most 0.90 of the time, and if the two runs of
 the whole product differ by at most 10 percent. The limit is twice the smallest size from which every larger one gains,
-at 2, 4 and 8 threads.
+at 2, 4 and 8 threads. This counts rows of 1,024 numbers. For rows of 3,584 there was a prediction of its own.
 
 The effect on a whole model was measured with Qwen3.5-0.8B: 512 tokens read, 64 written, two runs in the order old, new,
 new, old.
@@ -61,8 +61,8 @@ The whole model, in tokens per second:
 | reading |       8 |  71.80 | 70.97 |
 | reading |       1 |  29.29 | 28.72 |
 
-The slowest new run wrote 1.57 times as fast as the fastest old one. The words were the same. The first two old runs
-with eight threads differed by 13 percent, so the whole set was repeated, and the table holds both.
+The slowest new run wrote 1.57 times as fast as the fastest old one. The words were the same. The first two runs of the
+new program with eight threads differed by 13 percent, so the whole set was repeated, and the table holds both.
 
 The limit for several rows is older, from 2026-10-04, and was measured on another x86-64 machine with 16 threads.
 Reading 512 tokens with the same model took 5.77 seconds in place of 14.08. With one thread the ratio was 1.03. Three
@@ -72,9 +72,10 @@ runs before that one were thrown away, because the machine was busy and the unch
 
 A single row is cut from 524,288 multiplications on, which is twice 262,144.
 
-By the rule as it was written there would be no limit at all. In six of the large cells the two runs of the whole
-product differed by more than 10 percent, by 23 percent at most. Even against the faster of the two, those cells take at
-most 0.80 of the time. So the ratio alone was used. That was decided after the numbers were known.
+By the rule as it was written there would be no limit at all. In six of the large cells with rows of 1,024 numbers the
+two runs of the whole product differed by more than 10 percent, by 23 percent at most. With rows of 3,584 it happened in
+two more. Even against the faster of the two, those cells take at most 0.80 of the time. So the ratio alone was used.
+That was decided after the numbers were known.
 
 ## Cause
 
