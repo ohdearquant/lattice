@@ -162,6 +162,15 @@ fn chunk<L: Lanes>(
     stride: usize,
 ) {
     let k = row.stride;
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+    if L::MATRIX
+        && out.len() <= 2 * PANEL * stride
+        && matches!(k, 4 | 8 | 64 | 256 | 512 | 1024 | 2048)
+    {
+        let rows = out.len().div_ceil(stride);
+        lattice_encoder::lanes::multiply_bf16(turned, weights, out, rows, k, GROUP, stride);
+        return;
+    }
     let wide = &mut panel[..k * GROUP];
     for (dst, &word) in wide.iter_mut().zip(weights) {
         *dst = widen(word);
@@ -214,6 +223,11 @@ impl Matrices<'_, '_, '_> {
         for out in outputs {
             let n = out.len() / m;
             let w = take(&mut self.weights, k * n);
+            #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+            if L::MATRIX && m <= 2 * PANEL && matches!((k, n), (W, W | 1024 | F) | (1024 | F, W)) {
+                lattice_encoder::lanes::multiply_bf16(room, w, out, m, k, n, n);
+                continue;
+            }
             for (i, source) in w.chunks_exact(k * GROUP).enumerate() {
                 chunk::<L>(row, room, source, self.panel, &mut out[i * GROUP..], n);
             }

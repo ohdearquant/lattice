@@ -60,6 +60,8 @@ and the writer for it. A model that is built in another way gets a crate in its 
 `lattice-encoder` in `crates/encoder` holds what two models use: the arithmetic on the lanes and on the matrix unit,
 reading, checking and writing the tables of a file, and the strict entry point. It names no model and its list of
 dependencies is empty. A part goes there when a second model uses it, and not before.
+The shared matrix product can read a second storage width for its weights even when only one model uses that width,
+as EmbeddingGemma 2 alone does today with BF16.
 
 A model crate depends on `lattice-encoder` and on nothing else. Below, "the crate" means the two together, as an
 application takes them. They build on Unix systems, because they read their file at given positions.
@@ -68,7 +70,8 @@ The split changes no bit of a vector of multilingual-e5-small, no byte of its fi
 names, arguments and errors that a caller uses stay too, so a caller changes the name of the crate and nothing else.
 
 Violated when: a manifest names a dependency other than `lattice-encoder`, `lattice-encoder` names a model or has a part
-that only one model uses, or a crate has a setting that no supported model uses.
+that only one model uses except for the second weight width of the shared matrix product, or a crate has a setting
+that no supported model uses.
 
 ### D2: The vectors are those of the published model, up to rounding
 
