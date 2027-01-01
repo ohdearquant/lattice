@@ -1,6 +1,8 @@
 //! The caller publishes one turned input and independent groups of output columns.
 //! A claim covers every term of a sum, so a late worker cannot change the rounding.
-use super::{Encode, Error, F, GROUP, MAX_TOKENS, PANEL, Tower, Workspace, chunk, valid_rows};
+use super::{
+    Encode, Error, F, GROUP, MAX_TOKENS, PANEL, Panel, Sme2, Tower, Workspace, chunk, valid_rows,
+};
 use lattice_encoder::kernels::Rows;
 use lattice_encoder::lanes::{Lanes, dispatch};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -123,7 +125,7 @@ pub(super) struct Team<'a, 'buf> {
 
 impl<'a> Team<'a, '_> {
     #[inline(always)]
-    fn claim<L: Lanes>(&self, panel: &mut [f32]) {
+    fn claim<L: Lanes>(&self, panel: &mut Panel<'_>) {
         let job = self.job.read().unwrap_or_else(PoisonError::into_inner);
         if job.matrix != L::MATRIX {
             return;
@@ -162,7 +164,7 @@ impl<'a> Team<'a, '_> {
         &self,
         row: Rows<'_>,
         weights: &'a [u16],
-        panel: &mut [f32],
+        panel: &mut Panel<'_>,
         outputs: &mut [&mut [f32]],
     ) -> Result<(), Error> {
         let m = row.data.len() / row.stride;
@@ -208,12 +210,13 @@ impl<'a> Team<'a, '_> {
     }
 
     #[inline(always)]
-    pub(super) fn help<L: Lanes>(&self) -> Result<(), Error> {
+    pub(super) fn help<L: Lanes>(&self, hardware: Option<&Sme2>) -> Result<(), Error> {
         if !self.host.running() {
             return Err(Error::Stopped);
         }
         let mut seen = 0;
-        let mut panel = vec![0.; PANEL_WORDS];
+        let mut wide = vec![0.; PANEL_WORDS];
+        let mut panel: Panel<'_> = (&mut wide, hardware);
         loop {
             seen = self.bell.next(seen);
             if seen == END {
@@ -354,7 +357,7 @@ mod tests {
             let mut w = Matrices {
                 rows: m,
                 weights: self.weights,
-                panel: &mut wide,
+                panel: (&mut wide, None),
                 team: self.team,
             };
             let mut one = vec![f32::NAN; m * GROUP];

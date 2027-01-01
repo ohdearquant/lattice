@@ -72,12 +72,24 @@ pub trait Lanes: Copy {
     fn sum(self) -> f32;
 }
 
+/// Processor capability observed by dispatch. Only a borrow reaches the current pass.
+pub struct Sme2(std::marker::PhantomData<*mut ()>);
+
 /// Work that is written once for all kinds of lanes.
 pub trait Pass {
     type Out;
     /// Mark it `#[inline(always)]`, and every function that it calls for its lanes as well: see
     /// [`dispatch`]. It stays on its thread, because the matrix unit was checked for that one.
     fn run<L: Lanes>(self) -> Self::Out;
+
+    /// A dispatch that has checked SME2 on this thread. The unit can still become busy.
+    #[inline(always)]
+    fn run_probed<L: Lanes>(self, _hardware: Option<&Sme2>) -> Self::Out
+    where
+        Self: Sized,
+    {
+        self.run::<L>()
+    }
 }
 
 /// Runs `pass`, compiled for this processor.
@@ -85,7 +97,8 @@ pub fn dispatch<P: Pass>(pass: P) -> P::Out {
     #[cfg(target_arch = "aarch64")]
     {
         if has_matrix_unit() {
-            return pass.run::<Neon<true>>();
+            let hardware = Sme2(std::marker::PhantomData);
+            return pass.run_probed::<Neon<true>>(Some(&hardware));
         }
         pass.run::<Neon<false>>()
     }
@@ -249,6 +262,10 @@ pub(crate) mod matrix {
 
     /// Whether the processor has the unit.
     pub(crate) fn present() -> bool {
+        #[cfg(all(test, target_endian = "little"))]
+        if crate::tests::probe_observer::absent() {
+            return false;
+        }
         let mut value: c_int = 0;
         let mut len = size_of::<c_int>();
         // SAFETY: the name ends with a zero byte, and the call writes at most `len` bytes to `value`.
@@ -267,9 +284,15 @@ pub(crate) mod matrix {
     /// Whether this thread can use the unit now. Its vectors must hold [`PANEL`] values. A caller can
     /// have its own sums in it, or have left some there to be saved by whoever needs the unit next.
     pub(crate) fn free() -> bool {
-        if !present() {
+        available(None)
+    }
+
+    pub(super) fn available(hardware: Option<&super::Sme2>) -> bool {
+        if hardware.is_none() && !present() {
             return false;
         }
+        #[cfg(all(test, target_endian = "little"))]
+        let mask = crate::tests::probe_observer::refusal();
         let (mode, saved, bytes): (u64, u64, usize);
         // SAFETY: a processor with SME has both registers and the length, and reading them changes
         // nothing.
@@ -284,6 +307,8 @@ pub(crate) mod matrix {
                 options(nomem, nostack, preserves_flags),
             );
         }
+        #[cfg(all(test, target_endian = "little"))]
+        let (mode, saved, bytes) = (mode | mask.0, saved | mask.1, bytes & mask.2);
         mode == 0 && saved == 0 && bytes == size_of::<[f32; PANEL]>()
     }
 
@@ -652,7 +677,21 @@ pub fn multiply_bf16(
     cols: usize,
     stride: usize,
 ) -> bool {
-    bf16_product::<true>(a, b, out, rows, inner, cols, stride)
+    bf16_product::<true>((None, a), b, out, rows, inner, cols, stride)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+/// Same packing and bounds as [`multiply_bf16`]. Check this thread's state at every use.
+pub fn multiply_bf16_probed(
+    left: (Option<&Sme2>, &[f32]),
+    b: &[u16],
+    out: &mut [f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    stride: usize,
+) -> bool {
+    bf16_product::<true>(left, b, out, rows, inner, cols, stride)
 }
 
 #[cfg(any(
@@ -661,7 +700,7 @@ pub fn multiply_bf16(
 ))]
 #[inline(never)]
 pub(crate) fn bf16_product<const TRY_UNIT: bool>(
-    a: &[f32],
+    (_hardware, a): (Option<&Sme2>, &[f32]),
     b: &[u16],
     out: &mut [f32],
     rows: usize,
@@ -679,7 +718,7 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
     assert!((cols..=4096).contains(&stride));
     assert!(out.len() >= (rows - 1) * stride + cols);
     #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
-    if TRY_UNIT && matrix::free() {
+    if TRY_UNIT && matrix::available(_hardware) {
         use std::arch::asm;
         if rows > 16 {
             // SAFETY: SME2 is free on this thread with 64-byte streaming vectors. The bounded

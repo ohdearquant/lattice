@@ -59,6 +59,10 @@ matrices in BF16, expand a few columns at a time and use f32 for the products. T
 same bits as their plain forms. The application implements `Workers`. Its width includes the submitter. A width of one
 keeps all work on the caller. A width of zero stops the request. Up to seven additional threads can help.
 
+On Apple silicon with SME2, each participant checks for the instruction set once per text. Each direct BF16 product
+still checks the current thread's matrix state. For 12 tokens the caller alone runs 241 products. With helpers the
+team divides those products into 3,336 groups of 64 columns.
+
 The host can use `std::thread::Builder::spawn_scoped` to start the borrowed action. Start it on a separate thread and
 return the handle immediately. A refused start leaves work to the caller. A worker claims output columns, keeping
 each sum in order. The threads finish before the next text starts. A panic on a worker is resumed on the submitter.

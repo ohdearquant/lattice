@@ -574,7 +574,7 @@ mod bf16 {
             }
         }
         assert!(!crate::lanes::bf16_product::<false>(
-            &a,
+            (None, &a),
             &b,
             &mut got[..129],
             2,
@@ -832,5 +832,96 @@ mod bf16 {
             }
         }
         assert_eq!(count, 300);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+pub(super) mod probe_observer {
+    use crate::lanes::{Lanes, Pass, Sme2, dispatch, multiply_bf16_probed};
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum Deny {
+        Nothing,
+        Feature,
+        Busy,
+        Pending,
+        Length,
+    }
+
+    thread_local! {
+        static DENY: Cell<Deny> = const { Cell::new(Deny::Nothing) };
+        static QUERIES: Cell<usize> = const { Cell::new(0) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn absent() -> bool {
+        QUERIES.set(QUERIES.get() + 1);
+        matches!(DENY.get(), Deny::Feature)
+    }
+
+    // Masks can force a refusal but cannot enable the unit.
+    pub(crate) fn refusal() -> (u64, u64, usize) {
+        READS.set(READS.get() + 1);
+        match DENY.get() {
+            Deny::Busy => (1, 0, usize::MAX),
+            Deny::Pending => (0, 1, usize::MAX),
+            Deny::Length => (0, 0, 0),
+            _ => (0, 0, usize::MAX),
+        }
+    }
+
+    fn product(hardware: Option<&Sme2>, matrix: bool) {
+        let mut out = [f32::NAN; 64];
+        let used = multiply_bf16_probed(
+            (hardware, &[1.; 64]),
+            &[0x3f00; 256],
+            &mut out,
+            1,
+            4,
+            64,
+            64,
+        );
+        assert_eq!(used, matrix);
+        assert!(out.iter().all(|v| v.to_bits() == 2.0f32.to_bits()));
+    }
+
+    struct Check;
+    impl Pass for Check {
+        type Out = ();
+
+        #[inline(always)]
+        fn run<L: Lanes>(self) {
+            assert!(!L::MATRIX && matches!(DENY.get(), Deny::Feature));
+            product(None, false);
+        }
+
+        #[inline(always)]
+        fn run_probed<L: Lanes>(self, hardware: Option<&Sme2>) {
+            assert!(L::MATRIX && hardware.is_some());
+            for reason in [
+                Deny::Nothing,
+                Deny::Busy,
+                Deny::Pending,
+                Deny::Length,
+                Deny::Nothing,
+            ] {
+                DENY.set(reason);
+                product(hardware, matches!(reason, Deny::Nothing));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an available SME2 unit"]
+    fn hardware_is_borrowed_but_state_is_live() {
+        for (deny, expected) in [(Deny::Feature, (2, 0)), (Deny::Nothing, (1, 6))] {
+            QUERIES.set(0);
+            READS.set(0);
+            DENY.set(deny);
+            dispatch(Check);
+            DENY.set(Deny::Nothing);
+            assert_eq!((QUERIES.get(), READS.get()), expected);
+        }
     }
 }
