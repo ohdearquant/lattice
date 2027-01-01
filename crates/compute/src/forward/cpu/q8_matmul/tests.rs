@@ -125,12 +125,12 @@ fn test_matmul_bt_q8_rejects_mn_overflow() {
     matmul_bt_q8(&[], &q, &mut c, usize::MAX, 1, 2);
 }
 
-/// Overflow guard for the macOS tile-scratch size `TILE_N * k`. With
+/// Overflow guard for the Apple tile-scratch size `TILE_N * k`. With
 /// `m=0, k=MAX, n=0` every earlier product (`m*k`, `n*k`, `m*n`) and every
 /// length assert is zero/empty, so control reaches the tile block; `TILE_N*k`
 /// then overflows and `Q8MatmulScratch::prepare` must reject it with the
 /// dedicated message rather than silently wrapping the scratch length.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "matmul shape overflow: TILE_N*k")]
 fn test_matmul_bt_q8_rejects_tile_nk_overflow() {
@@ -143,11 +143,11 @@ fn test_matmul_bt_q8_rejects_tile_nk_overflow() {
     matmul_bt_q8(&[], &q, &mut [], 0, usize::MAX, 0);
 }
 
-/// Overflow guard for the macOS tile-scratch size `m * TILE_N`. With
+/// Overflow guard for the Apple tile-scratch size `m * TILE_N`. With
 /// `m=MAX, k=0, n=0` the earlier products and length asserts are all
 /// zero/empty, so control reaches the tile block; `m*TILE_N` then overflows
 /// and must be rejected with a dedicated message, same as `TILE_N*k` above.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "matmul shape overflow: m*TILE_N")]
 fn test_matmul_bt_q8_rejects_m_tile_n_overflow() {

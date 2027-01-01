@@ -1,7 +1,7 @@
 //! Projection weights held in the layout this platform's matrix multiply reads fastest.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 use super::matmul::matmul_bt;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use super::matmul::matmul_into;
 
 /// **Unstable**: one `[n, k]` projection weight applied as `C = A · Wᵀ`, stored in the layout this
@@ -9,7 +9,7 @@ use super::matmul::matmul_into;
 ///
 /// It is built from the row-major `[n, k]` rows that [`matmul_bt`](super::matmul_bt) takes (`n`
 /// output features, `k` input features), and [`matmul`](Self::matmul) computes the same product.
-/// On macOS the rows are stored transposed, as `[k, n]`, and multiplied with Accelerate's
+/// On Apple systems the rows are stored transposed, as `[k, n]`, and multiplied with Accelerate's
 /// untransposed product. For the few rows of a short text that call is several times faster than
 /// the transposed-operand call `matmul_bt` makes (3.6x to 4.8x at 2 to 16 rows on a 384-wide
 /// encoder's projections, about 1.2x at 128 rows), and for two or more rows it returns the same
@@ -34,9 +34,9 @@ impl ProjectionWeight {
             Some(rows.len()),
             "ProjectionWeight: rows.len() must equal out_features * in_features"
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let data = transpose(&rows, out_features, in_features);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let data = rows;
         Self {
             data,
@@ -58,7 +58,7 @@ impl ProjectionWeight {
     /// `c = a · Wᵀ` for `m` rows of `a` (`[m, in_features]`) into `c` (`[m, out_features]`).
     ///
     /// Matches `matmul_bt(a, rows, c, m, in_features, out_features)` with the rows this weight was
-    /// built from. On macOS a single row may differ from `matmul_bt` in the last bits, and so may
+    /// built from. On Apple systems a single row may differ from `matmul_bt` in the last bits, and so may
     /// a product that `matmul_bt` runs as dot products (a few rows of a large weight);
     /// [`matmul_or_rows`](Self::matmul_or_rows) keeps the bits there. Pass `c` of exactly
     /// `m * out_features` elements: a longer slice may have its tail overwritten.
@@ -67,9 +67,9 @@ impl ProjectionWeight {
     ///
     /// Panics when `a` or `c` is shorter than the product needs, as `matmul_bt` does.
     pub fn matmul(&self, a: &[f32], c: &mut [f32], m: usize) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         matmul_into(a, &self.data, c, m, self.in_features, self.out_features);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         matmul_bt(a, &self.data, c, m, self.in_features, self.out_features);
     }
 
@@ -92,7 +92,7 @@ impl ProjectionWeight {
             self.corners_match(rows),
             "ProjectionWeight::matmul_or_rows: rows differ from the weight"
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if super::matmul::dot_path_applies(m, self.in_features, self.out_features) {
             super::matmul::matmul_bt(a, rows, c, m, self.in_features, self.out_features);
             return;
@@ -109,16 +109,16 @@ impl ProjectionWeight {
         [(0, 0), (0, k - 1), (n - 1, 0), (n - 1, k - 1)]
             .into_iter()
             .all(|(i, j)| {
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 let stored = self.data[j * n + i];
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(target_vendor = "apple"))]
                 let stored = self.data[i * k + j];
                 rows[i * k + j].to_bits() == stored.to_bits()
             })
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn transpose(rows: &[f32], n: usize, k: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows.len()];
     if k == 0 {
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn matmul_or_rows_matches_matmul_bt_bits_where_it_takes_dot_products() {
         // A 768-wide encoder's feed-forward shapes, which `matmul_bt` runs as dot products at
-        // two to four rows on macOS, and a 384-wide shape it never does.
+        // two to four rows on Apple systems, and a 384-wide shape it never does.
         for (n, k) in [(3072, 768), (768, 3072), (1536, 384)] {
             let w = values(n * k, 9);
             let projection = ProjectionWeight::from_rows(w.clone(), n, k);

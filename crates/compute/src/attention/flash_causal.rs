@@ -10,7 +10,7 @@
 //! pass simplification highlighted by FlashAttention-2.
 //!
 //! Small GEMMs dispatch to [`crate::forward::cpu::matmul_bt`] and
-//! [`crate::forward::cpu::matmul_into`], which use Accelerate BLAS on macOS and a
+//! [`crate::forward::cpu::matmul_into`], which use Accelerate BLAS on Apple systems and a
 //! scalar fallback elsewhere.
 
 use std::cmp;

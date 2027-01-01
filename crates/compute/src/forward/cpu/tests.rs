@@ -754,7 +754,7 @@ fn make_deterministic_vec_range(len: usize, seed: u32, lo: f32, hi: f32) -> Vec<
     out
 }
 
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 #[test]
 fn test_matmul_bt_tiled_neon_keeps_full_and_edge_reductions() {
     if !simd_config().neon_enabled {
@@ -820,7 +820,7 @@ fn test_matmul_bt_tiled_neon_keeps_full_and_edge_reductions() {
 /// per K-tile, a full 4×8 tile with at least 16 K values sums 8 FMA lanes and reduces them
 /// as `hsum_m256` does, then adds any K remainder as a plain scalar sum; every other tile
 /// adds a plain scalar sum over the K-tile.
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 fn tiled_avx2_reference(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     use super::tiled::{TILE_I, TILE_J, TILE_K};
     let mut c = vec![0.0f32; m * n];
@@ -867,7 +867,7 @@ fn tiled_avx2_reference(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> V
 }
 
 #[test]
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 fn test_matmul_bt_tiled_avx2_matches_its_operation_order_bit_for_bit() {
     if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
         eprintln!("skipped: no AVX2+FMA");

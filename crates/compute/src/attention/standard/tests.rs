@@ -325,7 +325,7 @@ fn head_copy_scratch_is_held_only_where_the_copy_path_runs() {
         buffers.v_all_t.len(),
         buffers.context_head.len(),
     ];
-    if cfg!(target_os = "macos") {
+    if cfg!(target_vendor = "apple") {
         assert_eq!(lens, [0; 4]);
     } else {
         assert_eq!(
@@ -378,10 +378,10 @@ fn long_mask_is_rejected() {
 /// projection is the kernel's own; `ProjectionWeight`'s tests compare it with
 /// `matmul_bt`.
 ///
-/// With `as_kernel` on macOS, the per-head products are issued as the macOS
+/// With `as_kernel` on Apple systems, the per-head products are issued as the Apple
 /// kernel issues them (strided BLAS over the fused rows, context written into
 /// its columns). Otherwise each head is copied out and multiplied with
-/// `matmul_bt`, which is also what the kernel does off macOS.
+/// `matmul_bt`, which is also what the kernel does without Accelerate.
 #[allow(clippy::too_many_arguments)]
 fn all_heads_reference(
     input: &[f32],
@@ -396,7 +396,7 @@ fn all_heads_reference(
     head_dim: usize,
     as_kernel: bool,
 ) -> Vec<f32> {
-    let strided = as_kernel && cfg!(target_os = "macos");
+    let strided = as_kernel && cfg!(target_vendor = "apple");
     let row_width = 3 * hidden_size;
     let mut qkv = vec![0.0; seq_len * row_width];
     fused_weight.matmul(input, &mut qkv, seq_len);
@@ -410,7 +410,7 @@ fn all_heads_reference(
     let mut head = vec![0.0; square];
     for h in 0..num_heads {
         if strided {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             // SAFETY: `qkv` holds `seq_len` rows of `row_width` floats; the Q and K
             // head blocks lie inside every row, and `head` holds `seq_len^2` floats.
             unsafe {
@@ -455,7 +455,7 @@ fn all_heads_reference(
     let mut context = vec![0.0; seq_len * head_dim];
     for h in 0..num_heads {
         if strided {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             // SAFETY: the head's score block holds `seq_len^2` floats; the V head
             // block lies inside every `qkv` row, and the head's columns lie inside
             // every `concat` row.
@@ -601,7 +601,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         let expected: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, expected, "seq_len {seq_len}, masked keys {masked:?}");
 
-        // On macOS the copied-head reference shares no per-head call with the
+        // On Apple systems the copied-head reference shares no per-head call with the
         // kernel, so it bounds the kernel's strided products against plain
         // contiguous ones.
         let plain = all_heads_reference(

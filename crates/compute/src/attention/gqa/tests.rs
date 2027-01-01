@@ -186,7 +186,7 @@ fn bitexact_seq_len_60() {
     run_bitexact(60);
 }
 
-#[cfg_attr(not(target_os = "macos"), ignore = "slow without Accelerate")]
+#[cfg_attr(not(target_vendor = "apple"), ignore = "slow without Accelerate")]
 #[test]
 fn bitexact_seq_len_1100() {
     run_bitexact(1100);
@@ -260,9 +260,9 @@ fn non_divisible_head_config_panics() {
 #[should_panic(expected = "k_buf length mismatch")]
 fn short_buffer_panics_before_unsafe_blas() {
     // A too-short K buffer must fail fast at the release-active length assert at
-    // the kernel entry, BEFORE the macOS unsafe strided-BLAS path derives a
+    // the kernel entry, BEFORE the Apple unsafe strided-BLAS path derives a
     // pointer into k_buf. The guard is OS-independent (it precedes the
-    // `cfg(macos)` block), so a panic here proves the macOS unsafe FFI cannot be
+    // `cfg(macos)` block), so a panic here proves the Apple unsafe FFI cannot be
     // reached with an out-of-bounds K pointer in release. RED before the fix:
     // the length check was `debug_assert_eq!`, a no-op in release.
     let cfg = GqaConfig {

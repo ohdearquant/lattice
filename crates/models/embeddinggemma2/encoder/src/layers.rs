@@ -13,14 +13,14 @@ use numbers::{Positions, gated, rms};
 #[cfg(all(
     not(test),
     target_arch = "aarch64",
-    target_os = "macos",
+    target_vendor = "apple",
     target_endian = "little"
 ))]
 use lattice_encoder::lanes::multiply_bf16_probed as direct;
 #[cfg(all(
     test,
     target_arch = "aarch64",
-    target_os = "macos",
+    target_vendor = "apple",
     target_endian = "little"
 ))]
 use tests::probes::direct;
@@ -179,7 +179,11 @@ fn chunk<L: Lanes>(
     stride: usize,
 ) {
     let k = row.stride;
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        target_endian = "little"
+    ))]
     if L::MATRIX
         && out.len() <= 2 * PANEL * stride
         && matches!(k, 4 | 8 | 64 | 256 | 512 | 1024 | 2048)
@@ -240,7 +244,11 @@ impl Matrices<'_, '_, '_> {
         for out in outputs {
             let n = out.len() / m;
             let w = take(&mut self.weights, k * n);
-            #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                target_endian = "little"
+            ))]
             if L::MATRIX && m <= 2 * PANEL && matches!((k, n), (W, W | 1024 | F) | (1024 | F, W)) {
                 direct((self.panel.1, room), w, out, m, k, n, n);
                 continue;
@@ -294,7 +302,7 @@ impl Pass for Encode<'_, '_, '_> {
         #[cfg(all(
             test,
             target_arch = "aarch64",
-            target_os = "macos",
+            target_vendor = "apple",
             target_endian = "little"
         ))]
         tests::probes::participant(hardware);

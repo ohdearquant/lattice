@@ -365,13 +365,13 @@ fn wide_bf16_matches_each_packed_panel_bit_for_bit() {
         assert_eq!(&got[m * n..], &[f32::NEG_INFINITY; 5]);
         assert_eq!(
             scratch.c_tile.capacity() == 0,
-            cfg!(target_os = "macos"),
+            cfg!(target_vendor = "apple"),
             "unexpected output scratch"
         );
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn output_stride_preserves_gaps_and_accepts_an_unpadded_last_row() {
     use super::super::blas::accelerate_matmul_bt_rows;
@@ -382,7 +382,7 @@ fn output_stride_preserves_gaps_and_accepts_an_unpadded_last_row() {
     assert_eq!(c, [0., 0., 9., 9., 0., 0.]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "invalid output stride or span")]
 fn output_stride_rejects_a_short_last_row() {

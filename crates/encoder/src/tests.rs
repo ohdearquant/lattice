@@ -170,7 +170,7 @@ fn both_kinds_of_lanes_give_the_same_bits() {
 }
 
 /// Every size of a product, and every value that rounding, zeros and overflow treat in a special way.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
 #[test]
 fn the_matrix_unit_gives_the_bits_of_the_lanes() {
     use crate::lanes::{Layout, Neon, matrix};
@@ -267,7 +267,11 @@ mod bf16 {
     use crate::lanes::{has_matrix_unit, multiply_bf16};
 
     fn turn(a: &[f32], rows: usize, inner: usize, packed: &mut [f32]) {
-        #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_vendor = "apple",
+            target_endian = "little"
+        ))]
         if has_matrix_unit() {
             crate::lanes::matrix::turn(
                 crate::kernels::Rows {
@@ -785,7 +789,11 @@ mod bf16 {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_vendor = "apple",
+    target_endian = "little"
+))]
 pub(super) mod probe_observer {
     use crate::lanes::{Lanes, Pass, Sme2, dispatch, multiply_bf16_probed};
     use std::cell::Cell;

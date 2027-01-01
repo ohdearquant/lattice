@@ -1,6 +1,6 @@
 //! Standard attention buffers, multi-head attention, and in-place attention helpers.
 use crate::forward::cpu::{ProjectionWeight, add_bias, matmul_bt, softmax_attention};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use crate::forward::cpu::{sgemm_bt_strided, sgemm_nn_strided};
 use crate::lora_hook::{LoraHook, apply_lora_rows};
 use lattice_weights::f32_weights::{Tensor1D, Tensor2D};
@@ -47,19 +47,19 @@ pub struct AttentionBuffers {
 
     // Reshape buffers for SIMD matmul in attention scoring and context
     // aggregation.  Allocated once per model lifetime, reused every layer.
-    // On macOS the strided BLAS path reads Q, K and V in place, so only
+    // On Apple systems the strided BLAS path reads Q, K and V in place, so only
     // `scores_head` is used there (#702) and the other four stay empty.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     q_head: Vec<f32>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     k_head: Vec<f32>,
     // Full-layer V transpose `[hidden_size, max_seq_len]`, computed once per
     // layer instead of once per head; each head's `[head_dim, seq_len]` slice
     // is a contiguous sub-range of this buffer.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     v_all_t: Vec<f32>,
     scores_head: Vec<f32>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     context_head: Vec<f32>,
 }
 
@@ -115,9 +115,9 @@ impl AttentionBuffers {
 }
 
 /// Scratch that only the per-head copy path reads: `len` floats where that path
-/// runs, none on macOS, where the strided BLAS calls read Q, K and V in place.
+/// runs, none on Apple systems, where the strided BLAS calls read Q, K and V in place.
 fn head_copy_scratch(len: usize) -> Vec<f32> {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_vendor = "apple") {
         Vec::new()
     } else {
         vec![0.0; len]
@@ -325,9 +325,9 @@ pub(crate) fn multi_head_attention_in_place(
     // [head_dim, seq_len] transposes. Total elements moved is identical
     // (hidden_size * seq_len either way); this removes the per-head loop
     // setup/dispatch overhead and gives each head a contiguous sub-range of
-    // one buffer instead of re-deriving it per head. On macOS the strided BLAS
+    // one buffer instead of re-deriving it per head. On Apple systems the strided BLAS
     // calls below read V in place, so no transpose is made (#702).
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let AttentionBuffers { v, v_all_t, .. } = &mut *buffers;
         let v_all_t = &mut v_all_t[..hidden_size * seq_len];
@@ -358,7 +358,7 @@ pub(crate) fn multi_head_attention_in_place(
         // BERT normally passes just the real prefix. Finding a zero also
         // guarantees a nonempty mask before splitting the scores into rows.
         let mask_has_zero = attention_mask.contains(&0);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let AttentionBuffers {
             q,
             k,
@@ -367,7 +367,7 @@ pub(crate) fn multi_head_attention_in_place(
             concat,
             ..
         } = &mut *buffers;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let AttentionBuffers {
             q,
             k,
@@ -381,22 +381,22 @@ pub(crate) fn multi_head_attention_in_place(
         } = &mut *buffers;
         let q = &q[..used_hidden];
         let k = &k[..used_hidden];
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let v = &v[..used_hidden];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let q_head = &mut q_head[..seq_len * head_dim];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let k_head = &mut k_head[..seq_len * head_dim];
         let scores_head = &mut scores_head[..seq_len * seq_len];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let context_head = &mut context_head[..seq_len * head_dim];
         let concat = &mut concat[..used_hidden];
         for h in 0..num_heads {
             let head_offset = h * head_dim;
 
-            // On macOS, Q and K are read in place at stride `hidden_size`, so the
+            // On Apple systems, Q and K are read in place at stride `hidden_size`, so the
             // per-head copies are not made (#702).
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             // SAFETY: `q` and `k` hold `seq_len` rows of `hidden_size` floats and
             // `head_offset + head_dim <= hidden_size`, so each head block covers
             // `seq_len` rows of `head_dim` floats inside them. `scores_head` holds
@@ -414,7 +414,7 @@ pub(crate) fn multi_head_attention_in_place(
                     head_dim,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             {
                 for i in 0..seq_len {
                     let src = i * hidden_size + head_offset;
@@ -441,9 +441,9 @@ pub(crate) fn multi_head_attention_in_place(
             }
             softmax_attention(scores_head, seq_len, 1);
 
-            // On macOS, V is read in place and the head's context is written
+            // On Apple systems, V is read in place and the head's context is written
             // straight into its columns of `concat`.
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             // SAFETY: `scores_head` is `[seq_len, seq_len]`; `v` and `concat` hold
             // `seq_len` rows of `hidden_size` floats, and the head's columns
             // `head_offset..head_offset + head_dim` lie inside every row.
@@ -460,7 +460,7 @@ pub(crate) fn multi_head_attention_in_place(
                     seq_len,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             {
                 let v_head_t = &v_all_t[head_offset * seq_len..(head_offset + head_dim) * seq_len];
                 matmul_bt(
@@ -547,16 +547,16 @@ fn assert_fused_qkv_shape(fused_qkv_weight: &ProjectionWeight, hidden_size: usiz
 }
 
 pub(crate) struct BatchedHeadScratch<'a> {
-    // On macOS the strided BLAS path reads Q, K and V in place, so only the
+    // On Apple systems the strided BLAS path reads Q, K and V in place, so only the
     // score scratch is used there.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(crate) q_head: &'a mut [f32],
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(crate) k_head: &'a mut [f32],
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(crate) v_all_t: &'a mut [f32],
     pub(crate) scores_head: &'a mut [f32],
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(crate) context_head: &'a mut [f32],
 }
 
@@ -597,7 +597,7 @@ fn apply_lora_fused_qkv_rows(
 /// needs for its padded single-sequence case does not apply here.
 ///
 /// This loop is deliberately **not** parallelized with rayon/std::thread, even
-/// though each sequence's slice is independent. On macOS, `matmul_bt` dispatches to
+/// though each sequence's slice is independent. On Apple systems, `matmul_bt` dispatches to
 /// Apple Accelerate (`forward/cpu/blas.rs`), which already runs GEMM across its own
 /// multi-threaded AMX worker pool -- including at small M. Wrapping this per-sequence
 /// loop in an outer parallel iterator nests a second thread pool on top of that one:
@@ -605,7 +605,7 @@ fn apply_lora_fused_qkv_rows(
 /// the rayon-parallel version at ~870-900 texts/s versus ~1225-1370 texts/s serial --
 /// oversubscription made it slower, not faster, confirming the fused GEMM calls
 /// (bigger M) are the actual lever, not manual threading on top of them. Only the
-/// non-Accelerate fallback kernels (non-macOS, or the hand-rolled SIMD path) and
+/// non-Accelerate fallback kernels (non-Apple, or the hand-rolled SIMD path) and
 /// non-GEMM position-wise ops would be candidates for added threading, and only if a
 /// fresh A/B on that specific backend shows a win -- do not assume this decision
 /// carries over to a different dispatch path without re-measuring.
@@ -710,13 +710,13 @@ pub(crate) fn multi_head_attention_batched_inner(
         let concat_b = &mut concat[row_start..row_start + seq_len * hidden_size];
 
         let scores_head = &mut head_scratch.scores_head[..seq_len * seq_len];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let q_head = &mut head_scratch.q_head[..seq_len * head_dim];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let k_head = &mut head_scratch.k_head[..seq_len * head_dim];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let v_all_t = &mut head_scratch.v_all_t[..hidden_size * seq_len];
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let context_head = &mut head_scratch.context_head[..seq_len * head_dim];
 
         // Transpose V once for this sequence (#673 acceptable-minimum), ahead
@@ -725,9 +725,9 @@ pub(crate) fn multi_head_attention_batched_inner(
         // transposes; identical element count moved, one loop instead of
         // `num_heads` smaller loops. Moving it ahead of the head loop doesn't
         // change what it computes: it reads only from the V slice and writes only to
-        // `v_all_t`, independent of `scores_head`. On macOS the strided BLAS
+        // `v_all_t`, independent of `scores_head`. On Apple systems the strided BLAS
         // calls below read V in place, so no transpose is made (#702).
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         for (i, row) in fused.chunks_exact(row_width).enumerate() {
             for (d, &value) in row[2 * hidden_size..].iter().enumerate() {
                 v_all_t[d * seq_len + i] = value;
@@ -753,9 +753,9 @@ pub(crate) fn multi_head_attention_batched_inner(
         for h in 0..num_heads {
             let head_offset = h * head_dim;
 
-            // On macOS, Q and K are read in place from the fused rows (stride 3H),
+            // On Apple systems, Q and K are read in place from the fused rows (stride 3H),
             // so the per-head copies are not made (#702).
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             // SAFETY: `fused` holds `seq_len` rows of `row_width = 3 * hidden_size`
             // floats, and `head_offset + head_dim <= hidden_size`, so the Q block
             // (column `head_offset`) and the K block (column `hidden_size +
@@ -774,7 +774,7 @@ pub(crate) fn multi_head_attention_batched_inner(
                     head_dim,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             {
                 for (i, row) in fused.chunks_exact(row_width).enumerate() {
                     let dst = i * head_dim..(i + 1) * head_dim;
@@ -798,9 +798,9 @@ pub(crate) fn multi_head_attention_batched_inner(
 
             softmax_attention(&mut scores_head[..seq_len * seq_len], seq_len, 1);
 
-            // On macOS, V is read in place from the fused rows and the head's
+            // On Apple systems, V is read in place from the fused rows and the head's
             // context is written straight into its columns of `concat_b`.
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             // SAFETY: `scores_head` is `[seq_len, seq_len]`; the V block at column
             // `2 * hidden_size + head_offset` covers `seq_len` rows of `head_dim`
             // floats inside `fused` at stride `row_width`; `concat_b` holds
@@ -819,7 +819,7 @@ pub(crate) fn multi_head_attention_batched_inner(
                     seq_len,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             {
                 let v_head_t = &v_all_t[head_offset * seq_len..(head_offset + head_dim) * seq_len];
                 matmul_bt(

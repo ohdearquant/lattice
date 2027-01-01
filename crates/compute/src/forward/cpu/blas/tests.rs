@@ -42,7 +42,7 @@ fn sgemm_nn_ab_accepts_oversized_buffers_and_computes_correctly() {
 
 // --- accelerate_matmul_bt / accelerate_matmul: overflow-first + oversized-allowed ---
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "b too short for n*k")]
 fn accelerate_matmul_bt_rejects_short_b() {
@@ -52,7 +52,7 @@ fn accelerate_matmul_bt_rejects_short_b() {
     accelerate_matmul_bt(&a, &b, &mut c, 1, 1, 2);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "shape overflow: n*k")]
 fn accelerate_matmul_bt_rejects_overflow() {
@@ -62,7 +62,7 @@ fn accelerate_matmul_bt_rejects_overflow() {
     accelerate_matmul_bt(&a, &b, &mut c, 2, usize::MAX, 2);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "b too short for k*n")]
 fn accelerate_matmul_rejects_short_b() {
@@ -103,7 +103,7 @@ fn sgemm_bt_strided_rejects_short_ldb() {
 // every canonical product zero), so it must be caught by cblas_dim's i32::try_from
 // conversion before reaching the FFI call, not the shape validator.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "n=2147483648 exceeds i32::MAX")]
 fn accelerate_matmul_rejects_n_above_i32_max() {
@@ -116,7 +116,7 @@ fn accelerate_matmul_rejects_n_above_i32_max() {
     accelerate_matmul(&a, &b, &mut c, 0, huge_n, 0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "n=2147483648 exceeds i32::MAX")]
 fn accelerate_matmul_bt_rejects_n_above_i32_max() {
@@ -127,7 +127,7 @@ fn accelerate_matmul_bt_rejects_n_above_i32_max() {
     accelerate_matmul_bt(&a, &b, &mut c, 0, huge_n, 0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "ldb=2147483648 exceeds i32::MAX")]
 fn sgemm_nn_strided_rejects_ldb_above_i32_max() {
@@ -153,7 +153,7 @@ fn sgemm_nn_strided_rejects_ldb_above_i32_max() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "m=2147483648 exceeds i32::MAX")]
 fn sgemm_nn_ab_rejects_m_above_i32_max() {
@@ -168,7 +168,7 @@ fn sgemm_nn_ab_rejects_m_above_i32_max() {
 
 // Accelerate must not receive zero leading dimensions. These tests use real
 // input allocations even when the operation has no logical input elements.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn sgemm_nn_ab_empty_output_leaves_c_untouched() {
     let input = [1.0f32; 6];
@@ -179,7 +179,7 @@ fn sgemm_nn_ab_empty_output_leaves_c_untouched() {
     assert_eq!(c, [3.0, 4.0, 5.0]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn sgemm_nn_ab_empty_product_scales_c_without_reading_zero_beta() {
     for beta in [0.0, -0.0] {
@@ -197,7 +197,7 @@ fn sgemm_nn_ab_empty_product_scales_c_without_reading_zero_beta() {
     assert_eq!(c[1], 91.0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn sgemm_strided_empty_shapes_preserve_output_and_padding() {
     type Strided =
@@ -257,7 +257,7 @@ fn sgemm_strided_empty_shapes_preserve_output_and_padding() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "b too short for k*n")]
 fn sgemm_nn_ab_empty_output_still_validates_inputs_first() {
@@ -265,7 +265,7 @@ fn sgemm_nn_ab_empty_output_still_validates_inputs_first() {
     sgemm_nn_ab(&[], &[], &mut c, 0, 2, 3, 1.0, 0.0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 #[should_panic(expected = "ldc=2147483648 exceeds i32::MAX")]
 fn sgemm_bt_strided_empty_output_still_checks_all_abi_dimensions() {
@@ -287,7 +287,7 @@ fn sgemm_bt_strided_empty_output_still_checks_all_abi_dimensions() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn sgemm_strided_nonempty_controls_keep_ffi_layout() {
     type Strided =
@@ -308,7 +308,7 @@ fn sgemm_strided_nonempty_controls_keep_ffi_layout() {
     assert_eq!(c, [9.0, 14.0, 21.0, 30.0, 91.0]);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_ab_fallback_empty_product_zero_beta_overwrites_nan() {
     for beta in [0.0, -0.0] {
@@ -320,7 +320,7 @@ fn sgemm_nn_ab_fallback_empty_product_zero_beta_overwrites_nan() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_ab_fallback_empty_product_scales_c_ignoring_alpha() {
     for alpha in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -334,7 +334,7 @@ fn sgemm_nn_ab_fallback_empty_product_scales_c_ignoring_alpha() {
     assert_eq!(c[1], 91.0);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_ab_fallback_nonempty_zero_beta_overwrites_nan() {
     for beta in [0.0, -0.0] {
@@ -353,7 +353,7 @@ fn sgemm_nn_ab_fallback_nonempty_zero_beta_overwrites_nan() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_ab_fallback_nonempty_nonzero_beta_control() {
     let mut c = [1.0, -2.0, 91.0];
@@ -370,11 +370,11 @@ fn sgemm_nn_ab_fallback_nonempty_nonzero_beta_control() {
     assert_eq!(c, [13.0, 16.0, 91.0]);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 type FallbackStrided =
     unsafe fn(*const f32, usize, *const f32, usize, *mut f32, usize, usize, usize, usize);
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn assert_fallback_strided_empty_product(operation: FallbackStrided, ldb: usize) {
     // All pointers and row strides stay within their allocations even if the
     // old fallback copies the zero-length input rows.
@@ -398,19 +398,19 @@ fn assert_fallback_strided_empty_product(operation: FallbackStrided, ldb: usize)
     assert_eq!(output, [0.0, 0.0, 91.0, 0.0, 0.0, 92.0, 93.0]);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_strided_fallback_empty_product_zeros_only_logical_rows() {
     assert_fallback_strided_empty_product(sgemm_nn_strided, 2);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_bt_strided_fallback_empty_product_zeros_only_logical_rows() {
     assert_fallback_strided_empty_product(sgemm_bt_strided, 1);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_strided_fallback_empty_output_preserves_canaries() {
     let input = [1.0f32; 8];
@@ -446,7 +446,7 @@ fn sgemm_strided_fallback_empty_output_preserves_canaries() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[should_panic(expected = "lda too small for row extent k")]
 fn sgemm_nn_strided_fallback_validates_before_empty_output() {
@@ -468,7 +468,7 @@ fn sgemm_nn_strided_fallback_validates_before_empty_output() {
     };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[should_panic(expected = "lda too small for row extent k")]
 fn sgemm_bt_strided_fallback_validates_before_empty_output() {
@@ -490,7 +490,7 @@ fn sgemm_bt_strided_fallback_validates_before_empty_output() {
     };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_strided_fallback_nonempty_control() {
     let a = [1.0f32, 2.0, 3.0, 4.0];
@@ -518,7 +518,7 @@ fn sgemm_strided_fallback_nonempty_control() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[should_panic(expected = "c too short for m*n")]
 fn sgemm_nn_ab_fallback_validates_before_empty_product() {
@@ -526,7 +526,7 @@ fn sgemm_nn_ab_fallback_validates_before_empty_product() {
     sgemm_nn_ab(&[], &[], &mut output, 2, 2, 0, f32::NAN, 0.0);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[should_panic(expected = "b too short for k*n")]
 fn sgemm_nn_ab_fallback_validates_even_for_empty_output() {
@@ -534,7 +534,7 @@ fn sgemm_nn_ab_fallback_validates_even_for_empty_output() {
     sgemm_nn_ab(&[], &[], &mut output, 0, 2, 3, 1.0, 0.0);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn assert_fallback_strided_zero_rows(operation: FallbackStrided) {
     let a: [f32; 0] = [];
     let b = [1.0f32; 8];
@@ -544,7 +544,7 @@ fn assert_fallback_strided_zero_rows(operation: FallbackStrided) {
     unsafe { operation(a.as_ptr(), 3, b.as_ptr(), 3, c.as_mut_ptr(), 2, 0, 2, 3) };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn assert_fallback_strided_zero_columns(operation: FallbackStrided, ldb: usize) {
     let a = [1.0f32; 6];
     let b: [f32; 0] = [];
@@ -555,31 +555,31 @@ fn assert_fallback_strided_zero_columns(operation: FallbackStrided, ldb: usize) 
     unsafe { operation(a.as_ptr(), 3, b.as_ptr(), ldb, c.as_mut_ptr(), 0, 2, 0, 3) };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_strided_fallback_zero_rows_accepts_zero_length_a_and_c() {
     assert_fallback_strided_zero_rows(sgemm_nn_strided);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_bt_strided_fallback_zero_rows_accepts_zero_length_a_and_c() {
     assert_fallback_strided_zero_rows(sgemm_bt_strided);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_strided_fallback_zero_columns_accepts_zero_length_b_and_c() {
     assert_fallback_strided_zero_columns(sgemm_nn_strided, 0);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_bt_strided_fallback_zero_columns_accepts_zero_length_b_and_c() {
     assert_fallback_strided_zero_columns(sgemm_bt_strided, 3);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn sgemm_nn_ab_fallback_zero_alpha_ignores_nan_inputs() {
     let a = [f32::NAN; 2];
@@ -602,7 +602,7 @@ fn sgemm_nn_ab_fallback_zero_alpha_ignores_nan_inputs() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[should_panic(expected = "a too short for m*k")]
 fn sgemm_nn_ab_fallback_zero_alpha_still_validates() {

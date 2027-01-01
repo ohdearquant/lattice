@@ -1,26 +1,26 @@
 //! Accelerate-backed and fallback SGEMM helpers for transposed-B and non-transposed matrix multiplies.
 // ===================================================================
-// Apple Accelerate framework BLAS binding (macOS only)
+// Apple Accelerate framework BLAS binding (Apple systems only)
 // ===================================================================
 //
-// On macOS, we dispatch matmul and matmul_bt to Apple's Accelerate
+// On Apple systems, we dispatch matmul and matmul_bt to Apple's Accelerate
 // framework (cblas_sgemm), which uses the AMX coprocessor on Apple
 // Silicon for near-theoretical f32 GEMM throughput (100-300 Gelem/s),
 // roughly 3-10x faster than hand-written NEON intrinsics (~25-30 Gelem/s).
 //
 // This is a zero-dependency approach: Accelerate.framework is a system
-// framework available on all macOS installations.
+// framework available on all Apple systems.
 
-// `validate_gemm_bt` is only used by the macOS `accelerate_matmul_bt` FFI wrapper below; the
-// non-macOS fallback path in this file only uses `validate_gemm_nn`/`validate_gemm_strided_shape`,
-// so an unconditional import trips `-D warnings` unused-import on non-macOS CI legs (#796 round 1).
-#[cfg(target_os = "macos")]
+// `validate_gemm_bt` is only used by the Apple `accelerate_matmul_bt` FFI wrapper below; the
+// non-Apple fallback path in this file only uses `validate_gemm_nn`/`validate_gemm_strided_shape`,
+// so an unconditional import trips `-D warnings` unused-import on non-Apple CI legs (#796 round 1).
+#[cfg(target_vendor = "apple")]
 use super::gemm_validate::validate_gemm_bt;
 use super::gemm_validate::{validate_gemm_nn, validate_gemm_strided_shape};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 use super::matmul::{matmul_bt, matmul_into};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod accelerate {
     #[link(name = "Accelerate", kind = "framework")]
     unsafe extern "C" {
@@ -61,7 +61,7 @@ mod accelerate {
 /// Accelerate call site converts each `m`/`n`/`k`/`lda`/`ldb`/`ldc` through this helper
 /// immediately before the FFI call, so the checked contract covers the full path to CBLAS,
 /// not just the `usize`-level shape check.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[inline]
 fn cblas_dim(value: usize, param: &'static str, op: &'static str) -> i32 {
     i32::try_from(value)
@@ -77,7 +77,7 @@ fn cblas_dim(value: usize, param: &'static str, op: &'static str) -> i32 {
 ///   - A: NoTrans, lda = k
 ///   - B: Trans (stored n x k, transposed to k x n), ldb = k
 ///   - C: ldc = n
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn accelerate_matmul_bt(
     a: &[f32],
     b: &[f32],
@@ -89,7 +89,7 @@ pub(super) fn accelerate_matmul_bt(
     accelerate_matmul_bt_rows(a, b, output, m, n, k, n);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn accelerate_matmul_bt_rows(
     a: &[f32],
     b: &[f32],
@@ -142,7 +142,7 @@ pub(super) fn accelerate_matmul_bt_rows(
 ///   - A: NoTrans, lda = k
 ///   - B: NoTrans, ldb = n
 ///   - C: ldc = n
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn accelerate_matmul(
     a: &[f32],
     b: &[f32],
@@ -208,7 +208,7 @@ pub(super) fn accelerate_matmul(
 // between consecutive rows, which can exceed the column count when
 // operating on a sub-matrix of a larger buffer.
 
-/// **Unstable**: strided GEMM B^T via Accelerate; signature tied to macOS/Accelerate API.
+/// **Unstable**: strided GEMM B^T via Accelerate; signature tied to the Accelerate API.
 ///
 /// Strided GEMM: C = A @ B^T with custom leading dimensions.
 /// A is [m, k] submatrix with stride lda between rows.
@@ -221,7 +221,7 @@ pub(super) fn accelerate_matmul(
 /// Caller must ensure `a`, `b`, and `c` are valid for the strided matrix
 /// regions described by `m`, `n`, `k`, `lda`, `ldb`, and `ldc`, and that `c`
 /// is writable for all output elements.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub unsafe fn sgemm_bt_strided(
     a: *const f32,
     lda: usize,
@@ -281,7 +281,7 @@ pub unsafe fn sgemm_bt_strided(
     }
 }
 
-/// **Unstable**: strided GEMM A@B via Accelerate; signature tied to macOS/Accelerate API.
+/// **Unstable**: strided GEMM A@B via Accelerate; signature tied to the Accelerate API.
 ///
 /// Strided GEMM: C = A @ B with custom leading dimensions.
 /// A is [m, k] submatrix with stride lda between rows.
@@ -293,7 +293,7 @@ pub unsafe fn sgemm_bt_strided(
 /// Caller must ensure `a`, `b`, and `c` are valid for the strided matrix
 /// regions described by `m`, `n`, `k`, `lda`, `ldb`, and `ldc`, and that `c`
 /// is writable for all output elements.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub unsafe fn sgemm_nn_strided(
     a: *const f32,
     lda: usize,
@@ -356,7 +356,7 @@ pub unsafe fn sgemm_nn_strided(
 /// A is m x k (row-major), B is k x n (row-major), C is m x n (row-major).
 /// Unlike `accelerate_matmul`, this exposes alpha and beta for fused operations
 /// such as rank-1 state updates: S = g*S + k*delta^T via beta=g, alpha=1.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn sgemm_nn_ab(
     a: &[f32],
     b: &[f32],
@@ -369,7 +369,7 @@ pub fn sgemm_nn_ab(
 ) {
     // Release-active, overflow-first, oversized-scratch-allowed contract (ADR-080 C4,
     // held finding: this was previously `debug_assert!`-gated, so a short slice on a
-    // release build's non-macOS scalar copy merely tripped Rust's own bounds checks while
+    // release build's non-Apple scalar copy merely tripped Rust's own bounds checks while
     // this cfg-gated Accelerate FFI copy crossed into unsafe code with undersized
     // pointers). Validated BEFORE the unsafe FFI call below.
     validate_gemm_nn(a.len(), b.len(), c.len(), m, k, n, "sgemm_nn_ab");
@@ -417,10 +417,10 @@ pub fn sgemm_nn_ab(
     }
 }
 
-/// **Unstable**: non-macOS scalar fallback for scaled A@B; will be replaced by portable BLAS.
+/// **Unstable**: non-Apple scalar fallback for scaled A@B; will be replaced by portable BLAS.
 ///
-/// Non-macOS fallback: C = alpha * A @ B + beta * C.
-#[cfg(not(target_os = "macos"))]
+/// Non-Apple fallback: C = alpha * A @ B + beta * C.
+#[cfg(not(target_vendor = "apple"))]
 pub fn sgemm_nn_ab(
     a: &[f32],
     b: &[f32],
@@ -432,7 +432,7 @@ pub fn sgemm_nn_ab(
     beta: f32,
 ) {
     // Release-active, overflow-first, oversized-scratch-allowed contract (ADR-080 C4) —
-    // matches the macOS `sgemm_nn_ab` variant so both platform copies share the same
+    // matches the Apple `sgemm_nn_ab` variant so both platform copies share the same
     // release-active guarantee instead of only the FFI copy being upgraded.
     validate_gemm_nn(a.len(), b.len(), c.len(), m, k, n, "sgemm_nn_ab");
 
@@ -463,14 +463,14 @@ pub fn sgemm_nn_ab(
     }
 }
 
-/// **Unstable**: non-macOS fallback for strided B^T GEMM; copies rows, may be replaced.
+/// **Unstable**: non-Apple fallback for strided B^T GEMM; copies rows, may be replaced.
 ///
-/// Non-macOS fallback: C = A @ B^T with strided access.
+/// Non-Apple fallback: C = A @ B^T with strided access.
 /// Copies strided rows into contiguous buffers, then delegates to matmul_bt.
 ///
 /// # Safety
 /// Caller must guarantee that pointer+stride combinations are within valid allocations.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub unsafe fn sgemm_bt_strided(
     a: *const f32,
     lda: usize,
@@ -484,7 +484,7 @@ pub unsafe fn sgemm_bt_strided(
 ) {
     // Release-active, overflow-first shape/stride check (ADR-080 C4) — validated before any
     // of the unsafe strided reads/writes below. Previously this fallback had NO validation
-    // at all (unlike the macOS FFI copy of this function).
+    // at all (unlike the Apple FFI copy of this function).
     validate_gemm_strided_shape(m, k, n, lda, ldb, ldc, true, "sgemm_bt_strided");
 
     if m == 0 || n == 0 {
@@ -523,13 +523,13 @@ pub unsafe fn sgemm_bt_strided(
     }
 }
 
-/// **Unstable**: non-macOS fallback for strided A@B GEMM; copies rows, may be replaced.
+/// **Unstable**: non-Apple fallback for strided A@B GEMM; copies rows, may be replaced.
 ///
-/// Non-macOS fallback: C = A @ B (non-transposed) with strided access.
+/// Non-Apple fallback: C = A @ B (non-transposed) with strided access.
 ///
 /// # Safety
 /// Caller must guarantee that pointer+stride combinations are within valid allocations.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub unsafe fn sgemm_nn_strided(
     a: *const f32,
     lda: usize,

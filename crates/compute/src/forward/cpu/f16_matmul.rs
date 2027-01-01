@@ -1,10 +1,10 @@
 //! Mixed-precision CPU matrix multiplication with packed F16 weights.
 
 use lattice_weights::f16_weights::F16;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_vendor = "apple", test))]
 use lattice_weights::f16_weights::f16_to_f32_slice;
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DotKernel {
     Scalar,
@@ -12,7 +12,7 @@ enum DotKernel {
     AvxF16c,
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 impl DotKernel {
     #[inline]
     fn select() -> Self {
@@ -40,7 +40,7 @@ impl DotKernel {
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 #[inline]
 fn dot_f16_f32_scalar(a: &[f32], b: &[u16]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -102,7 +102,7 @@ unsafe fn dot_f16_f32_avx(a: &[f32], b: &[u16]) -> f32 {
 /// - `b`: `[n, k]` row-major packed half (`u16`)
 /// - `c`: `[m, n]` row-major `f32`
 ///
-/// On macOS: bulk-converts B tiles to f32 and dispatches to Accelerate cblas_sgemm (AMX).
+/// On Apple systems: bulk-converts B tiles to f32 and dispatches to Accelerate cblas_sgemm (AMX).
 /// On other platforms: per-element f16→f32 conversion with optional AVX F16C.
 pub fn matmul_bt_f16(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize) {
     // Release-active, overflow-first, oversized-scratch-allowed contract (ADR-080 C4, held
@@ -121,11 +121,11 @@ pub fn matmul_bt_f16(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n:
         return;
     }
 
-    // On macOS: convert f16 B tiles to f32, then use Accelerate cblas_sgemm for AMX throughput.
+    // On Apple systems: convert f16 B tiles to f32, then use Accelerate cblas_sgemm for AMX throughput.
     // The conversion is O(tile_n * k), the GEMM is O(m * tile_n * k) — for small m (decode),
     // the conversion cost is comparable to the GEMM, but both are vastly faster than the
     // scalar per-element dot product path.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // Tile size: convert TILE_N rows of B at a time to bound scratch memory.
         // For decode (m=1), tile_n=256 means 256*2048*4 = 2MB scratch — fits in L2.
@@ -157,8 +157,8 @@ pub fn matmul_bt_f16(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n:
         }
     }
 
-    // Non-macOS: per-element conversion with DotKernel
-    #[cfg(not(target_os = "macos"))]
+    // Non-Apple: per-element conversion with DotKernel
+    #[cfg(not(target_vendor = "apple"))]
     {
         let kernel = DotKernel::select();
 

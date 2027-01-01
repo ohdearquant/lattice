@@ -66,9 +66,9 @@ struct Snapshot {
 }
 
 fn snapshot(scratch: &Q8MatmulScratch) -> Snapshot {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let contents = [bits(&scratch.b_f32), bits(&scratch.c_tile)];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let contents = [Vec::new(), Vec::new()];
     Snapshot {
         storage: scratch.storage_snapshot(),
@@ -208,7 +208,7 @@ fn reused_q8_overwrites_poisoned_scratch_and_preserves_output_tails() {
     ] {
         scratch.poison();
         compare_shape(m, k, n, &mut scratch);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if m == 1 {
             assert!(scratch.c_tile.iter().all(|value| value.is_nan()));
         }
@@ -301,7 +301,7 @@ fn q8_scratch_comparison_rejects_nonfinite_operands() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn mac_q8_prepare_grows_both_buffers_without_shrinking() {
     let mut scratch = Q8MatmulScratch::default();
@@ -319,7 +319,7 @@ fn mac_q8_prepare_grows_both_buffers_without_shrinking() {
     assert_eq!(snapshot(&scratch), high_water);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn mac_q8_prepare_rejects_unaddressable_extents_before_mutation() {
     let mut scratch = Q8MatmulScratch::default();
@@ -343,7 +343,7 @@ fn mac_q8_prepare_rejects_unaddressable_extents_before_mutation() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[test]
 fn mac_q8_tile_overflow_guards_match_frozen_kernel() {
     for (m, k, reason) in [
@@ -367,7 +367,7 @@ fn mac_q8_tile_overflow_guards_match_frozen_kernel() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn nonmac_q8_prepare_ignores_unused_tile_bounds_without_storage() {
     let mut scratch = Q8MatmulScratch::default();
@@ -414,14 +414,14 @@ pub fn old_matmul_bt_q8(a: &[f32], b_q: &Q8Matrix, c: &mut [f32], m: usize, k: u
     assert_eq!(b_q.scales.len(), n, "B_q scales length does not match n");
     assert!(c.len() >= m * n, "C buffer is too small");
 
-    // On macOS we tile the N (output-channel) dimension, dequantize each tile
+    // On Apple systems we tile the N (output-channel) dimension, dequantize each tile
     // of B rows from i8→f32 (applying per-row scales), then delegate to the
     // Accelerate-backed matmul_bt which hits the AMX coprocessor.
     //
     // Tile sizing: 64 rows * 2048 cols * 4 bytes = 512 KB fits comfortably in
     // the M-series 16 MB L2 cache. For M=1 (decode) we write tile results
     // directly into c; for M>1 we scatter from a contiguous tile output buffer.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         const TILE_N: usize = 64;
         // The tile scratch buffers are sized by `TILE_N * k` and `m * TILE_N`,
@@ -479,8 +479,8 @@ pub fn old_matmul_bt_q8(a: &[f32], b_q: &Q8Matrix, c: &mut [f32], m: usize, k: u
         }
     }
 
-    // Scalar fallback for non-macOS platforms.
-    #[cfg(not(target_os = "macos"))]
+    // Scalar fallback for non-Apple platforms.
+    #[cfg(not(target_vendor = "apple"))]
     {
         for i in 0..m {
             let a_row = &a[i * k..(i + 1) * k];

@@ -312,7 +312,11 @@ fn scratch_covers_every_phase_without_retaining_separate_maxima() {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_vendor = "apple",
+    target_endian = "little"
+))]
 pub(super) mod probes {
     use crate::layers::{GAINS, MATRICES, Sme2, Tower, W, Workspace, team};
     use std::cell::Cell;
