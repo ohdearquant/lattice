@@ -274,7 +274,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
     - `identity.rs`: Declared native output identities bound to the successful load.
     - `identity/`
       - `gemma.rs`
-      - `gemma_fixture.rs`: Tiny synthetic EmbeddingGemma checkpoint for native identity tests.
+      - `gemma_fixture.rs`: A synthetic EmbeddingGemma 2 checkpoint for native identity tests.
       - `gemma_tests.rs`
       - `qwen.rs`
       - `qwen_fixture.rs`
@@ -315,18 +315,18 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 41    | 14107 | 1490    | 1235  | 325   | 214         | 0        |
+| `src/`      | 41    | 13860 | 1503    | 1223  | 318   | 214         | 0        |
 | `tests/`    | 16    | 3669  | 475     | 485   | 131   | 0           | 0        |
 | `benches/`  | 5     | 1731  | 288     | 369   | 0     | 0           | 0        |
 | `examples/` | 5     | 372   | 91      | 68    | 0     | 0           | 0        |
-| total       | 67    | 19879 | 2344    | 2157  | 456   | 214         | 0        |
+| total       | 67    | 19632 | 2357    | 2145  | 449   | 214         | 0        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 14    | 796.3 KiB |
-| `.md`     | 10    | 152.9 KiB |
+| `.md`     | 10    | 152.6 KiB |
 | `.mjs`    | 2     | 27.2 KiB  |
 | `.toml`   | 2     | 12.0 KiB  |
 | `.txt`    | 1     | 386 B     |
