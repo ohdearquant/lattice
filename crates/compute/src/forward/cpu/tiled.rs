@@ -8,20 +8,20 @@
 //   TILE_I = 4:   output rows processed together
 //   TILE_J = 8:   output columns (B rows) processed together
 //
-// On macOS these constants and tiled functions are bypassed by Accelerate but
-// retained for non-macOS targets (Linux, WASM, etc.).
-#[cfg(not(target_os = "macos"))]
+// On Apple systems these constants and tiled functions are bypassed by Accelerate but
+// retained for non-Apple targets (Linux, WASM, etc.).
+#[cfg(not(target_vendor = "apple"))]
 use super::simd::simd_config;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(super) const TILE_K: usize = 128;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(super) const TILE_I: usize = 4;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(super) const TILE_J: usize = 8;
 
 /// Cache-blocked matmul_bt dispatcher. Selects SIMD or scalar microkernel.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(super) fn matmul_bt_tiled(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     // Zero output — we accumulate partial sums from K-tiles.
     c.fill(0.0);
@@ -54,7 +54,7 @@ pub(super) fn matmul_bt_tiled(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: 
 }
 
 /// Scalar cache-blocked matmul_bt. Used as fallback when no SIMD is available.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn matmul_bt_tiled_scalar(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     // Loop order: J-tiles (B columns) → I-tiles (A rows) → K-tiles (shared dim)
     // This keeps B tiles hot in cache across I iterations.

@@ -1,18 +1,18 @@
 //! General matmul helpers, preallocated matmul, transposed-B matmul, scalar fallbacks, and m=1 specialization.
 use super::gemm_validate::{validate_gemm_bt, validate_gemm_nn};
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use super::simd::simd_config;
 
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "aarch64"))]
 use super::arch_kernels::matmul_neon;
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
 use super::arch_kernels::{matmul_avx2, matmul_avx512};
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use super::blas::{accelerate_matmul, accelerate_matmul_bt};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 use super::tiled::matmul_bt_tiled;
 
 #[cfg(feature = "test-utils")]
@@ -37,7 +37,7 @@ pub struct MatmulBackendCounts {
 #[derive(Clone, Copy)]
 pub(super) enum MatmulBackend {
     Scalar,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Accelerate,
 }
 
@@ -47,7 +47,7 @@ pub(super) fn record_matmul_backend(backend: MatmulBackend) {
         if let Some(mut counts) = slot.get() {
             match backend {
                 MatmulBackend::Scalar => counts.scalar = counts.scalar.saturating_add(1),
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 MatmulBackend::Accelerate => {
                     counts.accelerate = counts.accelerate.saturating_add(1);
                 }
@@ -167,28 +167,28 @@ pub fn matmul_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: u
     // GPU acceleration requires the full forward pass to run on-device.
     // See gpu_gemm.rs for standalone GPU GEMM (used in benchmarks).
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         accelerate_matmul(a, b, c, m, n, k);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     matmul_scalar(a, b, c, m, k, n);
 }
 
-/// Largest row count of `A` that macOS `matmul_bt` runs as dot products.
-#[cfg(target_os = "macos")]
+/// Largest row count of `A` that the Apple `matmul_bt` runs as dot products.
+#[cfg(target_vendor = "apple")]
 const DOT_MAX_M: usize = 8;
 /// Weight elements (`n * k`) required per row of `A` for the dot-product path.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const DOT_MIN_WEIGHT_PER_ROW: usize = 1 << 19;
 /// Rows of `B` per parallel task on the dot-product path.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const DOT_ROWS_PER_TASK: usize = 64;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const DOT_LANES: usize = 16;
 
-/// Whether a macOS `matmul_bt` of this shape runs as dot products across the rayon pool.
+/// Whether an Apple `matmul_bt` of this shape runs as dot products across the rayon pool.
 ///
 /// Accelerate is fastest at one row, and from two rows its time on a product with few
 /// rows stays close to flat in the row count and grows with the weight size. Dot
@@ -197,7 +197,7 @@ const DOT_LANES: usize = 16;
 /// rows up to one row per 2^19 weight elements and slower on every smaller weight. A call
 /// already running on a pool thread, or a single-thread pool, keeps Accelerate, and so does
 /// a weight of at most `DOT_ROWS_PER_TASK` rows, which would run as a single task.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
     (2..=DOT_MAX_M).contains(&m)
         && n > DOT_ROWS_PER_TASK
@@ -206,7 +206,7 @@ pub(super) fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
         && lattice_inference_core::pool::current_num_threads() > 1
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; DOT_LANES];
     let mut a_lanes = a.chunks_exact(DOT_LANES);
@@ -226,7 +226,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// `C = A @ B^T` for `m` rows of `A` as one dot product per output, over blocks of
 /// `DOT_ROWS_PER_TASK` rows of `B` run in parallel. Each output's summation order depends
 /// only on `k`, so the result does not depend on the thread count.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn matmul_bt_dot(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     use lattice_inference_core::pool::prelude::*;
 
@@ -261,12 +261,12 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     // reused scratch buffers longer than the exact footprint; that is sound (the check is
     // `>=`). The output suffix beyond m*n is NOT part of the result and is unspecified by
     // contract: on x86_64 the dispatch below writes only c[..m*n], while on the other
-    // non-macOS targets matmul_bt_tiled zeroes the full c slice it is given, so callers
+    // non-Apple targets matmul_bt_tiled zeroes the full c slice it is given, so callers
     // needing suffix preservation there must pass &mut c[..m*n].
     validate_gemm_bt(a.len(), b.len(), c.len(), m, k, n, "matmul_bt");
 
-    // CPU path only — Accelerate AMX on macOS, SIMD/scalar elsewhere.
-    #[cfg(target_os = "macos")]
+    // CPU path only — Accelerate AMX on Apple systems, SIMD/scalar elsewhere.
+    #[cfg(target_vendor = "apple")]
     {
         if dot_path_applies(m, k, n) {
             matmul_bt_dot(&a[..m * k], &b[..n * k], c, m, k, n);
@@ -276,7 +276,7 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     }
 
     #[cfg(all(
-        not(target_os = "macos"),
+        not(target_vendor = "apple"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
@@ -303,7 +303,7 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     }
 
     #[cfg(all(
-        not(target_os = "macos"),
+        not(target_vendor = "apple"),
         not(any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     matmul_bt_rows(a, b, c, m, k, n, tiled_applies(m, k, n));
@@ -311,12 +311,12 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
 
 // ADR-099 F4: leave both splits off until independent Linux AArch64 measurements.
 // A disabled limit must stay off even when the work estimate saturates.
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "aarch64"))]
 const ARM_ROW_MIN_WORK: Option<u64> = None;
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "aarch64"))]
 const ARM_COL_MIN_WORK: Option<u64> = None;
 
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "aarch64"))]
 fn arm_split_threshold(m: usize) -> Option<u64> {
     let threshold = if m == 1 {
         ARM_COL_MIN_WORK
@@ -330,7 +330,7 @@ fn arm_split_threshold(m: usize) -> Option<u64> {
 /// buffer and one small table, and each thread keeps one buffer, which ADR-099 admits. It runs on the calling thread: `gemm`'s
 /// parallel path allocates once more per worker, which it does not.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(
         all(target_arch = "aarch64", feature = "aarch64-gemm"),
         all(target_arch = "x86_64", feature = "x86-gemm")
@@ -379,14 +379,14 @@ fn matmul_bt_gemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
 /// rayon pool on x86_64: twice the smallest shape measured to gain from the split
 /// (16 x 1024 x 3584). Used on AArch64 only as a test input.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", all(target_arch = "aarch64", test))
 ))]
 const ROW_THREAD_MIN_WORK: u64 = 117_440_512;
 
 /// The measured x86 row floor also sets the granularity in the AArch64 trials.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const ROW_THREAD_MIN_CHUNK: usize = 16;
@@ -398,7 +398,7 @@ const ROW_THREAD_MIN_CHUNK: usize = 16;
 /// is a multiple of TILE_I rows, so every row stays on the kernel the unsplit call picks
 /// for it, including the platform-specific handling of a partial final tile.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn row_chunk_len(m: usize, k: usize, n: usize, threads: usize, min_work: u64) -> Option<usize> {
@@ -419,14 +419,14 @@ fn row_chunk_len(m: usize, k: usize, n: usize, threads: usize, min_work: u64) ->
 /// split at 2, 4 and 8 threads (1 x 1024 x 256, split/serial 0.89 / 0.77 / 0.73 with B read
 /// from DRAM, 8-vCPU AMD EPYC Zen 4; 1 x 1024 x 128 lost at every width).
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", all(target_arch = "aarch64", test))
 ))]
 const COL_THREAD_MIN_WORK: u64 = 524_288;
 
 /// A 16-column step keeps adjacent chunks on separate 64-byte lines when C is aligned.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const COL_THREAD_MIN_CHUNK: usize = 16;
@@ -441,7 +441,7 @@ const COL_THREAD_MIN_CHUNK: usize = 16;
 /// `ThreadPool::install`), for fewer than two threads, an empty shared or output dimension,
 /// work (n*k) below `min_work`, or when the chunk would cover every column.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn col_chunk_len(
@@ -467,7 +467,7 @@ fn col_chunk_len(
 ///
 /// Decided once for the whole product: a row chunk that recomputed this from its own,
 /// smaller, m would send rows to the direct kernel that the unsplit call gives to the tiled one.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn tiled_applies(m: usize, k: usize, n: usize) -> bool {
     // Use cache-blocked (tiled) path for large matrices where blocking pays off.
     // Two conditions must be met:
@@ -482,7 +482,7 @@ fn tiled_applies(m: usize, k: usize, n: usize) -> bool {
 
 /// How `matmul_bt_split` ran a product.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,7 +509,7 @@ static ROW_SPLITS: [std::sync::atomic::AtomicUsize; 2] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
 /// Counts for the whole process, because the caller of a split is often a pool thread. Zero on
-/// macOS, where `matmul_bt` never splits.
+/// Apple systems, where `matmul_bt` never splits.
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn matmul_bt_row_splits() -> RowSplitCounts {
@@ -523,7 +523,7 @@ pub fn matmul_bt_row_splits() -> RowSplitCounts {
 /// Only split output dimensions. Each row group starts on a TILE_I boundary and
 /// inherits the whole product's kernel, preserving every dot product's reduction order.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn matmul_bt_split(
@@ -568,7 +568,7 @@ fn matmul_bt_split(
 /// Each column reads its own B row. Preserve the full product's kernel choice:
 /// on AArch64 even one row can take the tiled path.
 #[cfg(all(
-    not(target_os = "macos"),
+    not(target_vendor = "apple"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn matmul_bt_columns(
@@ -592,7 +592,7 @@ fn matmul_bt_columns(
 
 // AArch64 vectorizes partial tiles too. Splitting off the last one as direct
 // rows would change the order of accumulation on those rows.
-#[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64")))]
+#[cfg(all(not(target_vendor = "apple"), not(target_arch = "x86_64")))]
 fn matmul_bt_rows(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, tiled: bool) {
     if tiled {
         matmul_bt_tiled(a, b, c, m, k, n);
@@ -608,7 +608,7 @@ fn matmul_bt_rows(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
 }
 
 /// Serial x86_64 `matmul_bt` over `m` rows; `tiled` is `tiled_applies` for the whole product.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
 fn matmul_bt_rows(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, tiled: bool) {
     // The tiled AVX2 kernel computes a full TILE_I x TILE_J tile with SIMD only when
     // its K-tile has at least 16 elements; every other tile, including every partial
@@ -643,7 +643,7 @@ fn matmul_bt_rows(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
 /// Direct (untiled) transposed-B matmul on x86_64: the widest SIMD kernel the CPU
 /// supports, else the scalar reference. Each output element depends only on its own
 /// A row and B row.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
 fn matmul_bt_direct(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     let config = simd_config();
 
@@ -685,7 +685,7 @@ pub fn matmul_scalar(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n:
     record_matmul_backend(MatmulBackend::Scalar);
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 pub fn matmul_bt_scalar(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     if m == 1 {
         matmul_bt_scalar_m1(a, b, c, k, n);
@@ -716,7 +716,7 @@ pub fn matmul_bt_scalar(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize,
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 #[inline]
 fn matmul_bt_scalar_m1(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
     let a_row = &a[..k];
@@ -760,7 +760,7 @@ mod tests {
     #[test]
     fn gemm_only_for_enabled_nonempty_multi_row_products() {
         let enabled = cfg!(all(
-            not(target_os = "macos"),
+            not(target_vendor = "apple"),
             any(
                 all(target_arch = "aarch64", feature = "aarch64-gemm"),
                 all(target_arch = "x86_64", feature = "x86-gemm")
@@ -908,13 +908,17 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    ))]
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
     }
 
     #[cfg(all(
-        not(target_os = "macos"),
+        not(target_vendor = "apple"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
@@ -926,7 +930,7 @@ mod tests {
     }
 
     #[cfg(all(
-        not(target_os = "macos"),
+        not(target_vendor = "apple"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn serial(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -941,7 +945,7 @@ mod tests {
         c
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     fn lcg_vec(len: usize, seed: u32) -> Vec<f32> {
         let mut state = seed;
         (0..len)
@@ -952,7 +956,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn every_small_m_matches_scalar_reference() {
         let (k, n) = (256usize, 1024usize);
@@ -969,7 +973,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     mod dot_path {
         use super::*;
         use rayon::prelude::*;
@@ -1076,7 +1080,7 @@ mod tests {
 
     // --- x86_64: small-m rows must not run through the tiled kernel's scalar edge loop ---
 
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
     mod small_m_dispatch {
         use super::*;
 
@@ -1112,7 +1116,11 @@ mod tests {
         /// does, and row 4 takes the direct kernel exactly as a 1-row call does.
         #[test]
         #[cfg_attr(
-            all(feature = "x86-gemm", target_arch = "x86_64", not(target_os = "macos")),
+            all(
+                feature = "x86-gemm",
+                target_arch = "x86_64",
+                not(target_vendor = "apple")
+            ),
             ignore = "x86-gemm runs multi-row products through gemm and single rows through the existing kernel, so they agree to about 1e-7, not bit for bit"
         )]
         fn m5_splits_into_tiled_rows_and_direct_row() {
@@ -1156,7 +1164,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    #[cfg(all(not(target_vendor = "apple"), target_arch = "aarch64"))]
     #[test]
     fn arm_splits_wait_for_linux_measurements() {
         assert_eq!(rayon::current_thread_index(), None);
@@ -1167,7 +1175,7 @@ mod tests {
     // --- row-split dispatch ---
 
     #[cfg(all(
-        not(target_os = "macos"),
+        not(target_vendor = "apple"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     mod row_threads {
@@ -1362,7 +1370,7 @@ mod tests {
     // --- single-row column-split dispatch ---
 
     #[cfg(all(
-        not(target_os = "macos"),
+        not(target_vendor = "apple"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     mod column_threads {
@@ -1565,7 +1573,7 @@ mod backend_observer_tests {
     fn observer_records_completed_kernel_and_forced_scalar_fallback() {
         let (out, ordinary) = observe_matmul_backends(product);
         assert_eq!(out, [11.0]);
-        let expected = if cfg!(target_os = "macos") {
+        let expected = if cfg!(target_vendor = "apple") {
             MatmulBackendCounts {
                 scalar: 0,
                 accelerate: 1,
@@ -1613,14 +1621,14 @@ mod backend_observer_tests {
         });
         assert!(panic.is_err());
         let (_, after) = observe_matmul_backends(product);
-        assert_eq!(after.scalar, usize::from(!cfg!(target_os = "macos")));
-        assert_eq!(after.accelerate, usize::from(cfg!(target_os = "macos")));
+        assert_eq!(after.scalar, usize::from(!cfg!(target_vendor = "apple")));
+        assert_eq!(after.accelerate, usize::from(cfg!(target_vendor = "apple")));
     }
 
     #[test]
     fn empty_accelerate_work_does_not_claim_cblas_execution() {
         let (_, observed) = observe_matmul_backends(|| matmul_into(&[], &[], &mut [], 0, 0, 0));
         assert_eq!(observed.accelerate, 0);
-        assert_eq!(observed.scalar, usize::from(!cfg!(target_os = "macos")));
+        assert_eq!(observed.scalar, usize::from(!cfg!(target_vendor = "apple")));
     }
 }

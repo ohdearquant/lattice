@@ -1,7 +1,7 @@
 //! CPU matrix multiplication with weights held as bf16 bits.
 //!
 //! [`matmul_bt_bf16`] widens [`BF16_TILE_ROWS`] rows of `B` at a time into caller-owned f32
-//! scratch. On macOS, wide products can write into the final rows. Widening bf16 to f32 is
+//! scratch. On Apple systems, wide products can write into the final rows. Widening bf16 to f32 is
 //! exact, so the kernel sees the same values an f32 copy of a BF16 checkpoint holds, at half
 //! the weight memory and the cost of one widen pass per call.
 //!
@@ -232,7 +232,7 @@ pub fn matmul_bt_bf16(
         let t = (n - col).min(BF16_TILE_ROWS);
         let b_tile = &mut scratch.b_tile[..t * k];
         widen_into(b_tile, &b[col * k..(col + t) * k]);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if i32::try_from(n).is_ok() {
             super::blas::accelerate_matmul_bt_rows(a, b_tile, &mut c[col..m * n], m, t, k, n);
             continue;

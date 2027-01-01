@@ -7,16 +7,16 @@
 // A full tile is computed as four 2×4 register blocks (eight accumulators each).
 //
 
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 use super::arch_kernels::hsum_m256;
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 use super::tiled::{TILE_I, TILE_J, TILE_K};
 
 // The fast path below hardcodes the four 2×4 blocks of a 4×8 tile.
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 const _: () = assert!(TILE_I == 4 && TILE_J == 8);
 
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 #[target_feature(enable = "avx2", enable = "fma")]
 pub(super) unsafe fn matmul_bt_tiled_avx2(
     a: &[f32],
@@ -116,7 +116,7 @@ pub(super) unsafe fn matmul_bt_tiled_avx2(
 ///
 /// AVX2 and FMA must be available. Rows `i0..i0 + 2` of `a` and `c`, rows `j0..j0 + 4` of
 /// `b`, and columns `j0..j0 + 4` of `c` must exist, with `k_vec_end <= k`.
-#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(clippy::too_many_arguments)]
 #[inline]

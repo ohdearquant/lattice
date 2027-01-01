@@ -140,11 +140,11 @@ pub fn without_matrix<P: Pass>(pass: P) -> P::Out {
 
 /// Whether [`dispatch`] uses a matrix unit on this thread now.
 pub fn has_matrix_unit() -> bool {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     {
         matrix::free()
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
     {
         false
     }
@@ -158,7 +158,7 @@ pub(crate) use neon::Neon;
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::Lanes;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     use super::{Layout, Rows, matrix};
     use std::arch::aarch64::*;
 
@@ -167,13 +167,13 @@ mod neon {
     pub(crate) struct Neon<const MATRIX: bool>(float32x4_t);
 
     impl<const MATRIX: bool> Lanes for Neon<MATRIX> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const MATRIX: bool = MATRIX;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         fn turn(a: Rows<'_>, count: usize, inner: usize, to: &mut [f32]) {
             matrix::turn(a, count, inner, to);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         fn multiply(
             a: &[f32],
             b: &[f32],
@@ -240,7 +240,7 @@ mod neon {
 ///
 /// The unit adds one product to each of 16 by 16 sums at a time, in a single rounding. The sums see
 /// their products in the order of the lanes, so the bits are the same.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
 pub(crate) mod matrix {
     use super::Layout;
     use crate::kernels::{PANEL, Rows};
@@ -648,7 +648,11 @@ pub(crate) mod matrix {
 
 #[cfg(any(
     test,
-    all(target_arch = "aarch64", target_os = "macos", target_endian = "little")
+    all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        target_endian = "little"
+    )
 ))]
 /// Multiply turned f32 rows by panels of BF16 words, in increasing inner order.
 /// Both inputs are packed in groups of 16. Row `i` of the left input at step `k` is
@@ -678,7 +682,11 @@ pub fn multiply_bf16(
     bf16_product::<true>((None, a), b, out, rows, inner, cols, stride)
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_vendor = "apple",
+    target_endian = "little"
+))]
 /// Same packing and bounds as [`multiply_bf16`]. Check this thread's state at every use.
 pub fn multiply_bf16_probed(
     left: (Option<&Sme2>, &[f32]),
@@ -694,7 +702,11 @@ pub fn multiply_bf16_probed(
 
 #[cfg(any(
     test,
-    all(target_arch = "aarch64", target_os = "macos", target_endian = "little")
+    all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        target_endian = "little"
+    )
 ))]
 #[inline(never)]
 pub(crate) fn bf16_product<const TRY_UNIT: bool>(
@@ -715,7 +727,11 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
     assert_eq!(b.len(), inner * cols);
     assert!((cols..=4096).contains(&stride));
     assert!(out.len() >= (rows - 1) * stride + cols);
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        target_endian = "little"
+    ))]
     if TRY_UNIT && matrix::available(_hardware) {
         use std::arch::asm;
         if rows > 16 {
@@ -1222,7 +1238,7 @@ fn wide_tiles_match_every_bit_and_keep_the_stride() {
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(test, target_arch = "aarch64", target_vendor = "apple"))]
 #[test]
 fn a_thread_that_uses_the_matrix_unit_gets_the_lanes() {
     use std::arch::asm;

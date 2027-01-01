@@ -361,8 +361,8 @@ pub fn estimate_materialized_attention_buffer_bytes(
     intermediate_size: usize,
 ) -> usize {
     let head_dim = hidden_size / num_heads;
-    // On macOS the strided path reads Q, K and V in place and these stay empty.
-    let head_copies = if cfg!(target_os = "macos") {
+    // On Apple systems the strided path reads Q, K and V in place and these stay empty.
+    let head_copies = if cfg!(target_vendor = "apple") {
         0
     } else {
         max_seq_len * head_dim // q_head

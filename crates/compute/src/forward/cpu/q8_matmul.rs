@@ -2,22 +2,22 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use crate as lattice_compute;
 use lattice_inference_core::InferenceError;
 use lattice_weights::q8_weights::Q8Matrix;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use std::mem::size_of;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const TILE_N: usize = 64;
 
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct Q8MatmulScratch {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     b_f32: Vec<f32>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     c_tile: Vec<f32>,
     #[cfg(any(test, feature = "test-utils"))]
     calls: usize,
@@ -26,7 +26,7 @@ pub struct Q8MatmulScratch {
 impl Q8MatmulScratch {
     #[doc(hidden)]
     pub fn prepare(&mut self, max_m: usize, max_k: usize) -> Result<(), InferenceError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             // The tile scratch buffers are sized by `TILE_N * k` and `m * TILE_N`,
             // which are NOT covered by the `m*k` / `n*k` / `m*n` guards in the
@@ -57,7 +57,7 @@ impl Q8MatmulScratch {
                 self.c_tile.resize(c_len, 0.0);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let _ = (max_m, max_k);
         Ok(())
     }
@@ -71,7 +71,7 @@ impl Q8MatmulScratch {
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn storage_snapshot(&self) -> [[usize; 3]; 2] {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             [
                 [
@@ -86,7 +86,7 @@ impl Q8MatmulScratch {
                 ],
             ]
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             [[0; 3]; 2]
         }
@@ -95,7 +95,7 @@ impl Q8MatmulScratch {
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn poison(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             self.b_f32.fill(f32::NAN);
             self.c_tile.fill(f32::NAN);
@@ -159,14 +159,14 @@ pub fn matmul_bt_q8_with_scratch(
     assert_eq!(b_q.scales.len(), n, "B_q scales length does not match n");
     assert!(c.len() >= m * n, "C buffer is too small");
 
-    // On macOS we tile the N (output-channel) dimension, dequantize each tile
+    // On Apple systems we tile the N (output-channel) dimension, dequantize each tile
     // of B rows from i8→f32 (applying per-row scales), then delegate to the
     // Accelerate-backed matmul_bt which hits the AMX coprocessor.
     //
     // Tile sizing: 64 rows * 2048 cols * 4 bytes = 512 KB fits comfortably in
     // the M-series 16 MB L2 cache. For M=1 (decode) we write tile results
     // directly into c; for M>1 we scatter from a contiguous tile output buffer.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         if let Err(error) = scratch.prepare(m, k) {
             panic!("{error}");
@@ -205,8 +205,8 @@ pub fn matmul_bt_q8_with_scratch(
         }
     }
 
-    // Scalar fallback for non-macOS platforms.
-    #[cfg(not(target_os = "macos"))]
+    // Scalar fallback for non-Apple platforms.
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = &scratch;
         for i in 0..m {

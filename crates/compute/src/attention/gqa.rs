@@ -10,7 +10,7 @@
 //! This halves attention BLAS calls: 32 → 16 per layer, 896 → 448 per forward.
 
 use crate::forward::cpu::matmul_bt;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use crate::forward::cpu::sgemm_bt_strided;
 
 /// **Unstable**: GQA head layout configuration; tied to Qwen3 attention shape.
@@ -69,7 +69,7 @@ pub struct GqaScratch {
     scores_batch: Vec<f32>,
     /// Batched context rows for one KV group: `[groups * seq_len, head_dim]`.
     context_batch: Vec<f32>,
-    /// Non-macOS fallback: packed K rows for one KV head: `[seq_len, head_dim]`.
+    /// Non-Apple fallback: packed K rows for one KV head: `[seq_len, head_dim]`.
     k_head: Vec<f32>,
     /// Transposed V for one KV head: `[head_dim, seq_len]`.
     v_head_t: Vec<f32>,
@@ -125,7 +125,7 @@ pub fn apply_gqa_attention(
     let head_dim = cfg.head_dim;
 
     // Release-active length guards, matching the head-layout check above and
-    // `decode_attention_scores`. These must hold before the macOS unsafe strided-BLAS
+    // `decode_attention_scores`. These must hold before the Apple unsafe strided-BLAS
     // path below dereferences `k_buf`/`q_buf` pointers; a too-short buffer would
     // otherwise read out of bounds inside Accelerate FFI in release builds, where
     // `debug_assert_eq!` is stripped. This is a safe public API, so the precondition
@@ -158,9 +158,9 @@ pub fn apply_gqa_attention(
         );
 
         // Q_batch @ K_head^T -> scores_batch [groups*seq, seq]
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
-            // On macOS: use strided BLAS to read K directly from k_buf without copy.
+            // On Apple systems: use strided BLAS to read K directly from k_buf without copy.
             // SAFETY: kv_h < num_kv_heads and head_dim/kv_dim come from the validated
             // config, and `k_buf.len() == seq_len * kv_dim` is asserted (release-active)
             // above, so this offset lands within the first K row of k_buf.
@@ -182,9 +182,9 @@ pub fn apply_gqa_attention(
             }
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
-            // Non-macOS: copy K head to contiguous buffer first.
+            // Non-Apple: copy K head to contiguous buffer first.
             extract_k_head(
                 k_buf,
                 seq_len,
@@ -269,7 +269,7 @@ fn extract_q_group(
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 #[inline]
 fn extract_k_head(
     k_buf: &[f32],

@@ -1,9 +1,9 @@
 //! Unsafe NEON tiled transposed-B matmul implementation.
 
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 use super::tiled::{TILE_I, TILE_J, TILE_K};
 
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn matmul_bt_tiled_neon(
     a: &[f32],
