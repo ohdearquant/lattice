@@ -1,31 +1,33 @@
 # CPU performance
 
 How long Lattice takes to embed text on a CPU, beside other engines, and how that changes from release to release.
-All engines ran the same model with the same 32-bit weights on the same machine. The cases Lattice loses are in the
-tables too.
+All engines started from the same checkpoint with 32-bit weights, got the same inputs and ran on the same machine. The
+cases Lattice loses are in the tables too.
 
 ## 0.24.0 on an Apple M5 Pro
 
 Measured on 2027-01-01 (UTC) with [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3),
 384 dimensions. This is one machine. These numbers say nothing about other processors.
 
-We ran nothing else on the machine during the measurement. On macOS the script only keeps other measurements out. It
-does not record load, clock speed or temperature, so this page cannot show them.
+We scheduled no other work on the machine during the measurement. On macOS the script only keeps other measurements
+out. It does not record load, clock speed or temperature, so this page cannot show them.
 
 - **One thread, one text:** `lattice-encoder` was faster than the four other engines at every length. They took 1.26
   to 6.95 times as long.
 - **Any number of threads, one text:** `lattice-encoder` runs one text on one thread, so it falls behind as texts get
   longer. ONNX Runtime with its optimized file was faster from 26 tokens on. At 512 tokens all four other engines were
   faster, and ONNX Runtime took 21.2 ms against 39.1 ms.
-- **32 texts, one thread:** `lattice-embed` was the fastest for texts of 26 and 100 tokens. PyTorch was also faster
+- **32 texts, one thread:** `lattice-embed` had the lowest time for texts of 26 and 100 tokens. PyTorch was also faster
   than `lattice-encoder` at 26 tokens.
-- **32 texts, any number of threads:** `lattice-encoder` was the fastest for mixed lengths. There was no clear
+- **32 texts, any number of threads:** `lattice-encoder` had the lowest time for mixed lengths. There was no clear
   difference from ONNX Runtime with either file for texts of 26 tokens, or from ONNX Runtime with the published file and
   PyTorch for texts of 100 tokens.
 
 Times are milliseconds for the whole call, all texts of a batch together. The columns give the number of tokens in the
 text, including the prefix and the two special tokens. "32 x 26" is a batch of 32 texts of 26 tokens. "32 mixed"
 cycles through the five lengths. The input of these two tables is token IDs, and the output is normalized vectors.
+
+A thread count is what the engine was told to use. We did not tie threads to cores.
 
 `lattice-encoder` is the reference. **Bold** was faster than it, and † had no clear difference. Every other cell was
 slower. Each case ran in eight rounds next to a second copy of the encoder. Faster means faster in all eight rounds
@@ -102,21 +104,26 @@ One fresh process per engine, one thread, one text of 512 tokens.
 | OpenVINO                     | 552        | 1,071             |
 
 The setup times do not cover the same work. The Python engines include their imports, and llama.cpp starts after its
-backend is ready. `lattice-encoder` reads a file made for it beforehand, which stores the same weights without loss in
-half precision, and it reads word rows only when a text needs them. The other engines load 32-bit files. Peak memory
-includes these choices.
+backend is ready. `lattice-encoder` reads a file made for it beforehand, which stores the word rows and the layer weights
+without loss in half precision, and it reads word rows only when a text needs them. The other engines load 32-bit files.
+Peak memory includes these choices.
 
 ### What ran
 
-- **Lattice 0.24.0:** both crates as released. `lattice-encoder` used its SME2 path.
+- **Lattice 0.24.0:** the released sources, with small additions that pass token IDs in and report which kernel ran.
+  `lattice-embed` was built with `native` and `parallel`. `lattice-encoder` used its SME2 path.
 - **ONNX Runtime 1.32.0:** the published ONNX file, and the same file after ONNX Runtime's own optimizer.
 - **PyTorch 2.16.0:** Transformers 4.57.6 with SDPA attention, without `torch.compile`.
 - **llama.cpp b13876:** 32-bit weights and flash attention. Its CPU GELU reads a half-precision table between -10 and 10.
 - **OpenVINO 2026.5.1:** 32-bit precision.
 
-The vectors of every engine were compared with those of `lattice-encoder` before timing, and each had a cosine of at
-least 0.9999. They are not identical. In this release `lattice-embed` approximates GELU where `lattice-encoder` does
-not ([#4114](https://github.com/ohdearquant/lattice/issues/4114)), so keep their vectors in separate indexes.
+All 197 weight tensors are equal in the checkpoint, the published ONNX file and the OpenVINO file. The other files were
+made from that checkpoint. The vectors of every engine were compared with those of `lattice-encoder` before timing, and
+each had a cosine of at least 0.9999.
+
+The vectors are not identical. In this release `lattice-embed` uses the tanh form of GELU, and `lattice-encoder` follows
+the form the model was trained with ([#4114](https://github.com/ohdearquant/lattice/issues/4114)). Keep their vectors in
+separate indexes.
 
 The texts are made of a small set of English words at fixed lengths. We did not measure other languages or real
 queries, compiled PyTorch, a custom fused ONNX export, or pinned threads.
