@@ -559,6 +559,10 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     ("../serve", "examples/bench_serve_http.rs"),
     ("../serve", "examples/bench_systemone_cpu_memory.rs"),
     ("../serve", "examples/bench_systemone_scoring.rs"),
+    (
+        "../models/embeddinggemma2",
+        "examples/convert_embeddinggemma2_encoder.rs",
+    ),
     ("../models/qwen35", "examples/decision_hidden.rs"),
     (".", "examples/diff_attn_layer23.rs"),
     (".", "examples/diff_gdn_layer.rs"),

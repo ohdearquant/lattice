@@ -27,6 +27,8 @@ pub struct About<'a> {
 pub trait Model: Sized {
     /// The most pieces of one text, with the marks around them.
     const LIMIT: usize;
+    /// Raw UTF-8 bytes per text, before any scan or role prefix.
+    const MAX_INPUT_BYTES: usize = usize::MAX;
     /// Shows every byte of the file to `observe` once and in order.
     fn read(file: File, storage: WordStorage, observe: impl FnMut(&[u8])) -> Result<Self, Error>;
     fn about(&self) -> About<'_>;
@@ -159,6 +161,15 @@ pub enum RequestError {
         /// Zero-based position in the batch.
         index: usize,
     },
+    /// A raw text exceeded its model's byte budget before tokenization.
+    TooManyBytes {
+        /// Zero-based position in the batch.
+        index: usize,
+        /// Original UTF-8 length in bytes, excluding any prefix.
+        actual: usize,
+        /// Maximum permitted length in bytes.
+        limit: usize,
+    },
     /// The first input that would require truncation.
     TooLong {
         /// Zero-based position in the batch.
@@ -179,6 +190,14 @@ impl fmt::Display for RequestError {
         match self {
             Self::EmptyBatch => f.write_str("empty batch"),
             Self::Empty { index } => write!(f, "blank text at index {index}"),
+            Self::TooManyBytes {
+                index,
+                actual,
+                limit,
+            } => write!(
+                f,
+                "input at index {index} has {actual} UTF-8 bytes, limit {limit}"
+            ),
             Self::TooLong {
                 index,
                 actual,
@@ -274,17 +293,26 @@ impl<M: Model> StrictEncoder<M> {
     }
 
     fn pieces(&self, role: Role, text: &str, index: usize) -> Result<Pieces, RequestError> {
+        if text.len() > M::MAX_INPUT_BYTES {
+            return Err(RequestError::TooManyBytes {
+                index,
+                actual: text.len(),
+                limit: M::MAX_INPUT_BYTES,
+            });
+        }
         if text.trim().is_empty() {
             return Err(RequestError::Empty { index });
         }
         self.model.split(role, text).map_err(RequestError::Model)
     }
 
-    /// Full count including the role prefix and both marks, even above the limit.
+    /// Within the raw byte limit, count all pieces including the role prefix and both marks,
+    /// even above the piece limit.
     /// Reads no word rows.
     ///
     /// # Errors
-    /// Rejects blank or unencodable inputs. The index for one text is zero.
+    /// Rejects raw text above the model's byte limit, then blank or unencodable input.
+    /// The index for one text is zero.
     pub fn count(&self, role: Role, text: &str) -> Result<usize, RequestError> {
         Ok(self.pieces(role, text, 0)?.count)
     }
@@ -292,7 +320,8 @@ impl<M: Model> StrictEncoder<M> {
     /// Exact token IDs including the role prefix and both marks.
     ///
     /// # Errors
-    /// Rejects blank, overlong or unencodable inputs. The index for one text is zero.
+    /// Rejects inputs over the byte or piece limit, blank or unencodable inputs.
+    /// The index for one text is zero.
     /// Overlong errors carry the full count and the limit.
     pub fn tokenize(&self, role: Role, text: &str) -> Result<Vec<u32>, RequestError> {
         self.checked_ids(role, text, 0)
