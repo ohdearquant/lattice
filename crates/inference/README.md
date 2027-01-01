@@ -341,10 +341,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 129   | 8922  | 2580    | 953   | 103   | 433         | 1        |
-| `tests/`    | 124   | 42189 | 2639    | 2456  | 599   | 74          | 18       |
+| `tests/`    | 124   | 42240 | 2640    | 2460  | 600   | 74          | 18       |
 | `benches/`  | 29    | 11934 | 1472    | 1148  | 0     | 1           | 28       |
 | `examples/` | 44    | 12507 | 1358    | 1156  | 35    | 0           | 32       |
-| total       | 326   | 75552 | 8049    | 5713  | 737   | 508         | 79       |
+| total       | 326   | 75603 | 8050    | 5717  | 738   | 508         | 79       |
 
 Other tracked files (the README excluded):
 
