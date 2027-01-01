@@ -134,6 +134,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-ernie45` or `crates/models/ernie45/`:
 
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../../docs/adr/ADR-103-inference-crate-decomposition.md)
+- [KRN0004: Accuracy and bad numbers in the kernels](../../../docs/decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md)
 
 <!-- generated:adrs:end -->
 

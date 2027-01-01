@@ -427,10 +427,9 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `crates/inference/`:
 
 <details>
-<summary>77 ADRs</summary>
+<summary>72 ADRs</summary>
 
 - [ADR-001: Pure Rust Transformer Engine](../../docs/adr/ADR-001-pure-rust-transformer-engine.md)
-- [ADR-002: SIMD Dispatch Strategy](../../docs/adr/ADR-002-simd-dispatch.md)
 - [ADR-003: SafeTensors Weight Loading](../../docs/adr/ADR-003-safetensors-loading.md)
 - [ADR-004: KV Cache Design](../../docs/adr/ADR-004-kv-cache.md)
 - [ADR-005: Tokenizer Architecture](../../docs/adr/ADR-005-tokenizer-architecture.md)
@@ -438,8 +437,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 - [ADR-008: LoRA Injection via Trait Hook](../../docs/adr/ADR-008-lora-injection.md)
 - [ADR-009: Model Architecture Support (BERT and Qwen3)](../../docs/adr/ADR-009-model-architectures.md)
 - [ADR-010: Attention Mechanisms](../../docs/adr/ADR-010-attention-mechanisms.md)
-- [ADR-013: lattice-embed as SIMD Foundation Layer](../../docs/adr/ADR-013-simd-foundation.md)
-- [ADR-017: NativeEmbeddingService Orchestration](../../docs/adr/ADR-017-native-embedding-service.md)
 - [ADR-031: LoRA Adapter Management](../../docs/adr/ADR-031-lora-adapter-management.md)
 - [ADR-040: Gated Attention (G1 SDPA-Output Gating)](../../docs/adr/ADR-040-gated-attention.md)
 - [ADR-041: Differential Attention](../../docs/adr/ADR-041-differential-attention.md)
@@ -478,12 +475,9 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 - [ADR-080: Consolidation of Duplicated Numeric-Contract Helpers (Softmax, HTTP Serving, Decode Policy, GEMM Validation)](../../docs/adr/ADR-080-consolidation-duplicated-contracts.md)
 - [ADR-081: Prefill GEMM Optimization Priority (Metal)](../../docs/adr/ADR-081-prefill-gemm-optimization-priority.md)
 - [ADR-082: Gemma 4 E2B Support — Staged Multimodal Ladder (Vision + Audio)](../../docs/adr/ADR-082-gemma4-e2b-support.md)
-- [ADR-083: Backward SIMD Dispatch Contract](../../docs/adr/ADR-083-backward-simd-dispatch.md)
-- [ADR-084: Fallible Validation for Unstable Inference Helpers](../../docs/adr/ADR-084-fallible-inference-validation-helpers.md)
 - [ADR-086: Retire the Legacy Generic Qwen Decode API](../../docs/adr/ADR-086-retire-legacy-qwen-decode-api.md)
 - [ADR-087 Amendment 1 — open pull request population snapshot](../../docs/adr/ADR-087-amendment-1-population-snapshot.md)
 - [ADR-087: bench-compare gate calibration, coverage, and admissible structural proof](../../docs/adr/ADR-087-bench-compare-gate-calibration-and-coverage.md)
-- [ADR-088: Sealed Native Embedding Preparation and Attestation](../../docs/adr/ADR-088-sealed-native-embedding-attestation.md)
 - [ADR-089: PaddleOCR-VL in lattice: CPU reference forward per slice, each gated by HF goldens, before any accelerated path](../../docs/adr/ADR-089-paddleocr-vl-cpu-reference-gated-by-goldens.md)
 - [ADR-090: Shared decoder generation with model-owned execution sessions](../../docs/adr/ADR-090-shared-decoder-generation.md)
 - [ADR-091: Learned mixture weights over a resident LoRA pool](../../docs/adr/ADR-091-learned-mixture-weights.md)
@@ -494,7 +488,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 - [ADR-096: Producing a router artifact — schema lineage, bootstrap, the learned action, and admission](../../docs/adr/ADR-096-producing-a-router-artifact.md)
 - [ADR-097: Option-letter scoring: one prefill, logits read at the option letters](../../docs/adr/ADR-097-option-letter-scoring.md)
 - [ADR-098: A multi-slot decision read-out and a `/v1/systemone` endpoint](../../docs/adr/ADR-098-decision-readout.md)
-- [ADR-099: Linux CPU Embedding GEMM, Parallel Execution, and Resource Budgets](../../docs/adr/ADR-099-linux-cpu-embedding-gemm-threading-budget.md)
 - [ADR-100: Loading foreign quantized checkpoints without a foreign runtime](../../docs/adr/ADR-100-foreign-quantized-checkpoints.md)
 - [ADR-101: Time-series forecasting models in lattice-inference](../../docs/adr/ADR-101-time-series-forecasting.md)
 - [ADR-102: Reorganising Metal execution around shared mechanisms and typed model sessions](../../docs/adr/ADR-102-metal-execution-reorganisation.md)
@@ -504,8 +497,10 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
 - [Architecture Decision Records](../../docs/adr/INDEX.md)
 - [R00 rollout and measurement ledger](../../docs/adr/R00-ROLLOUT.md)
+- [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 - [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
 - [GEN0002 · Speculative decoding](../../docs/decisions/GEN-generation/0002-speculative-decoding/ADR.md)
+- [KRN0002: Comparing vectors, also compressed ones](../../docs/decisions/KRN-kernels/0002-comparing-vectors/ADR.md)
 
 </details>
 

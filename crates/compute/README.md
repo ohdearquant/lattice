@@ -285,7 +285,7 @@ Default set: `parallel`. Each description is the first sentence of the comment a
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-compute` or `crates/compute/`:
 
 <details>
-<summary>13 ADRs</summary>
+<summary>17 ADRs</summary>
 
 - [ADR-041: Differential Attention](../../docs/adr/ADR-041-differential-attention.md)
 - [ADR-042: Native Sparse Attention](../../docs/adr/ADR-042-native-sparse-attention.md)
@@ -295,11 +295,15 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-compute` or `cra
 - [ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts](../../docs/adr/ADR-105-lattice-lora.md)
 - [ADR-107: An opt-in bf16 weight store for the Qwen3.5 CPU path](../../docs/adr/ADR-107-cpu-bf16-weight-store.md)
 - [ADR-115: Qualify one rented A100 against the CPU trainer](../../docs/adr/ADR-115-rented-compute.md)
-- [ADR-121: Ordered binary64 normalization for exact embedding bytes](../../docs/adr/ADR-121-ordered-embedding-normalization.md)
 - [ADR-123: Running Qwen4-35B-A3B on Metal](../../docs/adr/ADR-123-qwen4-moe-metal.md)
-- [ADR-127: 8-bit projections for BERT encoders on aarch64](../../docs/adr/ADR-127-q8-projections-for-bert-encoders.md)
 - [EMB0001: A sentence encoder with no outside packages](../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
+- [EMB0004: The name of a vector space, and normalization](../../docs/decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)
+- [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 - [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
+- [KRN0001: Which kernel runs on which processor](../../docs/decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)
+- [KRN0002: Comparing vectors, also compressed ones](../../docs/decisions/KRN-kernels/0002-comparing-vectors/ADR.md)
+- [KRN0003: Products of matrices on the processor](../../docs/decisions/KRN-kernels/0003-products-of-matrices/ADR.md)
+- [KRN0004: Accuracy and bad numbers in the kernels](../../docs/decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md)
 
 </details>
 

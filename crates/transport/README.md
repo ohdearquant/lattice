@@ -259,7 +259,6 @@ Default set: `parallel`, `serde`. Each description is the first sentence of the 
 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-transport` or `crates/transport/`:
 
-- [ADR-014: Embedding Service](../../docs/adr/ADR-014-embedding-service.md)
 - [ADR-035: Sinkhorn-Knopp Balanced OT Solver](../../docs/adr/ADR-035-sinkhorn-solver.md)
 - [ADR-036: Log-Domain Numerical Stability](../../docs/adr/ADR-036-log-domain-stability.md)
 - [ADR-037: Cost Matrix Abstractions](../../docs/adr/ADR-037-cost-matrices.md)
@@ -269,6 +268,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-transport` or `c
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
 - [Architecture Decision Records](../../docs/adr/INDEX.md)
+- [EMB0002: The embedding service and its cache](../../docs/decisions/EMB-embedding/0002-embedding-service/ADR.md)
 
 <!-- generated:adrs:end -->
 
