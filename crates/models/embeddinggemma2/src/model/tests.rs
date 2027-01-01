@@ -257,7 +257,7 @@ impl Reference {
             .into_iter()
             .map(|(name, shape, _)| {
                 let mut bits = vec![0; shape.iter().product()];
-                load_bf16_tensor(file, &format!("{prefix}{name}"), &shape, &mut bits)?;
+                load_bf16_tensor(file, &format!("{prefix}{name}"), &shape, 0, &mut bits)?;
                 Ok((name, bits.into_iter().map(bf16_bits_to_f32).collect()))
             })
             .collect::<Result<_, InferenceError>>()?;

@@ -69,63 +69,60 @@ pub(crate) struct PieceTable {
 }
 
 impl PieceTable {
-    /// `None` for a vocabulary [`Self::from_vocab`] has to judge: a repeated id or piece, or ids
-    /// too sparse for a table.
-    pub(crate) fn from_rows(text: &str, mut rows: Vec<PieceRow>) -> Option<Self> {
-        rows.sort_unstable_by_key(|row| row.id);
-        let max_id = rows.last()?.id as usize;
-        if max_id >= rows.len().saturating_mul(16) {
+    /// An empty table, to be filled with [`Self::text`] and [`Self::end_piece`].
+    pub(crate) fn new() -> Self {
+        Self {
+            text: String::new(),
+            ends: Vec::new(),
+            index: RowIndex::for_rows(0),
+            len: 0,
+        }
+    }
+
+    /// Where the next piece is appended.
+    pub(crate) fn text(&mut self) -> &mut String {
+        &mut self.text
+    }
+
+    /// What was appended since the last call is the piece of `id`. `None` for a vocabulary
+    /// [`Self::from_vocab`] has to judge: ids that do not rise, or too sparse for a table.
+    pub(crate) fn end_piece(&mut self, id: u32) -> Option<()> {
+        let id = id as usize;
+        let start = self.ends.last().copied().unwrap_or(0);
+        if id < self.ends.len() || id / 16 > self.len {
             return None;
         }
-        let len = rows.len();
-        let pieces = rows
-            .iter()
-            .map(|row| (row.id, &text[row.start as usize..row.end as usize]));
-        Self::from_sorted(pieces, max_id, len)
+        self.ends.resize(id, start);
+        self.ends.push(u32::try_from(self.text.len()).ok()?);
+        self.len += 1;
+        Some(())
+    }
+
+    /// Makes the pieces findable. `None` for an empty vocabulary or a repeated piece.
+    pub(crate) fn indexed(mut self) -> Option<Self> {
+        self.text.shrink_to_fit();
+        self.ends.shrink_to_fit();
+        let slots = u32::try_from(self.ends.len()).ok().filter(|&n| n > 0)?;
+        let mut index = RowIndex::for_rows(self.ends.len());
+        for id in 0..slots {
+            let piece = self.piece(id);
+            if piece != Some("") && !index.insert(piece?, id, |row| self.piece(row) == piece) {
+                return None;
+            }
+        }
+        self.index = index;
+        Some(self)
     }
 
     pub(crate) fn from_vocab(vocab: &HashMap<String, u32>) -> Result<Self, InferenceError> {
-        let pieces = invert_vocab(vocab)?;
-        let max_id = pieces.len() - 1;
-        Self::from_sorted(
-            (0..).zip(pieces.iter().map(String::as_str)),
-            max_id,
-            vocab.len(),
-        )
-        .ok_or_else(|| InferenceError::Tokenizer("vocabulary exceeds u32 range".into()))
-    }
-
-    fn from_sorted<'a>(
-        pieces: impl Iterator<Item = (u32, &'a str)>,
-        max_id: usize,
-        len: usize,
-    ) -> Option<Self> {
-        let mut table = Self {
-            text: String::new(),
-            ends: Vec::with_capacity(max_id + 1),
-            index: RowIndex::for_rows(max_id + 1),
-            len,
-        };
-        for (id, piece) in pieces {
-            if (id as usize) < table.ends.len() {
-                return None;
-            }
-            let start = u32::try_from(table.text.len()).ok()?;
-            table.ends.resize(id as usize, start);
-            table.text.push_str(piece);
-            table.ends.push(u32::try_from(table.text.len()).ok()?);
-            if !piece.is_empty() {
-                let Self {
-                    text, ends, index, ..
-                } = &mut table;
-                let is_piece = |row| piece_at(text, ends, row as usize) == Some(piece);
-                if !index.insert(piece, id, is_piece) {
-                    return None;
-                }
-            }
+        let too_long = || InferenceError::Tokenizer("vocabulary exceeds u32 range".into());
+        let mut table = Self::new();
+        for (id, piece) in (0..).zip(invert_vocab(vocab)?) {
+            table.text.push_str(&piece);
+            table.end_piece(id).ok_or_else(too_long)?;
         }
-        table.text.shrink_to_fit();
-        Some(table)
+        table.len = vocab.len();
+        table.indexed().ok_or_else(too_long)
     }
 
     /// The id of `piece`. An empty piece is never found.
@@ -155,37 +152,22 @@ fn piece_at<'a>(text: &'a str, ends: &[u32], id: usize) -> Option<&'a str> {
     text.get(start..end)
 }
 
-/// One vocabulary entry as read: its bytes in the text it was read into, and its id.
-pub(crate) struct PieceRow {
-    pub(crate) start: u32,
-    pub(crate) end: u32,
-    pub(crate) id: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rows(entries: &[(&str, u32)]) -> Option<PieceTable> {
-        let mut text = String::new();
-        let rows = entries
-            .iter()
-            .map(|&(piece, id)| {
-                let start = text.len() as u32;
-                text.push_str(piece);
-                PieceRow {
-                    start,
-                    end: text.len() as u32,
-                    id,
-                }
-            })
-            .collect();
-        PieceTable::from_rows(&text, rows)
+        let mut table = PieceTable::new();
+        for &(piece, id) in entries {
+            table.text().push_str(piece);
+            table.end_piece(id)?;
+        }
+        table.indexed()
     }
 
     #[test]
-    fn pieces_and_ids_are_found_both_ways_whatever_the_file_order() {
-        let entries = [("b", 3), ("", 1), ("▁", 0), ("ab", 6), ("a", 4)];
+    fn pieces_and_ids_are_found_both_ways() {
+        let entries = [("▁", 0), ("", 1), ("b", 3), ("a", 4), ("ab", 6)];
         let vocab = entries.iter().map(|&(p, id)| (p.to_owned(), id)).collect();
         for table in [
             rows(&entries).unwrap(),
@@ -218,6 +200,7 @@ mod tests {
     fn a_vocabulary_that_needs_judging_is_left_to_the_map() {
         assert!(rows(&[]).is_none());
         assert!(rows(&[("a", 0), ("b", 0)]).is_none());
+        assert!(rows(&[("a", 1), ("b", 0)]).is_none());
         assert!(rows(&[("a", 0), ("a", 1)]).is_none());
         assert!(rows(&[("a", 16)]).is_none());
         assert!(rows(&[("a", 15)]).is_some());

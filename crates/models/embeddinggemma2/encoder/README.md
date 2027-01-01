@@ -60,7 +60,8 @@ matrices in BF16, expand a few columns at a time and use f32 for the products. T
 ## Run the layers over your own rows
 
 `TextLayers` is for a program that reads the published checkpoint itself or puts other rows, such as image rows, between
-the words. `TextLayers::read` asks for each tensor by name and shape and lends the memory for its values. `sums` adds up
+the words. `TextLayers::read` asks for the tensors by name and shape and lends the memory for their values. One large tensor
+it asks for in 24 parts, so it also names the first value it wants. `sums` adds up
 the output rows in the first 1 to 768 columns, and `states` returns every row. Equal rows give the bits of `StrictEncoder`. A call takes any number of
 rows. The model is published for up to 8,192 tokens, and the 2,048 of `StrictEncoder` are a limit of that entry only. For
 more than 2,048 rows the position tables are computed for the call. `lattice-model-embeddinggemma2` runs text on the CPU

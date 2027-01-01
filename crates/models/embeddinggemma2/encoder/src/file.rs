@@ -68,6 +68,8 @@ pub(crate) fn open(
     let matrices = src.values(MATRICES, u16::from_le_bytes)?;
     let tower =
         Tower::new(matrices, &gains).map_err(|_| Error::File("invalid BF16 text weights"))?;
+    // With the load, so that the first text takes no longer than the others.
+    tower.positions();
     if src.at() + 2 * (WORDS * W) as u64 != end {
         return Err(Error::File("word table length"));
     }

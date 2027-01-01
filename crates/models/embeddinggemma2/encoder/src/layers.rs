@@ -9,6 +9,7 @@ use attention::Heads;
 use lattice_encoder::kernels::{PANEL, Rows, product};
 use lattice_encoder::lanes::{Lanes, Layout, Pass, Sme2, dispatch};
 use numbers::{Positions, gated, rms};
+use std::sync::OnceLock;
 
 #[cfg(all(
     not(test),
@@ -74,7 +75,8 @@ fn take<'a, T>(data: &mut &'a [T], n: usize) -> &'a [T] {
 pub(crate) struct Tower {
     matrices: Box<dyn AsRef<[u16]> + Send + Sync>,
     gains: Vec<f32>,
-    positions: Positions,
+    /// Of [`MAX_TOKENS`] rows, from the first text on. Another processor reads the matrices alone.
+    positions: OnceLock<Positions>,
 }
 
 impl Tower {
@@ -90,8 +92,12 @@ impl Tower {
         Ok(Self {
             matrices: Box::new(matrices),
             gains: gains.iter().copied().map(widen).collect(),
-            positions: Positions::new(MAX_TOKENS),
+            positions: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn positions(&self) -> &Positions {
+        self.positions.get_or_init(|| Positions::new(MAX_TOKENS))
     }
 
     pub(crate) fn matrices(&self) -> &[u16] {
@@ -360,8 +366,8 @@ impl Pass for Encode<'_, '_, '_> {
             team,
         };
         let longer;
-        let positions = if m <= tower.positions.rows() {
-            &tower.positions
+        let positions = if m <= MAX_TOKENS {
+            tower.positions()
         } else {
             longer = Positions::new(m);
             &longer
