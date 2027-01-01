@@ -15,23 +15,8 @@ superseded_by: []
 
 ## Instruction
 
-The owner of the project, times in Eastern time:
-
-2026-12-31, 17:05, asked which model khive OS should use by default:
-
-> 那我觉得用 embedding gemma 2吧。
-
-2026-12-31, 23:49 to 23:51, about multilingual-e5-small as the only model of the encoder without packages:
-
-> Additionally, that is not the embedding model I want to use for the new OS as default.
-
-2027-01-01, about 00:12:
-
-> 0.25的重心就是 embedding gemma 2, 目标是在m5 pro上，12 token 达到 e2e 2ms， 单核低于10ms，memory做到0.24 的1/3
-
-In English: EmbeddingGemma 2 is the default model of khive OS and the main work of version 0.25. On an Apple M5 Pro a
-text of 12 tokens is to take 2 ms from text to vector, under 10 ms on one core, with a third of the memory of version
-0.24.
+EmbeddingGemma 2 is the default model of khive OS and the main work of version 0.25. On an Apple M5 Pro a text of 12
+tokens takes 2 ms from text to vector, under 10 ms on one core, with a third of the memory of version 0.24.
 
 khive OS takes no outside packages, so this model needs what [EMB0001](../0001-encoder-without-packages/ADR.md) gives
 multilingual-e5-small.
@@ -137,7 +122,10 @@ Weights in 8 bits or a smaller encoder for questions can be faster. They give ot
 decision of its own, with a name of its own for the vector space and with the questions of appendix 01 as its first
 test.
 
-The cores are those of the caller, as in EMB0001/D7. A call on one thread stays the plain form.
+The first limit needs several cores for one text. The crate starts no thread for it, as in EMB0001/D7. It offers a
+second form of the strict call. That form divides the work of one text into parts and gives them to the application,
+which runs them on threads of its own and says how many it has. The plain form runs on the calling thread alone, and the
+two limits for one thread are limits of the plain form. Both forms give the same bits.
 
 Violated when: one limit is missed in a version that is published as finished, or a limit is met by a variant with other
 vectors.
@@ -222,9 +210,9 @@ No code is written yet.
 - D5: whether the graphics processor helps with the first limit, and whether a crate without packages can use it.
 - D5: a question beside a long passage on a second thread.
 - D2 and D9: both comparisons.
-- D6: what a similarity between two vectors of this space says to a reader. The owner asked on 2026-12-31 at 17:06 that
-  Lattice itself brings the scores of all embedding models to one range. EMB0008 will decide how. This model is not
-  offered to khive OS before its score is decided.
+- D6: what a similarity between two vectors of this space says to a reader. Lattice itself brings the scores of all
+  embedding models to one range, and EMB0008 will decide how. This model is not offered to khive OS before its score is
+  decided.
 
 ## References
 

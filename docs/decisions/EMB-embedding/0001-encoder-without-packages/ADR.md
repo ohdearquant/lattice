@@ -19,16 +19,10 @@ Give an application that accepts no outside packages a small encoder that turns 
 multilingual-e5-small. It builds with the standard library alone, and one person can read all of its source before they
 take it. Its vectors are the ones the published model gives, up to rounding.
 
-The owner of the project on 2026-12-31, 23:49 to 23:51 Eastern time, after he had read in the notes of version 0.24.0
-that the encoder is not published:
-
-> Okay. I'm not sure why you didn't include it to begin with. Also, If this is only for one model, then why shouldn't
-> this be inside that model's folder? Additionally, that is not the embedding model I want to use for the new OS as
-> default.
-
-So the encoder is published (D11), and each model has its own crate in its own folder (D1). The other model is
-EmbeddingGemma 2, in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md). What two models share stays in
-`crates/encoder`, outside the folders of the models. That is more than these words say, and the owner can overrule it.
+The encoder is published, so that such an application can take it from crates.io (D11). A crate that serves one model
+lives in the folder of that model (D1). The default model of khive OS is another one, EmbeddingGemma 2,
+in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md). What two models share stays in `crates/encoder`, outside
+the folders of the models. That is more than was asked, and the owner can overrule it.
 
 This record was changed on 2027-01-01. D1 was written again: until then one crate held the model and the shared parts,
 and now a second model needs the shared parts. D11 is new: the encoder was left out of 0.23.0 and 0.24.0, and no record
@@ -241,8 +235,9 @@ The host chooses how to keep the [word rows](../../../../crates/encoder/src/file
 The caller supplies raw texts and one role per batch. `count` includes the prefix and both marks even above 512.
 `tokenize` and `embed` reject an input above 512 with its index, full count and limit. The host bounds input bytes and
 concurrency. `embed` checks every input before reading any word row. It runs on the calling thread, starts no threads
-and returns the rows in order. An empty batch, a blank text, a stop request observed by the encoder or any other error
-yields no rows. The batch alternative below would have started threads.
+and returns the rows in order. Beside it a model crate may offer a form that gives its work in parts to the application,
+which runs them on threads of its own. That form gives the same bits. An empty batch, a blank text, a stop request
+observed by the encoder or any other error yields no rows. The batch alternative below would have started threads.
 
 Both roles and both storage choices share one `Identity`. The encoder takes the mean in `f32`, then normalizes once in
 order in `f64`. Its name includes this rule and the file digest. Store the full identity alongside the vectors and
