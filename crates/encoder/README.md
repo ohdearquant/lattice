@@ -65,8 +65,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 6     | 1907 | 238     | 121   | 12    | 56          | 33       |
-| total  | 6     | 1907 | 238     | 121   | 12    | 56          | 33       |
+| `src/` | 6     | 2817 | 289     | 149   | 18    | 60          | 35       |
+| total  | 6     | 2817 | 289     | 149   | 18    | 60          | 35       |
 
 Other tracked files (the README excluded):
 
@@ -97,7 +97,7 @@ The manifest declares no features.
 ### Workspace dependencies
 
 - Depends on: no other crate in this workspace
-- Used by: `lattice-encoder-e5-small`
+- Used by: `lattice-encoder-e5-small`, `lattice-encoder-embeddinggemma2`
 
 <!-- generated:dependencies:end -->
 
