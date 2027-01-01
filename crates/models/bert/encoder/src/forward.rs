@@ -58,12 +58,10 @@ fn rows(data: &[f32], stride: usize) -> Rows<'_> {
 // On x86-64 `project` and `normalize` must be inlined, see `dispatch`. Arm does not need it,
 // and with both inlined a text took 4 to 7 percent longer on an Apple M5 Pro.
 
-/// The `head` output columns of `matrix` from `at` on, for every row of `from`. A matrix unit reads
-/// the rows from `turned`.
+/// The `head` output columns of `matrix` from `at` on, for every row of `from`.
 #[cfg_attr(not(target_arch = "aarch64"), inline(always))]
 fn project<L: Lanes>(
     from: Rows<'_>,
-    turned: &[f32],
     matrix: &[f32],
     bias: &[f32],
     at: usize,
@@ -73,9 +71,6 @@ fn project<L: Lanes>(
     let width = from.stride;
     let panels = &matrix[at * width..][..head * width];
     let bias = Some(&bias[at..]);
-    if L::MATRIX {
-        return L::multiply(turned, panels, width, bias, out, Layout::Rows, width);
-    }
     product::<L>(from, panels, width, bias, out, width, &mut []);
 }
 
@@ -187,51 +182,39 @@ fn layers<L: Lanes>(
         let (scores, extra) = rest.split_at_mut(queries * keys);
         let (packed, sums) = extra.split_at_mut(keys * head);
         let (matrix, bias) = (weights.take(3 * width * width), weights.take(3 * width));
-        // A head's output columns can hold K and V until packed, then Q until its scores are ready.
         let from = rows(&hidden, width);
         let (turned, spare) = room.split_at_mut(turned);
         L::turn(from, count, width, turned);
+        let project_matrix = |first: usize, columns: usize, out: &mut [f32], layout, size| {
+            let panel = &matrix[first * width..][..columns * width];
+            L::multiply(
+                turned,
+                panel,
+                width,
+                Some(&bias[first..]),
+                out,
+                layout,
+                size,
+            );
+        };
+        if L::MATRIX {
+            // K and V go straight to their packed buffers, so all heads can share one Q projection.
+            project_matrix(0, width, context, Layout::Rows, width);
+        }
         for at in (0..width).step_by(head) {
             if L::MATRIX {
-                let project = |first: usize, out: &mut [f32], layout, size| {
-                    let columns = &matrix[first * width..][..head * width];
-                    L::multiply(
-                        turned,
-                        columns,
-                        width,
-                        Some(&bias[first..]),
-                        out,
-                        layout,
-                        size,
-                    );
-                };
-                project(width + at, packed, Layout::Turned, head);
-                project(2 * width + at, values, Layout::Panels, count);
+                project_matrix(width + at, head, packed, Layout::Turned, head);
+                project_matrix(2 * width + at, head, values, Layout::Panels, count);
             } else {
-                project::<L>(
-                    from,
-                    turned,
-                    matrix,
-                    bias,
-                    width + at,
-                    &mut context[at..],
-                    head,
-                );
+                // This path borrows the head's output columns for K and V before computing Q.
+                project::<L>(from, matrix, bias, width + at, &mut context[at..], head);
                 for (i, key) in context.chunks_exact(width).enumerate() {
                     let panel = &mut packed[i / PANEL * PANEL * head..][..PANEL * head];
                     for (lanes, x) in panel.chunks_exact_mut(PANEL).zip(&key[at..]) {
                         lanes[i % PANEL] = *x;
                     }
                 }
-                project::<L>(
-                    from,
-                    turned,
-                    matrix,
-                    bias,
-                    2 * width + at,
-                    &mut context[at..],
-                    head,
-                );
+                project::<L>(from, matrix, bias, 2 * width + at, &mut context[at..], head);
                 for (i, value) in context.chunks_exact(width).enumerate() {
                     for (panel, x) in values
                         .chunks_exact_mut(PANEL * count)
@@ -240,8 +223,8 @@ fn layers<L: Lanes>(
                         panel[i * PANEL..][..PANEL].copy_from_slice(x);
                     }
                 }
+                project::<L>(from, matrix, bias, at, &mut context[at..], head);
             }
-            project::<L>(from, turned, matrix, bias, at, &mut context[at..], head);
             for part in context.chunks_mut(block * width) {
                 let queries = rows(&part[at..], width);
                 let part_rows = part.len() / width;

@@ -851,30 +851,34 @@ fn both_paths_of_a_processor_with_a_matrix_unit_agree() {
         ..SHAPE
     };
     for shape in [SHAPE, narrow] {
-        for count in [1, 9, 12, 16, 17, 26, 33, 100, 192, 193, 300, 512] {
+        for count in [
+            1, 9, 12, 15, 16, 17, 26, 31, 32, 33, 100, 192, 193, 300, 512,
+        ] {
             let mut noise = Noise(count as u32);
             let hidden = noise.values(count * shape.width);
             let weights = noise.values(shape.weights());
-            let run = |hidden, unit: bool| {
-                let run = Layers {
-                    shape,
-                    weights: &weights,
-                    hidden,
-                    output: Output::Unit,
-                    stop: &mut || false,
+            for output in [Output::Unit, Output::Sum] {
+                let run = |unit: bool| {
+                    let run = Layers {
+                        shape,
+                        weights: &weights,
+                        hidden: hidden.clone(),
+                        output,
+                        stop: &mut || false,
+                    };
+                    if unit {
+                        dispatch(run)
+                    } else {
+                        without_matrix(run)
+                    }
                 };
-                if unit {
-                    dispatch(run)
-                } else {
-                    without_matrix(run)
-                }
-            };
-            let (unit, lanes) = (run(hidden.clone(), true), run(hidden, false));
-            assert_eq!(
-                bits(&unit.unwrap()),
-                bits(&lanes.unwrap()),
-                "{count} pieces"
-            );
+                let (unit, lanes) = (run(true), run(false));
+                assert_eq!(
+                    bits(&unit.unwrap()),
+                    bits(&lanes.unwrap()),
+                    "{count} pieces"
+                );
+            }
         }
     }
 }
