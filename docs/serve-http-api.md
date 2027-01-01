@@ -406,8 +406,10 @@ the declared pixel dimensions are capped at 2048px per side, and each serving im
 256 pre-merge patches (overridable via the `LATTICE_VISION_MAX_PATCHES` environment variable,
 which falls back to 256 for any unset, empty, malformed, zero, or negative value) and 16 MiB of
 preprocessed patch data — an image over any of those three budgets is rejected with 400
-`image_dimensions_exceeded` rather than the generic `invalid_image` (which stays reserved for a
-payload that genuinely isn't a decodable PNG or JPEG).
+`image_dimensions_exceeded`. The server does not resize an image: both sides must be a multiple of
+`patch_size * spatial_merge_size` from the checkpoint's vision configuration, which is 32 pixels for
+Qwen3.5. An image of another size, and a payload that is not a decodable PNG or JPEG, are rejected
+with 400 `invalid_image`.
 Image requests must use `stream: false` (or omit `stream`) until the multimodal decoder supports
 incremental deltas. Remote URLs are never fetched, multi-image requests are rejected, and a
 text-only/CPU model returns 400 `vision_unsupported`. An image combined with
