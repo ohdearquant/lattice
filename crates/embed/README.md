@@ -315,18 +315,18 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 41    | 14103 | 1489    | 1235  | 325   | 214         | 0        |
+| `src/`      | 41    | 14057 | 1489    | 1231  | 323   | 214         | 0        |
 | `tests/`    | 16    | 3669  | 475     | 485   | 131   | 0           | 0        |
 | `benches/`  | 5     | 1731  | 288     | 369   | 0     | 0           | 0        |
 | `examples/` | 5     | 372   | 91      | 68    | 0     | 0           | 0        |
-| total       | 67    | 19875 | 2343    | 2157  | 456   | 214         | 0        |
+| total       | 67    | 19829 | 2343    | 2153  | 454   | 214         | 0        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 14    | 796.3 KiB |
-| `.md`     | 10    | 152.4 KiB |
+| `.md`     | 10    | 152.9 KiB |
 | `.mjs`    | 2     | 27.2 KiB  |
 | `.toml`   | 2     | 12.0 KiB  |
 | `.txt`    | 1     | 386 B     |
@@ -387,36 +387,31 @@ Default set: `download`, `image`, `native`, `parallel`, `tracing`. Each descript
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-embed` or `crates/embed/`:
 
 <details>
-<summary>28 ADRs</summary>
+<summary>23 ADRs</summary>
 
 - [ADR-012: Runtime SIMD Detection Strategy](../../docs/adr/ADR-012-simd-strategy.md)
 - [ADR-013: lattice-embed as SIMD Foundation Layer](../../docs/adr/ADR-013-simd-foundation.md)
-- [ADR-014: Embedding Service](../../docs/adr/ADR-014-embedding-service.md)
-- [ADR-015: Sharded LRU Embedding Cache](../../docs/adr/ADR-015-embedding-cache.md)
-- [ADR-016: Embedding Model Variants](../../docs/adr/ADR-016-model-variants.md)
-- [ADR-017: NativeEmbeddingService Orchestration](../../docs/adr/ADR-017-native-embedding-service.md)
 - [ADR-018: Quantized Vector Tiers](../../docs/adr/ADR-018-quantized-vectors.md)
-- [ADR-019: Backfill and Migration Pipeline](../../docs/adr/ADR-019-backfill-pipeline.md)
 - [ADR-047: Paged KV Cache with Prefix Reuse](../../docs/adr/ADR-047-paged-kv-cache.md)
 - [ADR-049: Vision Encoder Integration (Qwen-VL Path)](../../docs/adr/ADR-049-vision-encoder.md)
 - [ADR-058: CPU Performance Regression Tracking in CI](../../docs/adr/ADR-058-cpu-perf-regression-ci.md)
 - [ADR-064: CI Gate Taxonomy and Promotion Policy](../../docs/adr/ADR-064-ci-gate-taxonomy.md)
 - [ADR-066: Output-Correctness Gate Architecture](../../docs/adr/ADR-066-output-correctness-gate-architecture.md)
-- [ADR-070: CPU Embedding Performance: Fused Batched Encode and the ONNX Parity Gate](../../docs/adr/ADR-070-cpu-embedding-batched-encode.md)
 - [ADR-080: Consolidation of Duplicated Numeric-Contract Helpers (Softmax, HTTP Serving, Decode Policy, GEMM Validation)](../../docs/adr/ADR-080-consolidation-duplicated-contracts.md)
 - [ADR-083: Backward SIMD Dispatch Contract](../../docs/adr/ADR-083-backward-simd-dispatch.md)
 - [ADR-085: Explicit Quantization SIMD Dispatch](../../docs/adr/ADR-085-explicit-quantization-simd.md)
 - [ADR-087 Amendment 1 — open pull request population snapshot](../../docs/adr/ADR-087-amendment-1-population-snapshot.md)
 - [ADR-087: bench-compare gate calibration, coverage, and admissible structural proof](../../docs/adr/ADR-087-bench-compare-gate-calibration-and-coverage.md)
-- [ADR-088: Sealed Native Embedding Preparation and Attestation](../../docs/adr/ADR-088-sealed-native-embedding-attestation.md)
-- [ADR-099: Linux CPU Embedding GEMM, Parallel Execution, and Resource Budgets](../../docs/adr/ADR-099-linux-cpu-embedding-gemm-threading-budget.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
-- [ADR-104: Embedding Vector-Space Identity](../../docs/adr/ADR-104-embedding-vector-space-identity.md)
 - [ADR-107: An opt-in bf16 weight store for the Qwen3.5 CPU path](../../docs/adr/ADR-107-cpu-bf16-weight-store.md)
-- [ADR-121: Ordered binary64 normalization for exact embedding bytes](../../docs/adr/ADR-121-ordered-embedding-normalization.md)
-- [ADR-127: 8-bit projections for BERT encoders on aarch64](../../docs/adr/ADR-127-q8-projections-for-bert-encoders.md)
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
 - [Architecture Decision Records](../../docs/adr/INDEX.md)
+- [EMB0002: The embedding service and its cache](../../docs/decisions/EMB-embedding/0002-embedding-service/ADR.md)
+- [EMB0003: The supported models and their settings](../../docs/decisions/EMB-embedding/0003-supported-models/ADR.md)
+- [EMB0004: The name of a vector space, and normalization](../../docs/decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)
+- [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
+- [EMB0006: Products in 8 bits for BERT models on arm64](../../docs/decisions/EMB-embedding/0006-products-in-8-bits/ADR.md)
+- [EMB0007: Moving stored vectors to another model](../../docs/decisions/EMB-embedding/0007-moving-to-another-model/ADR.md)
 
 </details>
 
