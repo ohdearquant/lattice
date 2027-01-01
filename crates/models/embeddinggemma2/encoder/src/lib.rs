@@ -3,7 +3,7 @@
 //! Obtain the length and SHA-256 of the converted file from a trusted installation.
 //! Open it with [`StrictEncoder::open`] and [`pin`]. Give [`StrictEncoder::embed`] the raw text
 //! and its [`Role`]. The application chooses the hash implementation and owns the threads.
-//! The query and passage prefixes, both marks and every piece count toward [`MAX_PIECES`].
+//! Raw UTF-8 is bounded by [`MAX_INPUT_BYTES`]. Prefixes and marks count toward [`MAX_PIECES`].
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -26,8 +26,17 @@ use tokenizer::Tables;
 /// A verified file and its vector space. A call runs on its caller's thread.
 pub type StrictEncoder = lattice_encoder::StrictEncoder<Text>;
 
-/// Maximum wrapped length. Overlong inputs are counted in full and refused.
+/// Maximum wrapped length, including both marks and the role prefix.
 pub const MAX_PIECES: usize = layers::MAX_TOKENS;
+
+// The pinned vocabulary's longest spelling is 31 literal U+2581 (93 UTF-8 bytes).
+// Replacing spaces and spelling fallback bytes cannot shorten raw UTF-8.
+// Each merge concatenates two spellings. The converter checks this bound.
+const PIECE_BYTES: usize = 93;
+
+/// Maximum raw UTF-8 bytes per text, before adding a role prefix.
+/// Above this length even [`StrictEncoder::count`] refuses without tokenizing.
+pub const MAX_INPUT_BYTES: usize = (MAX_PIECES - 2) * PIECE_BYTES;
 
 /// The vector space of the pinned text model.
 pub const LABEL: &str =
@@ -70,6 +79,7 @@ pub struct Text {
 
 impl Model for Text {
     const LIMIT: usize = MAX_PIECES;
+    const MAX_INPUT_BYTES: usize = crate::MAX_INPUT_BYTES;
 
     fn read(
         file: std::fs::File,

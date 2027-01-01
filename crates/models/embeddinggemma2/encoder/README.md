@@ -32,8 +32,16 @@ simultaneous requests, the bytes per request and the stop check. Share the same 
 stopped batch returns no rows. The stop check runs before every layer.
 
 Use `Role::Query` to search and `Role::Passage` for text to be found. The encoder prepends `task: search result | query:`
-or `title: none | text:`, then a space. The prefix and both boundary marks count toward the 2,048-piece limit. Call
-`count` for the full length. Split longer texts in the application. The encoder rejects blank or overlong inputs.
+or `title: none | text:`, then a space. The prefix and both boundary marks count toward the 2,048-piece limit.
+
+The raw text may have up to 190,278 UTF-8 bytes (`MAX_INPUT_BYTES`). Each of the 2,046 pieces left after the two marks
+can cover at most 93 bytes. The prefix uses some of that space. All calls, including `count`, return
+`RequestError::TooManyBytes` with the byte length above that bound, before checking for blank input or tokenizing.
+Within this bound `count` gives the full piece count even when it exceeds 2,048. The other calls refuse such a text
+with `RequestError::TooLong` and that count. Split longer texts in the application. No call truncates input.
+
+The [reference attention layer](https://github.com/huggingface/transformers/blob/main/src/transformers/models/embedding_gemma2/modeling_embedding_gemma2.py#L298)
+sets the score scale to 1.0 for both head widths. The converter keeps the original query and key weights.
 
 `embed` takes the mean in f32, keeps the first 512 components and divides by their length, computed in order in f64.
 `means` returns the 512 components before division. An application using `means` must perform this last step once.

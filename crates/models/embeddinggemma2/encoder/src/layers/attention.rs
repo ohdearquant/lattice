@@ -66,6 +66,7 @@ fn weights<L: Lanes>(
         let b = active.end - span.start;
         let valid = &mut row[a..b];
         require(finite(valid))?;
+        // EmbeddingGemma2Attention supplies scaling=1.0 explicitly for both head widths.
         let sum = weigh::<L>(valid, 1.);
         require(sum.is_finite() && sum > 0.)?;
         let scale = sum.recip();

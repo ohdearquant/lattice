@@ -63,7 +63,7 @@ Violated when: the manifest names another dependency, or the crate has code for 
 
 ### D2: The pieces are those of the published tokenizer, for every text
 
-A text gets the pieces that the `tokenizers` library finds with the `tokenizer.json` of the model. There is no
+Within the byte limit of D7 a text gets the pieces that the `tokenizers` library finds with the `tokenizer.json` of the model. There is no
 exception, also not for a text that spells out one of the 24 marks. The merges run over the whole text at once, because
 this tokenizer does not divide it into words first. So the time must not grow with the square of the length.
 
@@ -144,8 +144,13 @@ Violated when: a vector has another size, or it is brought to length one twice.
 
 ### D7: At most 2,048 pieces, and nothing is cut
 
-The encoder reads at most 2,048 pieces, counted with the prefix and both marks. It refuses a longer text with its count
-and never cuts one. An application divides the text.
+The encoder accepts at most 2,048 pieces, counted with the prefix and both marks. It never cuts a text. An application divides the text.
+
+A raw text longer than 190,278 UTF-8 bytes cannot fit. Before scanning for blank text or adding a prefix, every call,
+including `count`, refuses it with its byte length and the byte limit. The two marks leave at most 2,046 pieces. The longest
+spelling in the pinned vocabulary has 93 bytes, including when the input contains 31 literal U+2581 characters. Replacing
+spaces and spelling fallback bytes cannot shorten the input. Each merge concatenates two spellings. Within the byte limit,
+`count` gives the full piece count and an overlong text is refused with that count.
 
 In 20 of the 24 layers a piece looks at no more than 512 pieces on each side. That window is part of the model and no
 limit of the caller.
@@ -153,7 +158,8 @@ limit of the caller.
 The model card allows 8,192. The products of the four other layers grow with the square of the length, so a text that
 long takes far more than four times as long as one of 2,048 pieces, and it gives one vector for some ten pages.
 
-Violated when: a vector comes from a part of a text, or the error of a long text does not name its count.
+Violated when: a vector comes from a part of a text, a text of 190,278 bytes or fewer is refused for its byte length,
+a longer one reaches tokenization, or a length error omits its byte length or piece count as applicable.
 
 ### D8: Only the strict entry point
 

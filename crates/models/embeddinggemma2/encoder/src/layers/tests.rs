@@ -15,6 +15,8 @@ impl Pass for Check {
         match self.0 {
             Which::Numeric => activation::<L>(),
             Which::Short => {
+                unit_scale::<L>(256);
+                unit_scale::<L>(512);
                 attention::<L>(12, true);
                 attention::<L>(21, false);
                 matrix::<L>();
@@ -142,6 +144,25 @@ fn matrix<L: Lanes>() {
 
 // Sparse, asymmetric heads let a plain f64 loop check every component and
 // boundary without sharing any of the production packing or window arithmetic.
+fn unit_scale<L: Lanes>(dim: usize) {
+    let mut q = vec![0.; 2 * H * dim];
+    let mut kv = vec![0.; (6 + PANEL) * W];
+    let mut room = vec![0.; PANEL * W];
+    q[0] = 1.;
+    kv[0] = 1.;
+    kv[2 * W] = 1.;
+    Heads {
+        dim,
+        queries: H,
+        local: dim == 256,
+    }
+    .apply::<L>(&mut q, &mut kv, &mut [0.; 2 * PANEL], &mut room)
+    .unwrap();
+    // The first coordinate selects the first value. Its two raw scores are 1 and 0.
+    let expected = (1. + (-1f64).exp()).recip();
+    assert!((f64::from(q[0]) - expected).abs() < 2e-5, "dim {dim}");
+}
+
 fn attention<L: Lanes>(n: usize, local: bool) {
     let dim = if local { 256 } else { 512 };
     let width = dim * H;

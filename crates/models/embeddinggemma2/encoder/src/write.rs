@@ -18,7 +18,8 @@ fn tables(vocab: &HashMap<String, u32>, merges: &[[String; 2]]) -> Result<Tables
     let mut used = vec![false; WORDS];
     let mut alphabet = Vec::new();
     for (s, &id) in vocab {
-        if s.is_empty() || id as usize >= WORDS || used[id as usize] {
+        if s.is_empty() || s.len() > crate::PIECE_BYTES || id as usize >= WORDS || used[id as usize]
+        {
             return Err(invalid("invalid BPE vocabulary"));
         }
         used[id as usize] = true;
