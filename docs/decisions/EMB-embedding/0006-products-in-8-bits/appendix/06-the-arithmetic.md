@@ -44,13 +44,13 @@ The order of the sums does not matter, because they are exact. Every other step 
 
 The sum over all columns of `|a| * s_w / 2 + (|w| + s_w / 2) * s_a / 2` is a limit under three conditions: every number
 of both rows is finite, each rounded number is within half a step of its original, and the product is computed exactly.
-It is the error of the product before the bias is added.
+It limits the error of the product before the bias is added.
 
 The steps in 32 bits add a little. The test allows one part in 10,000 more, for its own samples of ordinary size. That
 is no limit for every input. Two cases are outside it, both with very small numbers:
 
 - An input row whose largest magnitude is below 2^-120 counts as zero, so its whole product is lost. With one column, an
-  input of 2^-121 and a weight of 127, the error is 127 times the sum above.
+  input of 2^-121 and a weight of 127, the output is 0 and the error is 127 * 2^-121.
 - The product of the two scales can be too small for 32 bits. With one column and 2^-70 on both sides the output is 0,
   although 2^-140 could be stored.
 
