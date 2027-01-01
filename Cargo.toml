@@ -23,6 +23,7 @@ members = [
     "crates/model-io",
     "crates/forecast",
     "crates/models/embeddinggemma2",
+    "crates/models/embeddinggemma2/encoder",
     "crates/models/bert",
     "crates/models/qwen3-embedding",
     "crates/models/gemma4",

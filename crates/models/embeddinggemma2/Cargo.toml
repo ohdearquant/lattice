@@ -9,6 +9,7 @@ repository.workspace = true
 description = "EmbeddingGemma 2 text and image encoders with optional Metal execution"
 keywords = ["embeddings", "gemma", "inference", "metal"]
 categories = ["science", "algorithms"]
+exclude = ["/examples/convert_embeddinggemma2_encoder.rs", "/tests/eg2_encoder_file.rs"]
 
 [features]
 default = ["parallel"]
@@ -35,6 +36,8 @@ bytemuck = { workspace = true, optional = true }
 lattice-metal-runtime = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The encoder is unpublished. Omit it and the conversion targets from the packaged crate.
+lattice-encoder-embeddinggemma2 = { path = "encoder", features = ["write"] }
 sha2.workspace = true
 tempfile.workspace = true
 

@@ -1,0 +1,290 @@
+//! Test-only arithmetic references for the text tower.
+use super::*;
+
+struct Check(Which);
+enum Which {
+    Numeric,
+    Short,
+    Window,
+}
+
+impl Pass for Check {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        match self.0 {
+            Which::Numeric => activation::<L>(),
+            Which::Short => {
+                attention::<L>(12, true);
+                attention::<L>(21, false);
+                matrix::<L>();
+            }
+            Which::Window => {
+                for n in [513, 514, 1025, 2048] {
+                    attention::<L>(n, true);
+                }
+                attention::<L>(514, false);
+            }
+        }
+    }
+}
+
+fn check_input<L: Lanes>(x: f32) {
+    let mut values = [x, -x, x, -x];
+    gated::<L>(&mut values, &[1.; 4]);
+    let mut prob = [0.; 4];
+    numbers::tail(L::splat(x.min(5.375))).store(&mut prob);
+    for (i, &got) in values.iter().enumerate() {
+        let t = f64::from(x) * if i % 2 == 0 { 1. } else { -1. };
+        let th = ((2. / std::f64::consts::PI).sqrt() * (t + 0.044715 * t * t * t)).tanh();
+        let gelu = 0.5 * t * (1. + th);
+        let equivalent = 1. - 2. * f64::from(prob[i]);
+        assert!((f64::from(got) - gelu).abs() <= 5e-7, "GELU at {t}");
+        assert!((equivalent - th.abs()).abs() <= 1e-6, "tanh at {t}");
+    }
+}
+
+fn activation<L: Lanes>() {
+    for i in 0..=65536 {
+        check_input::<L>(i as f32 / 8192.);
+    }
+    for x in [0f32, 1., 4., 5.375, 8.] {
+        for b in x.to_bits().saturating_sub(10)..=x.to_bits() + 10 {
+            check_input::<L>(f32::from_bits(b));
+        }
+    }
+    for e in 0..255 {
+        for m in [0, 1, (1 << 22) - 1, (1 << 23) - 1] {
+            check_input::<L>(f32::from_bits(e << 23 | m));
+        }
+    }
+    for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let mut a = [invalid; 16];
+        assert!(!rms::<L>(&mut a, &[1.; 16]));
+        assert_eq!(gate::<L>(&mut a, &[1.; 16]), Err(Error::Number));
+    }
+}
+
+#[test]
+fn gate_bounds() {
+    dispatch(Check(Which::Numeric));
+}
+
+#[test]
+fn positions_match_the_model_angle() {
+    let angles = Positions::new();
+    for (table, d, theta) in [
+        (&angles.sliding, 256, 1e4_f64),
+        (&angles.full, 512, 1e6_f64),
+    ] {
+        assert_eq!(table.len(), MAX_TOKENS * d);
+        for i in 0..d / 2 {
+            let f = (1. / theta.powf(2. * i as f64 / d as f64)) as f32;
+            for t in 0..MAX_TOKENS {
+                let (s, c) = f64::from(t as f32 * f).sin_cos();
+                assert!((f64::from(table[t * d + i]) - c).abs() <= 6e-8);
+                assert!((f64::from(table[t * d + i + d / 2]) - s).abs() <= 6e-8);
+            }
+        }
+        let mut a = vec![0.; 3 * d * 2];
+        for (i, v) in a.iter_mut().enumerate() {
+            *v = (i % 31) as f32 - 15.;
+        }
+        let before = a.clone();
+        angles.turn(&mut a, 2 * d, d);
+        for t in 0..3 {
+            for h in 0..2 {
+                for i in 0..d / 2 {
+                    let j = (t * 2 + h) * d + i;
+                    let (x, y) = (before[j], before[j + d / 2]);
+                    let (c, s) = (table[t * d + i], table[t * d + i + d / 2]);
+                    assert_eq!((a[j], a[j + d / 2]), (x * c - y * s, y * c + x * s));
+                }
+            }
+        }
+    }
+}
+
+fn matrix<L: Lanes>() {
+    let (m, k, n) = (13, 64, 128);
+    let a: Vec<f32> = (0..m * k)
+        .map(|i| ((i * 53 + 1) % 59) as f32 / 29.2 - 1.)
+        .collect();
+    let b: Vec<u16> = (0..k * n)
+        .map(|i| ((((i * 7) % 53) as f32 / 29. - 1.).to_bits() >> 16) as u16)
+        .collect();
+    let mut buf = vec![f32::NAN; 16 * k];
+    let mut panel = vec![f32::NAN; k * GROUP];
+    let mut w = Matrices {
+        weights: &b,
+        rows: m,
+        panel: &mut panel,
+    };
+    let mut out = vec![f32::NAN; m * n];
+    w.project::<L>(&a, &mut out, &mut buf);
+    assert!(w.weights.is_empty());
+    w.weights = &b;
+    let mut left = vec![f32::NAN; m * GROUP];
+    let mut right = left.clone();
+    w.columns::<L>(&a, &mut [&mut left, &mut right], &mut buf);
+    for i in 0..m {
+        for j in 0..n {
+            let expected = (0..k).fold(0f32, |sum, x| {
+                a[i * k + x].mul_add(widen(b[(j / PANEL * k + x) * PANEL + j % PANEL]), sum)
+            });
+            assert_eq!(out[i * n + j].to_bits(), expected.to_bits());
+            let half = if j < GROUP { &left } else { &right };
+            assert_eq!(half[i * GROUP + j % GROUP].to_bits(), expected.to_bits());
+        }
+    }
+    assert!(w.weights.is_empty());
+}
+
+// Sparse, asymmetric heads let a plain f64 loop check every component and
+// boundary without sharing any of the production packing or window arithmetic.
+fn attention<L: Lanes>(n: usize, local: bool) {
+    let dim = if local { 256 } else { 512 };
+    let width = dim * H;
+    let padded = n.next_multiple_of(PANEL);
+    let mut q = vec![0.; width * n];
+    let mut kv = vec![f32::NAN; (3 * n + padded) * W];
+    kv[..2 * n * W].fill(0.);
+    for t in 0..n {
+        for h in 0..H {
+            let i = t * width + h * dim;
+            q[i] = ((t * 31 + h * 29) % 127) as f32 / 64. - 1.;
+            q[i + dim - 1] = (h + 1) as f32 / 4.;
+        }
+        for g in 0..W / dim {
+            let j = t * W + g * dim;
+            kv[j] = ((t * 7 + g * 5) % 61) as f32 / 32. - 1.;
+            kv[j + dim - 1] = if t % 513 == 0 { 4. } else { -0.5 };
+            kv[n * W + j + 1] = ((t * 13 + g * 7) % 59) as f32 / 32. - 1.;
+            kv[n * W + j + dim - 2] = if t % 513 == 0 { 1. } else { 0. };
+        }
+    }
+    let old = q.clone();
+    let mut scores = vec![f32::NAN; n.min(TILE) * padded];
+    let mut room = vec![f32::NAN; n.min(TILE).next_multiple_of(PANEL) * padded.max(dim)];
+    Heads {
+        dim,
+        queries: H,
+        local,
+    }
+    .apply::<L>(&mut q, &mut kv, &mut scores, &mut room)
+    .unwrap();
+    for t in 0..n {
+        for h in 0..H {
+            let i = t * width + h * dim;
+            let g = if local { h / 2 } else { 0 };
+            let mut total = 0.;
+            let mut x = 0.;
+            let mut y = 0.;
+            for s in 0..n {
+                if local && s.abs_diff(t) > 512 {
+                    continue;
+                }
+                let j = s * W + g * dim;
+                let factor = (f64::from(old[i]) * f64::from(kv[j])
+                    + f64::from(old[i + dim - 1]) * f64::from(kv[j + dim - 1]))
+                .exp();
+                total += factor;
+                x += factor * f64::from(kv[n * W + j + 1]);
+                y += factor * f64::from(kv[n * W + j + dim - 2]);
+            }
+            for (d, &v) in q[i..i + dim].iter().enumerate() {
+                let expected = if d == 1 {
+                    x / total
+                } else if d == dim - 2 {
+                    y / total
+                } else {
+                    0.
+                };
+                assert!(
+                    (f64::from(v) - expected).abs() <= 2e-5,
+                    "len {n}, row {t}, head {h}, col {d}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn short_groups_and_bf16_panels() {
+    dispatch(Check(Which::Short));
+}
+
+#[test]
+#[ignore = "all real head widths and windows, run in release mode"]
+fn local_and_global_edges() {
+    dispatch(Check(Which::Window));
+}
+
+#[test]
+fn refuses_lengths_and_invalid_shapes_and_checks_stop() {
+    assert!(matches!(Tower::new(Vec::new(), &[]), Err(Error::Shape)));
+    let tiny = Tower {
+        matrices: Vec::new(),
+        gains: vec![1.; W],
+        positions: Positions {
+            sliding: Vec::new(),
+            full: Vec::new(),
+        },
+    };
+    let mut work = Workspace::default();
+    for count in [0, 1, MAX_TOKENS + 1] {
+        assert_eq!(
+            tiny.sum(&vec![0.; count * W], &mut work, &mut || false),
+            Err(Error::Length(count))
+        );
+    }
+    assert_eq!(
+        tiny.sum(&[0.; 3], &mut work, &mut || false),
+        Err(Error::Shape)
+    );
+    assert_eq!(
+        tiny.sum(&[f32::NAN; 2 * W], &mut work, &mut || false),
+        Err(Error::Number)
+    );
+    let mut polls = 0;
+    assert_eq!(
+        tiny.sum(&[0.; 2 * W], &mut work, &mut || {
+            polls += 1;
+            true
+        }),
+        Err(Error::Stopped)
+    );
+    assert_eq!(polls, 1);
+}
+
+#[test]
+fn scratch_covers_every_phase_without_retaining_separate_maxima() {
+    for matrix in [false, true] {
+        let mut previous = 0;
+        for m in 2..=MAX_TOKENS {
+            let n = m * W;
+            let p = m.next_multiple_of(PANEL);
+            let s = slots(m, matrix);
+            let turn = |rows: usize, inner: usize| {
+                if matrix {
+                    rows.next_multiple_of(PANEL) * inner
+                } else {
+                    0
+                }
+            };
+            let tile = m.min(TILE);
+            assert_eq!(s.kv, 2 * n + (p + m) * W);
+            assert_eq!(s.scores, tile * p);
+            let live = [
+                3 * n + turn(m, W),
+                s.kv + s.scores + turn(tile, W.max(p)),
+                n + turn(m, F),
+                n + m * F + turn(m, W),
+                2 * n + turn(m, W),
+            ];
+            assert_eq!(s.shared, *live.iter().max().unwrap());
+            assert!(s.shared >= previous);
+            previous = s.shared;
+        }
+    }
+}

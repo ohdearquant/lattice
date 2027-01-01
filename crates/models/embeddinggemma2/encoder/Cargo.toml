@@ -1,0 +1,22 @@
+[package]
+name = "lattice-encoder-embeddinggemma2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The EmbeddingGemma 2 text encoder on the CPU, with no outside packages"
+keywords = ["embeddings", "sentence-encoder", "semantic-search", "gemma", "no-dependencies"]
+categories = ["mathematics", "science", "text-processing"]
+# Not published yet: the crate name waits for the owner's decision.
+publish = false
+
+[features]
+write = []
+
+[dependencies]
+lattice-encoder.workspace = true
+
+[lints]
+workspace = true
