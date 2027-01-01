@@ -20,8 +20,12 @@ After the last attention the rows of the first tokens are collected, and only th
 ## Method
 
 Apple silicon, `bge-small-en-v1.5`, one made-up batch of 128 texts and its first parts. 12 starts of each program in six
-blocks of old, new, new, old. What counts as a gain was fixed before the run: the middle gain has to be above the fifth
-of six sorted differences between equal programs, in at least five blocks.
+blocks of old, new, new, old. The gain of a block compares the middle times of its runs. What has to hold was fixed
+before the run, with the fifth of six sorted differences between equal programs as the measure of noise:
+
+- 32 and 128 texts: the middle gain is above the noise, and at least five of six blocks show a gain.
+- 17 texts: the middle gain is not a loss.
+- 1 and 16 texts, which the change does not reach: no loss above the noise.
 
 An earlier run had a stricter rule and failed it at 16 texts, by 0.047 percent. That result stands. This run was judged
 by the second rule.
@@ -36,8 +40,9 @@ by the second rule.
 |    32 |  1,497 |         4.014 |             6 of 6 |                             0.251 |
 |   128 |  6,166 |         4.006 |             6 of 6 |                             0.303 |
 
-For 128 texts that is 298.8 ms before and 286.6 ms after. The bits were the same for 1, 16, 17, 32 and 128 texts and at
-the limit of 512 tokens. Seven faults that were put in on purpose were each found.
+For 128 texts the middle start of the old program took 298.8 ms and that of the new one 286.6 ms. The gain in the table
+is the middle of the six blocks and not the ratio of these two. The bits were the same for 1, 16, 17, 32 and 128 texts
+and at the limit of 512 tokens. Seven faults that were put in on purpose were each found.
 
 ## Outcome
 

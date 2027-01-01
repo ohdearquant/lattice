@@ -57,7 +57,8 @@ path of its own, because there is nothing to share.
 A vector from a batch is the vector of the text alone, except for rounding: at most 0.0001 in each number, and a cosine
 of at least 0.99999.
 
-One pass may use at most 4 GiB of working memory. A batch that needs more is cut between two texts and computed in
+The buffers of one pass through the model may take at most 4 GiB, by an estimate made before it starts. The tokens and
+the finished vectors of the whole batch come on top. A batch that needs more is cut between two texts and computed in
 parts, in the same order. Only a single text that needs more by itself is refused.
 
 Violated when: a short text costs more because a long one is in the same batch, or a vector depends on the other texts
@@ -132,9 +133,9 @@ Violated when: a path that runs for each text or each batch calls `available_par
 ### D7: A faster way keeps the vectors of the slower one
 
 A new kernel or another order of work may change the last bits and nothing more. Two required checks compare the vectors
-of four models with stored ones, one on arm64 and one on x86-64, and fail at a cosine of 0.999. The stored vectors are
-not made again to let a change pass. The name of the vector space stays (EMB0004), so vectors of a fast and a slow build
-may be compared.
+of four models with stored ones, one on arm64 and one on x86-64, and fail when a cosine is 0.001 or more below one. The
+stored vectors are not made again to let a change pass. The name of the vector space stays (EMB0004), so vectors of a
+fast and a slow build may be compared.
 
 Arithmetic with fewer bits does not meet this. It is a decision of its own.
 

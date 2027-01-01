@@ -20,9 +20,13 @@ The parts run on the Rayon pool, and its size sets how many there are. The quest
 
 ## Method
 
-A virtual machine with 8 cores of an AMD EPYC (Zen 4), Linux. Old, new, new, old, the middle value of Criterion. The
-rule before the run: not slower by more than 5 percent or by more than the two runs of one program differ. The question
-to the system was also timed alone, 2,000 times, in three rounds.
+A virtual machine with 8 cores of an AMD EPYC (Zen 4), Linux. Old, new, new, old. Each run gives the middle value of
+Criterion, and the table shows the mean of those values for each program. The rule before the run: not slower by more
+than 5 percent or by more than the two runs of one program differ. The question to the system was also timed alone,
+2,000 times, in three rounds.
+
+In the run for 1 and 8 texts the counter of foreign work was broken, so nothing shows that the machine was quiet. It was
+repaired before the runs for 32 and 128 texts, and they had none.
 
 ## Numbers
 
