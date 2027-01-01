@@ -24,8 +24,16 @@ and on a real size, and ends with one. If the gain does not pay for the unsafe c
 Step 0 is done. Steps 1 to 6 are not begun with kernels of their own. The gradient of a product uses the ordinary
 product of matrices.
 
+Plain loops today: cross entropy, normalization, rotation, attention with groups, the gated recurrence and the outer
+products of adapters. The products of matrices inside them, and the whole of the scores over the vocabulary, go through
+the ordinary product.
+
 For every step:
 
+- The kernel is compared with the plain form for rows of length zero, shorter than a register, exactly one register, odd
+  and several registers long, and for inputs that are dense, sparse and all zero. The limit for the difference grows with
+  the size of the numbers and is written beside the test.
+- Hidden positions and values that are not finite give what the plain form gives, unless another decision changes that.
 - The gradients are compared with small differences of the forward pass. The largest relative error is below 0.01 for
   one operation, and below 0.02 for the whole training step, where the errors of all layers come together.
 - The whole training step and a real model are checked again. An operation and its own test can share the same wrong

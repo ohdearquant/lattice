@@ -65,6 +65,11 @@ Results in whole numbers have to be equal. Results in floating-point numbers may
 numbers are added in another order, and the test says by how much. Nobody may rely on equal bits between two processors
 unless a record promises it, as EMB0001 does.
 
+A kernel that writes a stored format has to write the same bytes as the plain form. The format itself is not decided
+here: how a half is rounded, which value takes the place of one that is not finite, where numbers are cut off and which
+half of a byte comes first. For compressed vectors
+[ADR-085](../../../adr/ADR-085-explicit-quantization-simd.md) says it.
+
 Violated when: an operation cannot run on a processor without extensions, or a kernel exists that no test compares with
 the plain form.
 
@@ -76,9 +81,12 @@ needs an extension that the product of floating-point numbers does not need. The
 `crates/simd/docs/simd.md`.
 
 A new kernel goes in front of an older one after it was measured as faster on a processor that has both. Twice the width
-is not twice the speed.
+is not twice the speed. One order holds for all processors with the same extensions, so the measurement names its
+processor. If another one with the same extensions turns out to be slower with the new kernel, the order is decided
+again with both numbers.
 
-Violated when: a kernel is placed first because its registers are wider.
+Violated when: a kernel is placed first because its registers are wider, or the measurement does not say on which
+processor it was made.
 
 ### D4: A loop that has to be fast names its instructions
 
