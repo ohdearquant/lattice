@@ -443,6 +443,27 @@ mod native_tests {
         );
     }
 
+    #[tokio::test]
+    async fn native_batch_limit_precedes_loading() {
+        let (dir, service) = isolated_model();
+        let model = EmbeddingModel::BgeSmallEnV15;
+        let texts = vec!["x".to_owned(); DEFAULT_MAX_BATCH_SIZE + 1];
+
+        reset_validate_texts_calls();
+        assert!(matches!(
+            service.embed(&texts, model).await,
+            Err(EmbedError::InvalidInput(_))
+        ));
+        assert_eq!(validate_texts_calls(), 1);
+        let service = service
+            .without_saved_embeddings()
+            .expect("batch rejection started a model load");
+        reached_loader(
+            service.embed(&texts[..DEFAULT_MAX_BATCH_SIZE], model).await,
+            &dir,
+        );
+    }
+
     /// #1104: the published cap covers caller text, so text sitting exactly at
     /// the cap must clear validation on a role path even though the model's
     /// query instruction makes the prepared string longer than the cap.

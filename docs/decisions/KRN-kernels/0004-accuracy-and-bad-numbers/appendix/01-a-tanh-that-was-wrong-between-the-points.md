@@ -42,7 +42,8 @@ at most 0.00000042.
 
 The old forms for NEON and AVX2 were better than the plain one, by luck. The formula gives more than 1 from about 5 on,
 and these two cut their result at 1. Worked out from the formula, that leaves an error of at most 0.0001 near 5, and of
-0.00018 in the GELU at 3.79. So a model on a processor with one of these kernels never saw the 0.025.
+0.00018 in the GELU at 3.79. So the 0.025 could only come from the plain form. On a processor with one of these kernels
+that form still computed the few numbers at the end of a row that do not fill a register.
 
 The old tests looked at inputs up to 3, and at 5 and 10 alone. Nothing between 5 and 10 was ever tried, and that is
 where the error was largest.

@@ -239,10 +239,11 @@ service returns that initialization failure rather than silently starting a fres
 
 `ensure_loaded` is the explicit preload hook. It performs the same lazy initialization as the
 first embedding request without an encoding pass. For BERT-family variants, the loader delegates
-to the inference crate's pretrained-model path. Qwen variants require a local model directory:
-`LATTICE_QWEN_MODEL_DIR` takes precedence, otherwise the service looks below
-`$HOME/.lattice/models` using the variant's Qwen directory name. Missing Qwen files produce
-`EmbedError::ModelInitialization` with download guidance.
+to the inference crate's pretrained-model path. Qwen variants and EmbeddingGemma 2 require a local
+model directory: `LATTICE_QWEN_MODEL_DIR` or `LATTICE_EMBEDDINGGEMMA2_MODEL_DIR` takes precedence,
+otherwise the service looks for the model's name below `LATTICE_MODEL_CACHE`, or below
+`$HOME/.lattice/models` if that is not set. Missing files produce `EmbedError::ModelInitialization`
+with the command that downloads them.
 
 ### Architecture-specific encode paths
 
@@ -251,9 +252,9 @@ pooling configuration before sharing that model through an `Arc`; BGE uses CLS p
 and MiniLM use masked mean pooling.
 
 Qwen3-Embedding variants load as `QwenModel`, validate any requested output dimension, and set
-that dimension before use. The service calls BERT's `encode_batch` once for a BERT batch. Qwen
-instead calls `encode` for each item in order so Qwen's model-local cache participates. Both
-paths return embeddings in the validated input order.
+that dimension before use. The service hands a batch to the `encode_batch` of the model once, for
+BERT and for Qwen. Qwen's `encode_batch` asks the model's own cache first. Both return embeddings in
+the validated input order.
 
 The native `name` is currently the static string `"native-bert"` for all its supported local
 models, including Qwen. It is an implementation label, not a reliable model-family identifier;
@@ -438,16 +439,17 @@ SIMD-capable kernels and safetensors rather than an external runtime. The wrappe
 already satisfy the service's `Send + Sync` requirements, so the wrapper adds no manual unsafe
 thread-safety implementation.
 
-The first preload or embedding request checks the lock and otherwise schedules
-`OnceLock::get_or_init` on Tokio's blocking pool. The cloned lock remains owned by the blocking
-worker if the awaiting future is dropped, so cancellation cannot reset an in-progress load.
+The first preload or embedding request checks the lock and otherwise starts a thread that runs
+`OnceLock::get_or_init`. No async runtime is needed. The thread keeps its own clone of the lock if the
+awaiting future is dropped, so cancellation cannot reset an in-progress load.
 Concurrent callers share the same initializer; both a successful load and a loading failure are
 memoized for the service lifetime. `ensure_loaded` exercises that sequence without encoding text,
 which makes it suitable for an explicit download/load warm-up.
 
 The BERT path calls `encode_batch` once after selecting CLS pooling for BGE or masked mean pooling
-for E5 and MiniLM. The Qwen path calls `encode` once per text, in input order, so Qwen's
-model-local cache participates. The persistent Qwen cache described above is separate from this
+for E5 and MiniLM. The Qwen path calls its own `encode_batch` once, and texts in Qwen's model-local
+cache are not computed again. Encoding holds the thread that polls the future until the batch is
+done. The persistent Qwen cache described above is separate from this
 wrapper's LRU.
 
 ## CachedEmbeddingService cache-hit behavior

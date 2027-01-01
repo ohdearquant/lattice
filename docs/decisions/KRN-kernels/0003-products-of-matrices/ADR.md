@@ -137,8 +137,8 @@ no time. New code does not use it.
 Widening is exact. So a product with `F16` or `BF16` differs from the one with 32-bit weights of the same value only by
 the order of the sums.
 
-Violated when: a model keeps a 32-bit copy beside its short weights, a matrix with more than 1,024 rows of weights is
-widened as a whole for one product, or widening changes a value.
+Violated when: a model keeps a 32-bit copy beside its short weights, a weight matrix that has more than 1,024 rows, of
+any length, is widened as a whole for one product, or widening changes a value.
 
 ## Alternatives
 
