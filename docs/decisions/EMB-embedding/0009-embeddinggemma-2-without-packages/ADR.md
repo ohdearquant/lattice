@@ -123,12 +123,12 @@ A text of 12 pieces, its prefix and both marks included, from the text to the ve
 taken from a cache. The published prefix for a search and the two marks are 9 of these pieces, so this is a question of
 three short words. A usual question has 20 to 24 pieces, and its times stand beside these.
 
-| limit                                                   | where                                                           |
-| ------------------------------------------------------- | --------------------------------------------------------------- |
-| 2 ms in 95 of 100 calls                                 | Apple M5 Pro, with as many cores as help                        |
-| under 10 ms in 95 of 100 calls                          | Apple M5 Pro, one thread                                        |
-| 40 ms in 95 of 100 calls                                | a processor without a matrix unit, one thread                   |
-| a third of the memory of `lattice-embed` 0.24.0 at most | Apple M5 Pro, highest use of a fresh process with the same text |
+| limit                                           | where                                                                                                                                             |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2 ms in 95 of 100 calls                         | Apple M5 Pro, with as many cores as help                                                                                                          |
+| under 10 ms in 95 of 100 calls                  | Apple M5 Pro, one thread                                                                                                                          |
+| 40 ms in 95 of 100 calls                        | a processor without a matrix unit, one thread                                                                                                     |
+| a third of the memory of version 0.24.0 at most | Apple M5 Pro, highest use of a fresh process with the same text. For 0.24.0 that is `lattice-model-embeddinggemma2` without the service around it |
 
 One and the same build meets all four, with the vectors of D3. If one is missed, the number is written here, and the
 crate is not called finished.
@@ -178,8 +178,8 @@ Violated when: a text is encoded without a role, or a request to stop waits for 
 
 ### D9: Published with its license and after a comparison
 
-The crate is published when the comparison of D2 has run, and 2,048 texts have met the limit of D3: from one piece to
-2,048, in both roles, in English, Chinese and other languages, program code, and texts of rare characters.
+The crate is published when the comparison of D2 has run, and 2,048 texts have met the limit of D3: from a word of
+one piece to a text that reaches 2,048 with prefix and marks, in both roles, in English, Chinese and other languages, program code, and texts of rare characters.
 
 Its README names the license of the weights, Apache 2.0, and the Gemma Prohibited Use Policy, which the model card asks
 a deployment to follow. The crate holds no weights.
