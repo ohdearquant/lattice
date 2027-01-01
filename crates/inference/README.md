@@ -341,10 +341,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 129   | 8922  | 2580    | 953   | 103   | 433         | 1        |
-| `tests/`    | 124   | 42189 | 2639    | 2456  | 599   | 74          | 18       |
+| `tests/`    | 124   | 42240 | 2640    | 2460  | 600   | 74          | 18       |
 | `benches/`  | 29    | 11934 | 1472    | 1148  | 0     | 1           | 28       |
 | `examples/` | 44    | 12507 | 1358    | 1156  | 35    | 0           | 32       |
-| total       | 326   | 75552 | 8049    | 5713  | 737   | 508         | 79       |
+| total       | 326   | 75603 | 8050    | 5717  | 738   | 508         | 79       |
 
 Other tracked files (the README excluded):
 
@@ -427,7 +427,7 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `crates/inference/`:
 
 <details>
-<summary>77 ADRs</summary>
+<summary>76 ADRs</summary>
 
 - [ADR-001: Pure Rust Transformer Engine](../../docs/adr/ADR-001-pure-rust-transformer-engine.md)
 - [ADR-002: SIMD Dispatch Strategy](../../docs/adr/ADR-002-simd-dispatch.md)
@@ -439,7 +439,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 - [ADR-009: Model Architecture Support (BERT and Qwen3)](../../docs/adr/ADR-009-model-architectures.md)
 - [ADR-010: Attention Mechanisms](../../docs/adr/ADR-010-attention-mechanisms.md)
 - [ADR-013: lattice-embed as SIMD Foundation Layer](../../docs/adr/ADR-013-simd-foundation.md)
-- [ADR-017: NativeEmbeddingService Orchestration](../../docs/adr/ADR-017-native-embedding-service.md)
 - [ADR-031: LoRA Adapter Management](../../docs/adr/ADR-031-lora-adapter-management.md)
 - [ADR-040: Gated Attention (G1 SDPA-Output Gating)](../../docs/adr/ADR-040-gated-attention.md)
 - [ADR-041: Differential Attention](../../docs/adr/ADR-041-differential-attention.md)
@@ -517,37 +516,37 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 
 The newest Criterion point estimates `bench-update.yml` stored on the `perf-baselines` branch, from the `elementwise_cpu_bench` target. They come from GitHub-hosted runners and serve as trend data between commits, not as a performance claim; a claim needs a paired A/B (`make bench-compare`).
 
-- `aarch64-linux`: commit `72e07c8ab1bf`, recorded 2026-12-31T04:27:25+00:00
-- `x86_64-linux`: commit `72e07c8ab1bf`, recorded 2026-12-31T04:26:57+00:00
+- `aarch64-linux`: commit `9e62a7ab1967`, recorded 2027-01-01T01:10:14+00:00
+- `x86_64-linux`: commit `9e62a7ab1967`, recorded 2027-01-01T01:10:17+00:00
 
 <details>
 <summary>23 benchmarks</summary>
 
 | Benchmark                                          | `aarch64-linux` | `x86_64-linux` |
 | -------------------------------------------------- | --------------- | -------------- |
-| `add_bias_gelu/4096`                               | 6.37 µs         | 1.79 µs        |
-| `add_bias_gelu/896`                                | 1.40 µs         | 381.4 ns       |
-| `elementwise_mul/4096`                             | 378.3 ns        | 178.1 ns       |
-| `gelu/4096`                                        | 6.12 µs         | 1.59 µs        |
-| `gelu/896`                                         | 1.34 µs         | 346.7 ns       |
-| `l2_normalize/dispatched/1024`                     | 139.4 ns        | 61.7 ns        |
-| `l2_normalize/dispatched/384`                      | 62.0 ns         | 27.6 ns        |
-| `l2_normalize/dispatched/4096`                     | 522.6 ns        | 218.0 ns       |
-| `l2_normalize/ordered_f64_v1/1024`                 | 2.19 µs         | 974.1 ns       |
-| `l2_normalize/ordered_f64_v1/384`                  | 823.4 ns        | 368.6 ns       |
-| `l2_normalize/ordered_f64_v1/4096`                 | 8.72 µs         | 3.97 µs        |
-| `layer_norm/4096`                                  | 2.05 µs         | 642.8 ns       |
-| `layer_norm/896`                                   | 463.9 ns        | 143.7 ns       |
-| `residual_add_layer_norm/fused/hidden384_seq128`   | 27.56 µs        | 10.64 µs       |
-| `residual_add_layer_norm/fused/hidden768_seq128`   | 55.01 µs        | 19.61 µs       |
-| `residual_add_layer_norm/unfused/hidden384_seq128` | 68.02 µs        | 33.70 µs       |
-| `residual_add_layer_norm/unfused/hidden768_seq128` | 134.63 µs       | 64.57 µs       |
-| `rms_norm/4096`                                    | 573.9 ns        | 394.2 ns       |
-| `rms_norm/896`                                     | 136.7 ns        | 116.8 ns       |
-| `silu_inplace/4096`                                | 4.91 µs         | 5.86 µs        |
-| `silu_inplace/896`                                 | 1.08 µs         | 1.29 µs        |
-| `softmax_attention/128`                            | 19.44 µs        | 5.67 µs        |
-| `softmax_attention/512`                            | 307.28 µs       | 88.92 µs       |
+| `add_bias_gelu/4096`                               | 6.87 µs         | 1.76 µs        |
+| `add_bias_gelu/896`                                | 1.50 µs         | 376.7 ns       |
+| `elementwise_mul/4096`                             | 325.0 ns        | 181.2 ns       |
+| `gelu/4096`                                        | 6.53 µs         | 1.58 µs        |
+| `gelu/896`                                         | 1.43 µs         | 342.2 ns       |
+| `l2_normalize/dispatched/1024`                     | 125.9 ns        | 62.4 ns        |
+| `l2_normalize/dispatched/384`                      | 54.1 ns         | 28.6 ns        |
+| `l2_normalize/dispatched/4096`                     | 470.1 ns        | 222.3 ns       |
+| `l2_normalize/ordered_f64_v1/1024`                 | 984.5 ns        | 1.00 µs        |
+| `l2_normalize/ordered_f64_v1/384`                  | 368.9 ns        | 375.1 ns       |
+| `l2_normalize/ordered_f64_v1/4096`                 | 4.05 µs         | 4.07 µs        |
+| `layer_norm/4096`                                  | 2.20 µs         | 624.7 ns       |
+| `layer_norm/896`                                   | 488.3 ns        | 142.4 ns       |
+| `residual_add_layer_norm/fused/hidden384_seq128`   | 29.74 µs        | 10.82 µs       |
+| `residual_add_layer_norm/fused/hidden768_seq128`   | 57.83 µs        | 19.91 µs       |
+| `residual_add_layer_norm/unfused/hidden384_seq128` | 62.24 µs        | 33.50 µs       |
+| `residual_add_layer_norm/unfused/hidden768_seq128` | 122.54 µs       | 65.91 µs       |
+| `rms_norm/4096`                                    | 653.5 ns        | 398.4 ns       |
+| `rms_norm/896`                                     | 151.9 ns        | 120.1 ns       |
+| `silu_inplace/4096`                                | 5.24 µs         | 5.98 µs        |
+| `silu_inplace/896`                                 | 1.15 µs         | 1.32 µs        |
+| `softmax_attention/128`                            | 19.86 µs        | 5.81 µs        |
+| `softmax_attention/512`                            | 315.04 µs       | 89.64 µs       |
 
 </details>
 
