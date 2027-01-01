@@ -13,7 +13,7 @@ from statistics import median
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from embedding_cpu import host
-from embedding_cpu.build import digest
+from embedding_cpu.build import digest, release_error
 from embedding_cpu.records import Different, Incomplete, control, medians, outside_forward, paired, rotation, verdict
 from embedding_cpu.report import render
 from embedding_cpu.runner import GRAPHS, Runner, Unavailable, cases, save
@@ -401,11 +401,8 @@ def main(a):
         meta["build"] = json.loads(built.read_bytes())
     if a.release:
         source = meta.get("build", {})
-        if a.release == "0.23.0" and source.get("revision") != "12377675e2012b935b0f2e34b5ab2c3dca606c6a":
-            raise SystemExit("0.23.0 needs the tagged source revision")
-        if (source.get("version") != a.release
-                or not re.fullmatch("[0-9a-f]{40}", source.get("revision", ""))):
-            raise SystemExit("release needs a matching workspace version and full source revision")
+        if error := release_error(a.release, source):
+            raise SystemExit(error)
         for engine in ("encoder", "embed"):
             if engine in a.engines and source.get("binaries", {}).get(engine) != digest(getattr(a, engine)):
                 raise SystemExit(f"{engine} differs from the release build")

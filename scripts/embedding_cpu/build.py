@@ -2,13 +2,23 @@
 import argparse
 import hashlib
 import json
+import os
 import platform
 import shutil
+import stat
 import subprocess
 import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+# What a build reads from a source tree.
+INPUTS = {".cargo", "Cargo.lock", "Cargo.toml", "crates", "rust-toolchain.toml"}
+# For each release the commit of its tag and the tree_id of INPUTS in a checkout of that tag.
+RELEASES = {
+    "0.23.0": ("12377675e2012b935b0f2e34b5ab2c3dca606c6a", "012a016919a7e034438399e326cec454ec735ae6"),
+    "0.24.0": ("9e62a7ab1967b407770d8d730da7e700eb53e77b", "354906af828400f52a65e44dca67e9f61ce9381a"),
+}
 
 # Only the staging copy exposes the two private token boundaries.
 BERT = """
@@ -59,6 +69,48 @@ fn observed(bit: u8) {
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def tree_id(root, names=None):
+    """Git's tree id of the files on disk, or of the named entries of root. No Git is needed."""
+    def git_object(kind, body):
+        return hashlib.sha1(b"%s %d\0" % (kind, len(body)) + body).digest()
+
+    def tree(directory, names=None):
+        rows = []
+        for path in directory.iterdir():
+            if names is not None and path.name not in names:
+                continue
+            name, mode = os.fsencode(path.name), path.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                git_mode, oid = b"120000", git_object(b"blob", os.fsencode(os.readlink(path)))
+            elif stat.S_ISDIR(mode):
+                git_mode, oid = b"40000", tree(path)
+            else:
+                git_mode = b"100755" if mode & 0o100 else b"100644"
+                oid = git_object(b"blob", path.read_bytes())
+            # Git stores no empty directory and sorts a directory as if its name ended in a slash.
+            if oid is not None:
+                key = name + b"/" if git_mode == b"40000" else name
+                rows.append((key, git_mode + b" " + name + b"\0" + oid))
+        return git_object(b"tree", b"".join(row for _, row in sorted(rows))) if rows else None
+
+    oid = tree(root, names)
+    return oid.hex() if oid else None
+
+
+def release_error(version, build):
+    """Say why a build is not the release it is named for, or return None."""
+    if version not in RELEASES:
+        return f"{version} has no row in RELEASES of embedding_cpu/build.py"
+    commit, source = RELEASES[version]
+    if build.get("version") != version:
+        return f"{version} needs a build with that workspace version"
+    if build.get("revision") != commit:
+        return f"{version} needs the tagged source revision"
+    if build.get("source") != source:
+        return f"{version} needs a build from the files of its tag"
+    return None
 
 
 def replace_once(path, needle, replacement):
@@ -136,7 +188,8 @@ def main():
             clients["embed"].append("x86-gemm" if platform.machine() == "x86_64" else "aarch64-gemm")
     root = out / "workspace"
     stage(args.source.resolve(), root, clients, legacy)
-    build = {"revision": args.revision, "lock": digest(root / "Cargo.lock"),
+    build = {"revision": args.revision, "source": tree_id(args.source, INPUTS),
+             "lock": digest(root / "Cargo.lock"),
              "version": workspace["package"]["version"], "features": clients,
              "adapter": digest(Path(__file__)), "binaries": {}}
     for client, features in clients.items():

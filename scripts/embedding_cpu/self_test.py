@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+from .build import RELEASES, release_error, tree_id
 from .records import Different, Incomplete, covered, medians, outside_forward, paired, rotation, verdict
 from .runner import ONNX, OPTIMIZER, Runner, attention, environment, optimizer_record
 
@@ -75,6 +76,28 @@ def require(condition):
         raise AssertionError("synthetic result changed")
 
 
+def releases(root):
+    """A release row takes the files of its tag only, whatever revision the build was told."""
+    (root / "crates/a").mkdir(parents=True)
+    (root / "crates/empty").mkdir()
+    (root / "crates/a/lib.rs").write_text("fn main() {}\n")
+    (root / "crates/a.sh").write_text("true\n")
+    (root / "crates/a.sh").chmod(0o755)
+    (root / "crates/link").symlink_to("a/lib.rs")
+    (root / "notes.txt").write_text("not read by a build\n")
+    source = tree_id(root, {"crates"})
+    require(source == "d3ebe20329847f6e922ded1a32d72ff7a6326e68")
+    for version, (commit, tagged) in RELEASES.items():
+        build = dict(version=version, revision=commit, source=tagged)
+        require(release_error(version, build) is None)
+        for field, value in (("version", "0.0.1"), ("revision", "a" * 40), ("source", source)):
+            require(release_error(version, dict(build, **{field: value})))
+            require(release_error(version, {k: v for k, v in build.items() if k != field}))
+        require(release_error("0.0.1", dict(build, version="0.0.1")))
+    (root / "crates/a/lib.rs").write_text("fn main() { }\n")
+    require(tree_id(root, {"crates"}) != source)
+
+
 def run(experiment, thread_counts):
     arms = list(range(17))
     for i in range(0, 8, 2):
@@ -98,6 +121,7 @@ def run(experiment, thread_counts):
     require(outside_forward({0: [100]}, {0: [95]}) == [0.000005, 5.0, 0])
     require(outside_forward({0: [100]}, {0: [94]})[2] == 1)
     with tempfile.TemporaryDirectory() as tmp:
+        releases(Path(tmp) / "source")
         env = environment(Path(tmp), 1, "openvino")
         require(env["OPENVINO_TELEMETRY_OPTOUT"] == env["HF_HUB_OFFLINE"] == "1")
 

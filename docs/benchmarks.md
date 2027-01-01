@@ -222,10 +222,12 @@ For a copy control specify `--control-pairs`, `--primary ids:L512` and `--limits
 `control.json` and the wrapper exit status before using results.
 
 For a release measurement pass the exact 40-character source commit as `--revision`
-at build time and add `--release X.Y.Z` only to the run with frozen choices. Check
-that commit against the tag or release tree. The current kit can stage the 0.23.0
-sources as well. Use each checkout's own conversion example, the same snapshot,
-CPU allocation, query role, lengths, batches and thread sweep. Record the actual date
+at build time and add `--release X.Y.Z` only to the run with frozen choices. The build
+also records `source`, the Git tree id of the files it reads. A release row is refused
+unless version, commit and `source` match the release's entry in `RELEASES` of
+`build.py`. For a new release, build once from a clean checkout of its tag and add the
+tag's commit and that `source`. The current kit can stage the 0.23.0 sources as well.
+Use each checkout's own conversion example, the same snapshot, CPU allocation, query role, lengths, batches and thread sweep. Record the actual date
 of each run. The generated `table.md` uses normalized ID rows, one thread except
 for the best tested 512 setting, with milliseconds times configured threads in parentheses.
 A dagger marks over 5% outside the forward calls for Python clients. This diagnostic
