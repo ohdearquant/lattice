@@ -1,9 +1,3 @@
-> lattice lora is better
->
-> — the maintainer, choosing a dedicated crate over spreading LoRA across the existing ones
->
-> Scope accepted with that answer: the descriptor and its validation leave `lattice-fann`, the hook trait and CPU apply leave `lattice-compute`, the adapter format and PEFT loading come here; `lattice-tune` keeps its training and `lattice-serve` its HTTP and residency, and Metal apply moves with the engine.
-
 # ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts
 
 **Status**: Proposed
@@ -12,6 +6,10 @@
 **Depends on**: ADR-008, ADR-031, ADR-045, ADR-057, ADR-091, ADR-102, ADR-103
 
 ## Context
+
+LoRA gets one crate of its own. With that the descriptor and its validation leave `lattice-fann`, the hook trait and CPU
+apply leave `lattice-compute`, and the adapter format and PEFT loading come here. `lattice-tune` keeps its training and
+`lattice-serve` its HTTP and residency, and Metal apply moves with the engine.
 
 LoRA code lives in six places today:
 
