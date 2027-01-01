@@ -19,7 +19,7 @@ successor.
 - An experiment page answers the same questions each time: what was asked, what changed, on which machine,
   the numbers, the outcome, the cause if it was measured, what was not measured, and when it is worth
   trying again.
-- `index.md` and `index.json` list every record with its old number. They are generated, never edited.
+- [`moved.json`](moved.json) says for each old number which record it went into.
 
 ## Topics
 
