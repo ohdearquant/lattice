@@ -70,9 +70,34 @@ class LockFileRefreshTests(unittest.TestCase):
     def test_retry_acquire_refreshes_old_timestamps(self) -> None:
         self._check_refresh(contend_once=True)
 
-    def test_refresh_failure_refuses_and_closes_descriptor(self) -> None:
+    def test_refused_refresh_of_a_recent_file_still_acquires(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "measurement.lock"
+            path.touch()
+            recent = time.time() - 12 * 60 * 60
+            os.utime(path, (recent, recent))
+            with mock.patch.object(
+                bench_locks.os, "utime", side_effect=PermissionError("refresh denied")
+            ):
+                fd, _ = bench_locks.acquire(str(path), "temporary measurement")
+            try:
+                probe = os.open(path, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        bench_locks.fcntl.flock(
+                            probe, bench_locks.fcntl.LOCK_EX | bench_locks.fcntl.LOCK_NB
+                        )
+                finally:
+                    os.close(probe)
+            finally:
+                os.close(fd)
+
+    def test_refused_refresh_of_an_old_file_refuses_and_closes_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "measurement.lock"
+            path.touch()
+            old = time.time() - 2 * 24 * 60 * 60
+            os.utime(path, (old, old))
             real_open = os.open
             opened = []
 

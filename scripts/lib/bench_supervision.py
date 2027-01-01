@@ -50,6 +50,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 LOCKS = REPO / "scripts" / "lib" / "bench-locks.py"
 QUIET_PROBE = REPO / "scripts" / "lib" / "quiet-probe.py"
+# How old a lock file may be when the system refuses to refresh its times.
+UNREFRESHED_LIMIT_S = 24 * 60 * 60
 STATUS_ENV = "LATTICE_BENCH_LOCK_STATUS"
 FDS_ENV = "LATTICE_BENCH_LOCK_FDS"
 SUPERVISOR_FD_ENV = "LATTICE_BENCH_SUPERVISOR_FD"
@@ -122,6 +124,18 @@ def _sample_path_identities(
         raise SupervisionError("canonical benchmark locks must use distinct inodes")
 
 
+def _refresh(fd: int) -> None:
+    """Keep a lock file recent. A refusal is accepted while the file is younger than a day.
+
+    The reason is in bench-locks.py, which has the same rule.
+    """
+    try:
+        os.utime(fd, None)
+    except PermissionError:
+        if time.time() - os.fstat(fd).st_mtime > UNREFRESHED_LIMIT_S:
+            raise
+
+
 def _verify_inherited_fds(paths: tuple[Path, Path]) -> tuple[int, int]:
     raw = os.environ[FDS_ENV]
     try:
@@ -135,7 +149,7 @@ def _verify_inherited_fds(paths: tuple[Path, Path]) -> tuple[int, int]:
     for fd, path in zip(fds, paths, strict=True):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.utime(fd, None)
+            _refresh(fd)
             os.set_inheritable(fd, False)
         except OSError as exc:
             raise SupervisionError(

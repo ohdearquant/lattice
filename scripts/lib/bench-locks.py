@@ -70,6 +70,9 @@ import time
 BENCH_WINDOW = "/tmp/lion-bench-window.lock"
 GPU_LOCK = "/tmp/lion-metal-gpu-test.lock"
 
+# How old a lock file may be when the system refuses to refresh its times.
+UNREFRESHED_LIMIT_S = 24 * 60 * 60
+
 # Matches the fleet bench-window helper (1800s) and the in-repo GPU test lock
 # (30 minutes). A bench that has waited half an hour is not queued behind a
 # peer, it is behind something wedged, and the operator needs to be told rather
@@ -176,6 +179,22 @@ def _describe_contention(path: str) -> str:
     return "; ".join(parts)
 
 
+def _refresh(fd: int) -> None:
+    """Keep the lock file recent, so that a cleaner of old files leaves it alone.
+
+    Another user's file can be locked here, but the system may refuse to set its
+    times. Runs of its owner keep it recent, so a refusal is accepted while the
+    file is younger than a day. macOS removes a file from /tmp after three days
+    without use, and a run that lost its lock file would exclude nobody. An older
+    file is therefore refused. bench_supervision.py has the same rule.
+    """
+    try:
+        os.utime(fd, None)
+    except PermissionError:
+        if time.time() - os.fstat(fd).st_mtime > UNREFRESHED_LIMIT_S:
+            raise
+
+
 def acquire(path: str, name: str) -> tuple[int, str]:
     """Take an exclusive flock on `path`, waiting up to TIMEOUT_S.
 
@@ -187,7 +206,7 @@ def acquire(path: str, name: str) -> tuple[int, str]:
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
     try:
         # Keep the open inode recent while waiting for the existing lock holder.
-        os.utime(fd, None)
+        _refresh(fd)
     except OSError:
         os.close(fd)
         raise
