@@ -128,8 +128,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 6     | 2252 | 204     | 150   | 28    | 17          | 0        |
-| total  | 6     | 2252 | 204     | 150   | 28    | 17          | 0        |
+| `src/` | 6     | 2255 | 204     | 151   | 28    | 17          | 0        |
+| total  | 6     | 2255 | 204     | 151   | 28    | 17          | 0        |
 
 Other tracked files (the README excluded):
 
