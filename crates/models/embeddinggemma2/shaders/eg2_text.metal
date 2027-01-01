@@ -302,43 +302,55 @@ kernel void scores(device const float *packed [[buffer(0)]],
         out[(h * b.rows + r + i) * b.count + pos.x] = acc[i];
 }
 
-// One thread turns the scores of one query head into weights. Layers of 256 wide heads see 512
+// Lanes 0 to 3 add every fourth weight from the first visible key, across groups of 32.
+// Add the last one to three weights only after combining these four sums.
+inline float add_weights(float sum, float w, uint lane, uint count) {
+    for (uint i = 0; i + 4 <= count; i += 4)
+        sum += simd_shuffle(w, ushort(i + (lane & 3u)));
+    return sum;
+}
+
+inline float weight_scale(float sum, float w, uint count) {
+    sum += simd_shuffle_xor(sum, ushort(1));
+    sum += simd_shuffle_xor(sum, ushort(2));
+    float total = simd_broadcast_first(sum);
+    for (uint i = count & ~3u; i < count; ++i) total += simd_shuffle(w, ushort(i));
+    return inverse(total);
+}
+
+// One SIMD group turns one query head into weights. Layers of 256 wide heads see 512
 // tokens on each side. Only the keys in sight enter the softmax, whose total the CPU adds in four
 // lanes and then the tail. The other keys of the block get the weight zero.
 kernel void weigh(device float *scores [[buffer(0)]],
                   constant Block &b [[buffer(1)]],
-                  uint i [[thread_position_in_grid]]) {
-    if (i >= 4 * b.rows) return;
+                  uint i [[threadgroup_position_in_grid]],
+                  uint lane [[thread_index_in_threadgroup]]) {
     device float *s = scores + i * b.count;
     uint r = b.from + i % b.rows, begin = 0, end = b.count;
     if (b.d == 256) {
         begin = r > b.first + 512 ? r - b.first - 512 : 0;
         end = min(end, r + 513 - b.first);
     }
-    float peak = s[begin];
+    float peak = -INFINITY;
     bool valid = true;
-    for (uint k = begin; k < end; ++k) {
+    for (uint k = begin + lane; k < end; k += 32) {
         valid = valid && isfinite(s[k]);
         peak = max(peak, s[k]);
     }
-    if (!valid) peak = invalid_number();
-    float4 sums(0.0f);
-    uint k = begin;
-    for (; k + 4 <= end; k += 4) {
-        float4 w(exp_weight(s[k] - peak), exp_weight(s[k + 1] - peak),
-                 exp_weight(s[k + 2] - peak), exp_weight(s[k + 3] - peak));
-        sums += w;
-        for (uint j = 0; j < 4; ++j) s[k + j] = w[j];
+    peak = simd_max(peak);
+    if (!simd_all(valid)) peak = invalid_number();
+
+    float sum = 0.0f, w = 0.0f;
+    for (uint base = begin; base < end; base += 32) {
+        uint k = base + lane;
+        w = k < end ? exp_weight(s[k] - peak) : 0.0f;
+        if (k < end) s[k] = w;
+        sum = add_weights(sum, w, lane, min(end - base, 32u));
     }
-    float total = (sums.x + sums.y) + (sums.z + sums.w);
-    for (; k < end; ++k) {
-        s[k] = exp_weight(s[k] - peak);
-        total += s[k];
-    }
-    float scale = inverse(total);
-    for (k = 0; k < begin; ++k) s[k] = 0.0f;
-    for (; k < end; ++k) s[k] *= scale;
-    for (; k < b.count; ++k) s[k] = 0.0f;
+    float scale = weight_scale(sum, w, (end - begin) % 32);
+    for (uint k = lane; k < begin; k += 32) s[k] = 0.0f;
+    for (uint k = begin + lane; k < end; k += 32) s[k] *= scale;
+    for (uint k = end + lane; k < b.count; k += 32) s[k] = 0.0f;
 }
 
 // Replaces the query heads by the weighted sums of the values. Thread x owns one column of a head
@@ -365,15 +377,7 @@ inline float short_weight(float score, uint lane, uint rows) {
     bool valid = simd_all(lane >= rows || isfinite(score));
     float peak = simd_max(score);
     float w = lane < rows ? exp_weight(valid ? score - peak : invalid_number()) : 0.0f;
-    uint full = rows & ~3u;
-    float s = 0.0f;
-    for (uint i = 0; i < full; i += 4)
-        s += simd_shuffle(w, ushort(i + (lane & 3u)));
-    s += simd_shuffle_xor(s, ushort(1));
-    s += simd_shuffle_xor(s, ushort(2));
-    float total = simd_broadcast_first(s);
-    for (uint i = full; i < rows; ++i) total += simd_shuffle(w, ushort(i));
-    return w * inverse(total);
+    return w * weight_scale(add_weights(0.0f, w, lane, rows), w, rows);
 }
 
 #define EG2_READ(i) if (i < rows) values[i] = v[i * step + j];
