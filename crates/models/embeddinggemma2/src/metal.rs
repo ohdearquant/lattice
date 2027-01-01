@@ -1,10 +1,8 @@
 //! EmbeddingGemma 2 text encoder, f32 forward pass on Metal.
 //!
 //! An explicit backend: it requires macOS and the `metal-gpu` feature, and the CPU path in
-//! [`crate::model`] stays the default. Weights are f32 (the checkpoint is bf16 on disk and is
-//! widened when the model loads): the large matrices are wrapped in place from the model's
-//! page-aligned host storage, so the CPU and GPU paths share one resident copy, and the norm
-//! vectors are uploaded. Activations are f32 throughout; f16 activations overflow on this model.
+//! [`crate::model`] stays the default. Weights are f32: the checkpoint is bf16 on disk and is
+//! widened when the state is built, which then holds the one f32 copy. Activations are f32 throughout; f16 activations overflow on this model.
 //!
 //! Build a state with [`MetalEmbeddingGemma2State::new`] from a loaded
 //! [`EmbeddingGemma2Model`](crate::model::EmbeddingGemma2Model) and run it with
@@ -12,6 +10,8 @@
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod state;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod weights;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub use state::MetalEmbeddingGemma2State;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]

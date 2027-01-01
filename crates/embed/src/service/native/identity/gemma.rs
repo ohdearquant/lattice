@@ -95,8 +95,8 @@ pub(super) fn gemma_descriptor(
     }
     Ok(Some(EmbeddingSpaceDescriptor {
         mode,
-        output_revision: "embeddinggemma2-native-text-v1".into(),
-        producer_family: "embeddinggemma2-native-text-v1".into(),
+        output_revision: "embeddinggemma2-native-text-v2".into(),
+        producer_family: "embeddinggemma2-native-text-v2".into(),
         artifacts,
         policy,
     }))

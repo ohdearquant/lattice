@@ -1,9 +1,9 @@
-//! Whole-model parity of the Metal f32 path with the CPU path on synthetic checkpoints.
+//! Whole-model parity of the Metal f32 path with the f64 reference on synthetic checkpoints.
 //!
 //! Two checkpoints cover both layer kinds: the tiny one (heads of width 4 and 8) and a wide one
 //! whose sliding layers use the released model's head width of 256 and whose full layers use 512.
-//! Both CPU and GPU run f32 on the same weights, so the two paths differ only in summation order
-//! and in the libm versus Metal implementations of `exp`, `tanh` and `rsqrt`.
+//! Both run on the same weights, so they differ only in the rounding of f32 and in the Metal
+//! implementations of `exp`, `tanh` and `rsqrt`.
 
 use super::*;
 use crate::metal::MetalEmbeddingGemma2State;
@@ -59,8 +59,8 @@ fn skip_without_device() -> bool {
     true
 }
 
-/// The bound on the largest per-element difference between the two f32 paths: 1e-4 of the larger
-/// of 1 and the largest CPU value. Summation order and libm-versus-Metal transcendental rounding
+/// The bound on the largest per-element difference between the two paths: 1e-4 of the larger
+/// of 1 and the largest CPU value. Rounding and the Metal transcendental functions
 /// give differences near 1e-5 relative; the bound leaves headroom for the 24-layer-style
 /// accumulation without hiding a wrong kernel, whose error is of the order of the values.
 fn bound(cpu: &[f32]) -> f32 {
@@ -196,11 +196,18 @@ fn metal_refuses_a_foreign_state_and_invalid_inputs() {
         ));
     }
     // A non-finite weight is refused when the state is built, before any device access.
-    let mut corrupt = wide_fixture(29);
-    std::sync::Arc::get_mut(&mut corrupt.model.weights.layers[1].gate_proj)
-        .expect("no state shares the weight yet")[3] = f32::NAN;
+    let mut corrupt = synth_tensors(&fx.cfg, PREFIX, 29);
+    for (name, _, values) in &mut corrupt {
+        if name.ends_with("layers.1.mlp.gate_proj.weight") {
+            values[3] = f32::NAN;
+        }
+    }
+    let corrupt = fixture_from(fx.cfg.clone(), corrupt);
     let refused = MetalEmbeddingGemma2State::new(&corrupt.model);
-    assert!(matches!(refused, Err(InferenceError::InvalidInput(_))));
+    assert!(matches!(
+        refused,
+        Err(InferenceError::InvalidSafetensors(message)) if message.contains("gate_proj")
+    ));
     // A refused call leaves the state usable.
     let cpu = fx.model.token_states(&ids).expect("cpu forward");
     let metal = fx
@@ -304,7 +311,7 @@ fn shared_tensors(cfg: &EmbeddingGemma2Config) -> usize {
 }
 
 #[test]
-fn a_state_keeps_the_shared_pages_after_its_model_and_releases_them_after_its_buffers() {
+fn a_state_outlives_its_model_and_releases_its_buffers_before_their_pages() {
     let _gpu = gpu_test_lock();
     if skip_without_device() {
         return;
@@ -318,14 +325,11 @@ fn a_state_keeps_the_shared_pages_after_its_model_and_releases_them_after_its_bu
         .expect("metal forward");
     drop_log::take();
     drop(fx);
-    assert!(
-        drop_log::take().is_empty(),
-        "the model released pages its state still wraps"
-    );
     let after = state
         .forward(&embeddings, IDS.len())
         .expect("metal forward after the model is gone");
     assert_eq!(after, before);
+    assert!(drop_log::take().is_empty());
     drop(state);
     let events = drop_log::take();
     assert_eq!(
@@ -338,20 +342,4 @@ fn a_state_keeps_the_shared_pages_after_its_model_and_releases_them_after_its_bu
         events[1..].iter().all(|&e| e == drop_log::WEIGHT_STORAGE),
         "{events:?}"
     );
-}
-
-#[test]
-fn a_model_dropped_after_its_state_releases_the_shared_pages() {
-    let _gpu = gpu_test_lock();
-    if skip_without_device() {
-        return;
-    }
-    let fx = fixture();
-    let shared = shared_tensors(&fx.cfg);
-    let state = MetalEmbeddingGemma2State::new(&fx.model).expect("state builds");
-    drop_log::take();
-    drop(state);
-    assert_eq!(drop_log::take(), vec![drop_log::METAL_BUFFERS]);
-    drop(fx);
-    assert_eq!(drop_log::take(), vec![drop_log::WEIGHT_STORAGE; shared]);
 }

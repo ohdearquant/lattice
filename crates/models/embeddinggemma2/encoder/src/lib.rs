@@ -9,6 +9,8 @@
 
 mod file;
 mod layers;
+mod rows;
+mod tensors;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -22,6 +24,7 @@ pub use lattice_encoder::{
 };
 pub use layers::team::{Extra, Workers, extra_workspace};
 use layers::{Tower, W, Workspace};
+pub use rows::TextLayers;
 use tokenizer::Tables;
 
 /// A verified file and its vector space. A call runs on its caller's thread.
@@ -114,7 +117,7 @@ impl Model for Text {
 
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error> {
         let scaled = scaled_rows(&self.words, ids)?;
-        model_result(self.tower.sum(&scaled, &mut Workspace::default(), stop))
+        model_result(self.tower.sum(&scaled, W, &mut Workspace::default(), stop))
     }
 }
 
@@ -135,7 +138,9 @@ impl lattice_encoder::Parallel for Text {
     }
 }
 
-fn model_result(value: Result<Vec<f32>, layers::Error>) -> Result<Option<Vec<f32>>, Error> {
+pub(crate) fn model_result(
+    value: Result<Vec<f32>, layers::Error>,
+) -> Result<Option<Vec<f32>>, Error> {
     match value {
         Ok(sum) => Ok(Some(sum)),
         Err(layers::Error::Stopped) => Ok(None),

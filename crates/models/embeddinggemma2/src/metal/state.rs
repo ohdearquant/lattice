@@ -1,15 +1,16 @@
 //! Persistent f32 EmbeddingGemma 2 forward on Metal.
 //!
-//! The command stream mirrors `EmbeddingGemma2Model::run_layer` step for step, so the CPU path is
-//! the oracle for every kernel here.
+//! The command stream does what one layer of `lattice-encoder-embeddinggemma2` does, step for step.
 
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState, Device,
     MTLCommandBufferStatus, MTLGPUFamily, MTLSize,
 };
 
+use super::weights::{LayerWeights, Weights, load_weights};
+use crate::checkpoint::Checkpoint;
 use crate::config::{EmbeddingGemma2Config, EmbeddingGemma2LayerKind};
-use crate::model::{EmbeddingGemma2Model, LayerWeights, Weights};
+use crate::model::EmbeddingGemma2Model;
 use crate::storage::WeightStorage;
 #[cfg(test)]
 use crate::storage::drop_log;
@@ -19,7 +20,6 @@ use lattice_metal_runtime::{
     self as metal_runtime, BufferPolicy, ELEMENT_THREADS, UploadCopy, ZeroLengthPolicy, bind,
     element_dispatch, scalar,
 };
-use lattice_weights::half_bits::bf16_bits_to_f32;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -236,50 +236,6 @@ fn validate_weights(cfg: &EmbeddingGemma2Config, w: &Weights) -> Result<(), Infe
     Ok(())
 }
 
-/// A sampled hash of the configuration and weights. It tells a state apart from a state built
-/// from another model; it is not a content hash of every tensor.
-fn fingerprint(cfg: &EmbeddingGemma2Config, w: &Weights) -> u64 {
-    fn mix(hash: &mut u64, value: u64) {
-        *hash ^= value;
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    fn sample(hash: &mut u64, values: &[f32]) {
-        mix(hash, values.len() as u64);
-        let step = (values.len() / 256).max(1);
-        for value in values.iter().step_by(step) {
-            mix(hash, u64::from(value.to_bits()));
-        }
-    }
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for value in [
-        cfg.vocab_size,
-        cfg.hidden_size,
-        cfg.intermediate_size,
-        cfg.num_hidden_layers,
-        cfg.num_attention_heads,
-        cfg.hidden_size_per_layer_input,
-        cfg.embedding_dim,
-        cfg.sliding_window,
-    ] {
-        mix(&mut hash, value as u64);
-    }
-    mix(&mut hash, w.embed_tokens.len() as u64);
-    let step = (w.embed_tokens.len() / 256).max(1);
-    for &bits in w.embed_tokens.iter().step_by(step) {
-        mix(&mut hash, u64::from(bf16_bits_to_f32(bits).to_bits()));
-    }
-    sample(&mut hash, &w.per_layer_model_projection);
-    sample(&mut hash, &w.norm);
-    sample(&mut hash, &w.embedding_projection);
-    for layer in &w.layers {
-        sample(&mut hash, &layer.q_proj);
-        sample(&mut hash, &layer.down_proj);
-        sample(&mut hash, &layer.per_layer_projection);
-        mix(&mut hash, u64::from(layer.layer_scalar.to_bits()));
-    }
-    hash
-}
-
 // ---------------------------------------------------------------------------
 // Device context and buffers
 // ---------------------------------------------------------------------------
@@ -435,16 +391,16 @@ fn upload(device: &Device, values: &[f32], label: &str) -> Result<Buffer, Infere
     )
 }
 
-/// Wrap the host pages of `storage` in a shared buffer without copying them, and push a clone of
-/// `storage` onto `keep`, which the caller holds for as long as it holds the buffer.
+/// Wrap the host pages of `storage` in a shared buffer without copying them, and push `storage`
+/// onto `keep`, which the caller holds for as long as it holds the buffer.
 fn wrap(
     device: &Device,
-    storage: &Arc<WeightStorage>,
+    storage: WeightStorage,
     label: &str,
-    keep: &mut Vec<Arc<WeightStorage>>,
+    keep: &mut Vec<WeightStorage>,
 ) -> Result<Buffer, InferenceError> {
     let ptr = storage.as_ptr();
-    // SAFETY: the pages stay valid while the buffer lives: on success `keep` holds a clone of
+    // SAFETY: the pages stay valid and in place while the buffer lives: on success `keep` owns
     // `storage`, and the state declares that list after every weight buffer, so the pages are
     // released after the buffers; every command buffer is waited for before a state call
     // returns. The storage is never written after load, and the GPU only reads it.
@@ -455,7 +411,7 @@ fn wrap(
     if buffer.contents().cast::<f32>().cast_const() != ptr {
         return Err(runtime(format!("Metal did not wrap {label} in place")));
     }
-    keep.push(Arc::clone(storage));
+    keep.push(storage);
     Ok(buffer)
 }
 
@@ -954,11 +910,11 @@ impl GpuLayer {
     fn new(
         device: &Device,
         l: usize,
-        w: &LayerWeights,
-        keep: &mut Vec<Arc<WeightStorage>>,
+        w: LayerWeights,
+        keep: &mut Vec<WeightStorage>,
     ) -> Result<Self, InferenceError> {
         let up = |values: &[f32], name: &str| upload(device, values, &format!("eg2.l{l}.{name}"));
-        let mut share = |storage: &Arc<WeightStorage>, name: &str| {
+        let mut share = |storage: WeightStorage, name: &str| {
             wrap(device, storage, &format!("eg2.l{l}.{name}"), keep)
         };
         Ok(Self {
@@ -966,17 +922,17 @@ impl GpuLayer {
             post_attention_norm: up(&w.post_attention_layernorm, "post_attention_norm")?,
             pre_feedforward_norm: up(&w.pre_feedforward_layernorm, "pre_feedforward_norm")?,
             post_feedforward_norm: up(&w.post_feedforward_layernorm, "post_feedforward_norm")?,
-            q: share(&w.q_proj, "q_proj")?,
-            k: share(&w.k_proj, "k_proj")?,
-            v: share(&w.v_proj, "v_proj")?,
-            o: share(&w.o_proj, "o_proj")?,
+            q: share(w.q_proj, "q_proj")?,
+            k: share(w.k_proj, "k_proj")?,
+            v: share(w.v_proj, "v_proj")?,
+            o: share(w.o_proj, "o_proj")?,
             q_norm: up(&w.q_norm, "q_norm")?,
             k_norm: up(&w.k_norm, "k_norm")?,
-            gate: share(&w.gate_proj, "gate_proj")?,
-            up: share(&w.up_proj, "up_proj")?,
-            down: share(&w.down_proj, "down_proj")?,
-            ple_gate: share(&w.per_layer_input_gate, "ple_gate")?,
-            ple_projection: share(&w.per_layer_projection, "ple_projection")?,
+            gate: share(w.gate_proj, "gate_proj")?,
+            up: share(w.up_proj, "up_proj")?,
+            down: share(w.down_proj, "down_proj")?,
+            ple_gate: share(w.per_layer_input_gate, "ple_gate")?,
+            ple_projection: share(w.per_layer_projection, "ple_projection")?,
             post_ple_norm: up(&w.post_per_layer_input_norm, "post_ple_norm")?,
             layer_scalar: w.layer_scalar,
         })
@@ -1108,31 +1064,33 @@ pub struct MetalEmbeddingGemma2State {
     pipelines: Pipelines,
     weights: GpuWeights,
     cfg: EmbeddingGemma2Config,
-    fingerprint: u64,
+    /// The file of the model this state was built from.
+    checkpoint: Arc<Checkpoint>,
     scratch: Option<Scratch>,
     vision: Option<vision::MetalEmbeddingGemma2VisionState>,
-    /// The model's host storage that the weight buffers wrap. Declared after `weights`, so the
-    /// pages are released only after every buffer over them, whichever of the state and the
-    /// model is dropped first.
-    _shared: Vec<Arc<WeightStorage>>,
+    /// The host pages that the weight buffers wrap. Declared after `weights`, so they are released
+    /// only after every buffer over them.
+    _shared: Vec<WeightStorage>,
 }
 
 impl MetalEmbeddingGemma2State {
     /// Build the GPU state for a loaded model's text tower.
     ///
-    /// The large matrices are wrapped in place from the model's host storage, which the state
-    /// keeps alive, so they are resident once for the CPU and the GPU paths; the norm vectors are
-    /// uploaded as f32.
+    /// The weights are read again from the model's checkpoint file and widened to f32. The pages of
+    /// the large matrices are wrapped in place and belong to the state; the norm vectors are
+    /// uploaded.
     ///
     /// # Errors
-    /// Returns an error for unsupported geometry (a head width that is not a multiple of 4),
-    /// tensor shapes or non-finite weights, unavailable Metal, or shader and pipeline creation
+    /// Returns an error for a checkpoint that was written to after the model was loaded,
+    /// unsupported geometry (a head width that is not a multiple of 4), tensor shapes or non-finite weights, unavailable Metal, or shader and pipeline creation
     /// failures. Validation precedes device access.
     pub fn new(model: &EmbeddingGemma2Model) -> Result<Self, InferenceError> {
         let cfg = model.config();
-        let host = model.weights();
         validate_config(cfg)?;
-        validate_weights(cfg, host)?;
+        let checkpoint = model.checkpoint();
+        let host = load_weights(&mut checkpoint.parse()?, cfg)?;
+        checkpoint.unchanged()?;
+        validate_weights(cfg, &host)?;
         let ctx = Context::new()?;
         let pipelines = Pipelines::new(&ctx.device, &distinct_head_dims(cfg))?;
         let mut layers = Vec::new();
@@ -1140,14 +1098,14 @@ impl MetalEmbeddingGemma2State {
             .try_reserve_exact(cfg.num_hidden_layers)
             .map_err(|error| runtime(format!("layer buffer allocation failed: {error}")))?;
         let mut shared = Vec::new();
-        for (l, layer) in host.layers.iter().enumerate() {
+        for (l, layer) in host.layers.into_iter().enumerate() {
             layers.push(GpuLayer::new(&ctx.device, l, layer, &mut shared)?);
         }
         let weights = GpuWeights {
             layers,
             per_layer_model_projection: wrap(
                 &ctx.device,
-                &host.per_layer_model_projection,
+                host.per_layer_model_projection,
                 "eg2.per_layer_model_projection",
                 &mut shared,
             )?,
@@ -1159,7 +1117,7 @@ impl MetalEmbeddingGemma2State {
             norm: upload(&ctx.device, &host.norm, "eg2.norm")?,
             embedding_projection: wrap(
                 &ctx.device,
-                &host.embedding_projection,
+                host.embedding_projection,
                 "eg2.embedding_projection",
                 &mut shared,
             )?,
@@ -1171,7 +1129,7 @@ impl MetalEmbeddingGemma2State {
             pipelines,
             weights,
             cfg: cfg.clone(),
-            fingerprint: fingerprint(cfg, host),
+            checkpoint: Arc::clone(checkpoint),
             scratch: None,
             vision: None,
             _shared: shared,
@@ -1244,9 +1202,7 @@ impl MetalEmbeddingGemma2State {
 
     /// Rejects a model other than the one this state was built from.
     pub(crate) fn check_model(&self, model: &EmbeddingGemma2Model) -> Result<(), InferenceError> {
-        if model.config() != &self.cfg
-            || fingerprint(model.config(), model.weights()) != self.fingerprint
-        {
+        if !Arc::ptr_eq(model.checkpoint(), &self.checkpoint) {
             return Err(invalid(
                 "this state was built from a different model; build one per model",
             ));
@@ -1359,8 +1315,7 @@ impl MetalEmbeddingGemma2State {
         Ok(())
     }
 
-    /// One encoder layer applied in place to `sc.hidden`, step for step as
-    /// `EmbeddingGemma2Model::run_layer_segments`. `segments` holds the first row and the row
+    /// One encoder layer applied in place to `sc.hidden`. `segments` holds the first row and the row
     /// count of each packed sequence; RoPE and attention run on each one's rows alone.
     fn encode_layer(
         &self,

@@ -74,15 +74,17 @@ fn gate_bounds() {
 
 #[test]
 fn positions_match_the_model_angle() {
-    let angles = Positions::new();
+    const ROWS: usize = 8192;
+    let angles = Positions::new(ROWS);
+    assert_eq!(angles.rows(), ROWS);
     for (table, d, theta) in [
         (&angles.sliding, 256, 1e4_f64),
         (&angles.full, 512, 1e6_f64),
     ] {
-        assert_eq!(table.len(), MAX_TOKENS * d);
+        assert_eq!(table.len(), ROWS * d);
         for i in 0..d / 2 {
             let f = (1. / theta.powf(2. * i as f64 / d as f64)) as f32;
-            for t in 0..MAX_TOKENS {
+            for t in 0..ROWS {
                 let (s, c) = f64::from(t as f32 * f).sin_cos();
                 assert!((f64::from(table[t * d + i]) - c).abs() <= 6e-8);
                 assert!((f64::from(table[t * d + i + d / 2]) - s).abs() <= 6e-8);
@@ -244,7 +246,7 @@ fn local_and_global_edges() {
 }
 
 #[test]
-fn refuses_lengths_and_invalid_shapes_and_checks_stop() {
+fn refuses_invalid_shapes_and_checks_stop() {
     assert!(matches!(Tower::new(Vec::new(), &[]), Err(Error::Shape)));
     let tiny = Tower {
         matrices: Vec::new(),
@@ -255,23 +257,19 @@ fn refuses_lengths_and_invalid_shapes_and_checks_stop() {
         },
     };
     let mut work = Workspace::default();
-    for count in [0, 1, MAX_TOKENS + 1] {
+    for rows in [&[][..], &[0.; 3], &[0.; W + 1]] {
         assert_eq!(
-            tiny.sum(&vec![0.; count * W], &mut work, &mut || false),
-            Err(Error::Length(count))
+            tiny.sum(rows, W, &mut work, &mut || false),
+            Err(Error::Shape)
         );
     }
     assert_eq!(
-        tiny.sum(&[0.; 3], &mut work, &mut || false),
-        Err(Error::Shape)
-    );
-    assert_eq!(
-        tiny.sum(&[f32::NAN; 2 * W], &mut work, &mut || false),
+        tiny.sum(&[f32::NAN; 2 * W], W, &mut work, &mut || false),
         Err(Error::Number)
     );
     let mut polls = 0;
     assert_eq!(
-        tiny.sum(&[0.; 2 * W], &mut work, &mut || {
+        tiny.sum(&[0.; 2 * W], W, &mut work, &mut || {
             polls += 1;
             true
         }),
@@ -281,10 +279,38 @@ fn refuses_lengths_and_invalid_shapes_and_checks_stop() {
 }
 
 #[test]
+fn every_width_adds_up_the_same_output_rows() {
+    // Small values of both signs and of several exponents.
+    let weight = |i: usize| {
+        let mixed = i.wrapping_mul(0x9e37_79b9) >> 7;
+        (mixed & 0x8000) as u16 | (0x3c00 + (mixed & 0x01ff) as u16)
+    };
+    let tower = Tower::new((0..MATRICES).map(weight).collect(), &[0x3f80; GAINS]).unwrap();
+    let rows: Vec<f32> = (0..5 * W)
+        .map(|i| ((i * 37) % 101) as f32 / 50. - 1.)
+        .collect();
+    let mut work = Workspace::default();
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let narrow = tower.sum(&rows, W, &mut work, &mut || false).unwrap();
+    let wide = tower.sum(&rows, OUT, &mut work, &mut || false).unwrap();
+    let states = tower.states(&rows, &mut work, &mut || false).unwrap();
+    assert_eq!(states.len(), 5 * OUT);
+    assert_ne!(states[..OUT], states[OUT..2 * OUT]);
+    let mut added = vec![0.; OUT];
+    for row in states.chunks_exact(OUT) {
+        for (sum, value) in added.iter_mut().zip(row) {
+            *sum += value;
+        }
+    }
+    assert_eq!(bits(&narrow), bits(&wide[..W]));
+    assert_eq!(bits(&wide), bits(&added));
+}
+
+#[test]
 fn scratch_covers_every_phase_without_retaining_separate_maxima() {
     for matrix in [false, true] {
         let mut previous = 0;
-        for m in 2..=MAX_TOKENS {
+        for m in 1..=8192 {
             let n = m * W;
             let p = m.next_multiple_of(PANEL);
             let s = slots(m, matrix);
@@ -390,7 +416,7 @@ pub(super) mod probes {
         let input = vec![1.; 12 * W];
         COUNTS.set([0; 4]);
         let plain = tower
-            .sum(&input, &mut Workspace::default(), &mut || false)
+            .sum(&input, W, &mut Workspace::default(), &mut || false)
             .unwrap();
         assert_eq!(COUNTS.get(), [1, 241, 241, 241]);
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();

@@ -1,7 +1,7 @@
 //! The caller publishes one turned input and independent groups of output columns.
 //! A claim covers every term of a sum, so a late worker cannot change the rounding.
 use super::{
-    Encode, Error, F, GROUP, MAX_TOKENS, PANEL, Panel, Sme2, Tower, Workspace, chunk, valid_rows,
+    Encode, Error, F, GROUP, MAX_TOKENS, PANEL, Panel, Sme2, Tower, W, Workspace, chunk, valid_rows,
 };
 use lattice_encoder::kernels::Rows;
 use lattice_encoder::lanes::{Lanes, dispatch};
@@ -42,7 +42,7 @@ const PANEL_WORDS: usize = F * GROUP;
 
 fn blocks(m: usize) -> usize {
     // Bound the output staging area at four MiB, even for long passages.
-    (2 * F / GROUP).min((1 << 20) / (m * GROUP))
+    (2 * F / GROUP).min((1 << 20) / (m * GROUP)).max(1)
 }
 
 /// Additional array sizes for a single wrapped text at the requested width.
@@ -238,11 +238,12 @@ impl Tower {
         let work = &mut Workspace::default();
         let stop = &mut || !workers.running();
         if extra.helpers == 0 {
-            return self.encode(scaled, work, stop, None);
+            return self.encode(scaled, W, work, stop, None);
         }
         let mut output = vec![0.; blocks(m) * m * GROUP];
-        Team::new(workers, m, &mut output)
-            .lend(extra.helpers, |team| self.encode(scaled, work, stop, team))
+        Team::new(workers, m, &mut output).lend(extra.helpers, |team| {
+            self.encode(scaled, W, work, stop, team)
+        })
     }
 }
 
