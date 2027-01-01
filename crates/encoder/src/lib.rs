@@ -30,6 +30,10 @@ pub enum Role {
     Query,
     /// A text to be found.
     Passage,
+    /// As [`Role::Passage`], but of a text with too many tokens only the beginning is read, as much
+    /// as the model takes with the prefix and both marks. Each row says how many tokens the whole
+    /// text has.
+    PassageStart,
 }
 
 /// Why a model file could not be used.

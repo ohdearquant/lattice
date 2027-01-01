@@ -123,7 +123,7 @@ impl Encoder {
     fn split(&self, role: Role, text: &str, most: usize) -> Result<Pieces, Error> {
         let prefix = match role {
             Role::Query => &self.query_prefix,
-            Role::Passage => &self.passage_prefix,
+            Role::Passage | Role::PassageStart => &self.passage_prefix,
         };
         self.tokenizer()
             .tokenize(&[prefix, text].concat(), most)
@@ -183,6 +183,10 @@ impl Model for Encoder {
 
     fn split(&self, role: Role, text: &str) -> Result<Pieces, Error> {
         self.split(role, text, usize::MAX)
+    }
+
+    fn closing_mark(&self) -> u32 {
+        self.eos
     }
 
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error> {

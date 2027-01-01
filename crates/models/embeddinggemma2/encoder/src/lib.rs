@@ -103,9 +103,13 @@ impl Model for Text {
     fn split(&self, role: Role, text: &str) -> Result<Pieces, Error> {
         let prefix = match role {
             Role::Query => QUERY,
-            Role::Passage => PASSAGE,
+            Role::Passage | Role::PassageStart => PASSAGE,
         };
         Ok(self.tokenizer.pieces(&format!("{prefix}{text}")))
+    }
+
+    fn closing_mark(&self) -> u32 {
+        tokenizer::CLOSE
     }
 
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error> {
