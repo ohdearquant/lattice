@@ -119,9 +119,9 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-backward` or `crates/backward/`:
 
-- [ADR-083: Backward SIMD Dispatch Contract](../../docs/adr/ADR-083-backward-simd-dispatch.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-112: One token mean per pretraining update](../../docs/adr/ADR-112-pretraining-loop.md)
+- [KRN0001: Which kernel runs on which processor](../../docs/decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)
 
 <!-- generated:adrs:end -->
 

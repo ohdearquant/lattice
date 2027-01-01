@@ -213,6 +213,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-tokenizer` or `c
 - [ADR-116: Held-out evaluation and the first model’s stopping rule](../../docs/adr/ADR-116-heldout-evaluation.md)
 - [ADR-117: Deterministic byte BPE for the first decoder](../../docs/adr/ADR-117-byte-bpe.md)
 - [EMB0001: A sentence encoder with no outside packages](../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
+- [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 
 <!-- generated:adrs:end -->
 
