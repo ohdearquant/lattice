@@ -176,7 +176,7 @@ call `free()` on the result. The ordinary constructor skips identity hashing.
 Its `embedWithIdentity` returns the same vector with `identity === undefined`.
 Compare only two defined IDs. A change to pooling or the effective input cap
 changes the ID. The raw text family uses no role prefixes. See
-[ADR-104](../../../docs/adr/ADR-104-embedding-vector-space-identity.md#e4-in-memory-bert-text-embeddings).
+[what goes into a name](../../../docs/decisions/EMB-embedding/0004-name-of-a-vector-space/appendix/05-what-goes-into-a-name.md).
 
 The module also exports dot product, squared Euclidean distance, cosine similarity, and
 in-place normalization. These call the Rust SIMD API rather than a separate JavaScript loop.
