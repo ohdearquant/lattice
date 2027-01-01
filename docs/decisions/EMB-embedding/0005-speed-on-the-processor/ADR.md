@@ -63,11 +63,12 @@ parts, in the same order. A single text that needs more by itself is refused.
 
 What comes on top is bounded where texts enter, before they are turned into tokens or before the model runs:
 
-| entry                              | limit for one call or request             | above it                             |
-| ---------------------------------- | ----------------------------------------- | ------------------------------------ |
-| `lattice-embed`, native and cached | 1,000 texts, each of at most 32,768 bytes | an error, and nothing is computed    |
-| `/v1/embeddings` over HTTP         | 1 MiB for the whole request               | an error, and no text is looked at   |
-| `/v1/embeddings` over HTTP         | 32,768 tokens in all texts together       | an error, and the model does not run |
+| entry                              | limit for one call or request                            | above it                             |
+| ---------------------------------- | -------------------------------------------------------- | ------------------------------------ |
+| `lattice-embed`, native and cached | 1,000 texts, each of at most 32,768 bytes                | an error, and nothing is computed    |
+| `/v1/embeddings` over HTTP         | 1 MiB for the request body                               | an error, and no text is looked at   |
+| `/v1/embeddings` over HTTP         | 2,048 texts in `lattice_serve`, 4,096 in `lattice serve` | an error, and the model does not run |
+| `/v1/embeddings` over HTTP         | 32,768 tokens in all texts together                      | an error, and the model does not run |
 
 Each server works on at most four encoding jobs at once. A request that finds all four places taken is answered with
 `server_busy`. `lattice_serve` counts the tokens of a request before it asks for a place, and the command
@@ -104,8 +105,8 @@ These numbers are for `x86-gemm`, from one x86-64 machine (Zen 4) in October 202
 became about twice as fast ([#2896](https://github.com/ohdearquant/lattice/pull/2896)), and the comparison has not been
 made again. On one core it took 0.29 to 0.65 of the time, and the shorter the text, the smaller the gain. On eight
 cores with 32 or more texts at once it took 1.27 to 1.93 times as long, because the ordinary product uses all eight and
-this one does not. So the feature is right there for a program that embeds one text at a time or has one core, and wrong
-for filling a store on a large machine. For `aarch64-gemm` there is no such measurement (D4).
+this one does not. That was the trade-off on this machine in October. Which product is faster for which work now is open
+(issue 4151). For `aarch64-gemm` there is no such measurement (D4).
 
 It does not become the default before it can share out its work. `gemm` has threads of its own, but each of them
 allocates memory in every call, which the inner loop of a model must not do. The version is pinned to 0.18.2, and a test
