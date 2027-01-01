@@ -38,6 +38,19 @@ pub trait Model: Sized {
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>;
 }
 
+/// A model that can share a single text across threads lent by its caller.
+#[doc(hidden)]
+pub trait Parallel: Model {
+    /// The model crate defines what the host can lend for this call.
+    type Workers<'a>: ?Sized;
+    fn running(workers: &Self::Workers<'_>) -> bool;
+    fn sums_parallel(
+        &self,
+        ids: &[u32],
+        workers: &Self::Workers<'_>,
+    ) -> Result<Option<Vec<f32>>, Error>;
+}
+
 /// The caller supplies a fresh SHA-256 state from its existing implementation.
 pub trait Sha256 {
     /// Absorb this slice in order.
@@ -354,7 +367,17 @@ impl<M: Model> StrictEncoder<M> {
         texts: &[&str],
         stop: impl FnMut() -> bool,
     ) -> Result<Batch<'_>, RequestError> {
-        let rows = self.collect_rows(role, texts, stop, |tokens, mut vector| {
+        self.embed_by(role, texts, stop, M::sums)
+    }
+
+    fn embed_by(
+        &self,
+        role: Role,
+        texts: &[&str],
+        stop: impl FnMut() -> bool,
+        forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
+    ) -> Result<Batch<'_>, RequestError> {
+        let rows = self.collect_rows(role, texts, stop, forward, |tokens, mut vector| {
             ordered_mean(&mut vector, tokens, self.identity.dimension as usize)?;
             Ok(Embedding { tokens, vector })
         })?;
@@ -379,7 +402,17 @@ impl<M: Model> StrictEncoder<M> {
         texts: &[&str],
         stop: impl FnMut() -> bool,
     ) -> Result<MeanBatch<'_>, RequestError> {
-        let rows = self.collect_rows(role, texts, stop, |tokens, mut values| {
+        self.means_by(role, texts, stop, M::sums)
+    }
+
+    fn means_by(
+        &self,
+        role: Role,
+        texts: &[&str],
+        stop: impl FnMut() -> bool,
+        forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
+    ) -> Result<MeanBatch<'_>, RequestError> {
+        let rows = self.collect_rows(role, texts, stop, forward, |tokens, mut values| {
             checked_mean(&mut values, tokens, self.identity.dimension as usize)?;
             Ok(Mean { tokens, values })
         })?;
@@ -395,6 +428,7 @@ impl<M: Model> StrictEncoder<M> {
         role: Role,
         texts: &[&str],
         mut stop: impl FnMut() -> bool,
+        forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
         finish: impl Fn(usize, Vec<f32>) -> Result<T, Error>,
     ) -> Result<Vec<T>, RequestError> {
         let check = |stopped: bool| {
@@ -418,7 +452,7 @@ impl<M: Model> StrictEncoder<M> {
         let mut rows = Vec::with_capacity(inputs.len());
         for ids in inputs {
             check(stop())?;
-            let sums = self.model.sums(&ids, &mut stop);
+            let sums = forward(&self.model, &ids, &mut stop);
             let vector = sums
                 .map_err(RequestError::Model)?
                 .ok_or(RequestError::Stopped)?;
@@ -426,6 +460,45 @@ impl<M: Model> StrictEncoder<M> {
         }
         check(stop())?;
         Ok(rows)
+    }
+}
+
+impl<M: Parallel> StrictEncoder<M> {
+    /// As [`Self::embed`], with the caller's workers sharing each text.
+    ///
+    /// # Errors
+    /// The same checks and whole-batch rejection as [`Self::embed`]. The workers
+    /// supply the stop check and must finish before the call returns.
+    pub fn embed_parallel(
+        &self,
+        role: Role,
+        texts: &[&str],
+        workers: &M::Workers<'_>,
+    ) -> Result<Batch<'_>, RequestError> {
+        self.embed_by(
+            role,
+            texts,
+            || !M::running(workers),
+            |model, ids, _| model.sums_parallel(ids, workers),
+        )
+    }
+
+    /// As [`Self::means`], with the caller's workers sharing each text.
+    ///
+    /// # Errors
+    /// The same checks and whole-batch rejection as [`Self::embed_parallel`].
+    pub fn means_parallel(
+        &self,
+        role: Role,
+        texts: &[&str],
+        workers: &M::Workers<'_>,
+    ) -> Result<MeanBatch<'_>, RequestError> {
+        self.means_by(
+            role,
+            texts,
+            || !M::running(workers),
+            |model, ids, _| model.sums_parallel(ids, workers),
+        )
     }
 }
 
@@ -472,5 +545,99 @@ fn rejects_invalid_means() {
                 -std::f32::consts::FRAC_1_SQRT_2
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Small;
+    impl Model for Small {
+        const LIMIT: usize = 3;
+        fn read(_: File, _: WordStorage, _: impl FnMut(&[u8])) -> Result<Self, Error> {
+            unreachable!()
+        }
+        fn about(&self) -> About<'_> {
+            unreachable!()
+        }
+        fn split(&self, role: Role, text: &str) -> Result<Pieces, Error> {
+            let mut ids = vec![if role == Role::Query { 2 } else { 3 }];
+            ids.extend(text.bytes().map(u32::from));
+            Ok(Pieces {
+                count: ids.len(),
+                ids,
+            })
+        }
+        fn sums(
+            &self,
+            ids: &[u32],
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<Option<Vec<f32>>, Error> {
+            Ok(Some(vec![ids[0] as f32, -(ids[1] as f32)]))
+        }
+    }
+    impl Parallel for Small {
+        type Workers<'a> = Cell<usize>;
+        fn running(_: &Self::Workers<'_>) -> bool {
+            true
+        }
+        fn sums_parallel(
+            &self,
+            ids: &[u32],
+            count: &Self::Workers<'_>,
+        ) -> Result<Option<Vec<f32>>, Error> {
+            count.set(count.get() + 1);
+            self.sums(ids, &mut || false)
+        }
+    }
+    #[test]
+    fn both_calls_share_validation_and_rounding() {
+        let encoder = StrictEncoder {
+            model: Small,
+            identity: Identity {
+                model: "small".into(),
+                sha256: [1; 32],
+                weights: [2; 32],
+                tokenizer: [3; 32],
+                query_prefix: "q".into(),
+                passage_prefix: "d".into(),
+                dimension: 2,
+            },
+        };
+        let calls = Cell::new(0);
+        let q = Role::Query;
+        assert!(matches!(
+            encoder.embed_parallel(q, &["a", "abc"], &calls),
+            Err(RequestError::TooLong {
+                index: 1,
+                actual: 4,
+                limit: 3
+            })
+        ));
+        assert!(matches!(
+            encoder.means_parallel(q, &["a", " "], &calls),
+            Err(RequestError::Empty { index: 1 })
+        ));
+        assert_eq!(calls.get(), 0);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let texts = ["a", "bc"];
+        for role in [Role::Query, Role::Passage] {
+            let plain = encoder.embed(role, &texts, || false).unwrap();
+            let shared = encoder.embed_parallel(role, &texts, &calls).unwrap();
+            let before = encoder.means(role, &texts, || false).unwrap();
+            let after = encoder.means_parallel(role, &texts, &calls).unwrap();
+            assert_eq!(shared.identity, plain.identity);
+            assert_eq!(after.identity, before.identity);
+            assert_eq!((shared.role, after.role), (role, role));
+            for i in 0..texts.len() {
+                assert_eq!(shared.rows[i].tokens, plain.rows[i].tokens);
+                assert_eq!(after.rows[i].tokens, before.rows[i].tokens);
+                assert_eq!(bits(&plain.rows[i].vector), bits(&shared.rows[i].vector));
+                assert_eq!(bits(&before.rows[i].values), bits(&after.rows[i].values));
+            }
+        }
+        assert_eq!(calls.get(), 8);
     }
 }
