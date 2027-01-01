@@ -110,7 +110,7 @@ jobs:
           python3 scripts/crate-readme.py --write --baselines-ref "$PERF"
           # The generator emits Markdown deno already accepts, so the repository's doc lint
           # stays green on the pull request; a reformat here is a generator defect.
-          deno fmt --check crates/*/README.md crates/models/*/README.md
+          deno fmt --check crates/*/README.md crates/models/*/README.md crates/models/*/*/README.md
           python3 scripts/crate-readme.py --check --baselines-ref "$PERF"
 
       - name: Pack only changed READMEs
@@ -129,7 +129,7 @@ jobs:
                       continue
                   name = row[3:].decode()
                   if row[:3] not in (b" M ", b"?? ") or not re.fullmatch(
-                      r"crates/(?:models/)?[A-Za-z0-9_-]+/README\.md", name
+                      r"crates/(?:models/(?:[A-Za-z0-9_-]+/)?)?[A-Za-z0-9_-]+/README\.md", name
                   ):
                       raise SystemExit("expected only modified or new crate READMEs")
                   path = Path(name)
@@ -193,7 +193,7 @@ jobs:
                   for entry in entries:
                       name = entry.orig_filename
                       if (name != entry.filename or name in names or not re.fullmatch(
-                          r"crates/(?:models/)?[A-Za-z0-9_-]+/README\.md", name
+                          r"crates/(?:models/(?:[A-Za-z0-9_-]+/)?)?[A-Za-z0-9_-]+/README\.md", name
                       )):
                           raise ValueError("unexpected README path")
                       if (not stat.S_ISREG(entry.external_attr >> 16)
