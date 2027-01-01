@@ -89,13 +89,14 @@ queries and documents. Apply the prefix returned by `query_instruction()` or
 prefix is not display-only metadata: omitting it changes retrieval quality and
 creates vectors that are not comparable to correctly prepared vectors.
 
-| Family                      | Query input                                                                                            | Document input        | Why it matters                                                     |
-| --------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------- | ------------------------------------------------------------------ |
-| E5                          | `query: {query}`                                                                                       | `passage: {document}` | E5 was trained with these asymmetric prefixes.                     |
-| BGE v1.5                    | `Represent this sentence for searching relevant passages: {query}`                                     | Raw document text     | The query instruction is required; BGE passages remain unprefixed. |
-| Qwen3-Embedding             | `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: {query}` | Raw document text     | The task instruction aligns query embeddings with passages.        |
-| MiniLM variants             | Raw query text                                                                                         | Raw document text     | These models use symmetric raw-text inputs.                        |
-| Remote text-embedding model | Raw query text                                                                                         | Raw document text     | The registry supplies no instruction prefix.                       |
+| Family                      | Query input                                                                                            | Document input                    | Why it matters                                                     |
+| --------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------- | ------------------------------------------------------------------ |
+| E5                          | `query: {query}`                                                                                       | `passage: {document}`             | E5 was trained with these asymmetric prefixes.                     |
+| BGE v1.5                    | `Represent this sentence for searching relevant passages: {query}`                                     | Raw document text                 | The query instruction is required; BGE passages remain unprefixed. |
+| Qwen3-Embedding             | `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: {query}` | Raw document text                 | The task instruction aligns query embeddings with passages.        |
+| EmbeddingGemma 2            | `task: search result \| query: {query}`                                                                | `title: none \| text: {document}` | Each role has its own prefix.                                      |
+| MiniLM variants             | Raw query text                                                                                         | Raw document text                 | These models use symmetric raw-text inputs.                        |
+| Remote text-embedding model | Raw query text                                                                                         | Raw document text                 | The registry supplies no instruction prefix.                       |
 
 For example, a retrieval caller can make the role explicit before asking an
 embedding service to embed the text:
@@ -134,7 +135,7 @@ not a user-provided alias.
 `ModelConfig` pairs an `EmbeddingModel` with an optional output dimension. With
 `output_dim: None`, its active dimension is the model's native width. An
 explicit value requests MRL truncation and is valid only for the two
-Qwen3-Embedding variants.
+Qwen3-Embedding variants and EmbeddingGemma 2.
 
 `ModelConfig::try_new(model, output_dim)` validates the requested space:
 

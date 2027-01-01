@@ -274,11 +274,11 @@ CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manua
 
 ## Open
 
-- D3: the time of one text against the existing encoder, on Linux on arm64. `lattice-encoder`.
-- D3: the time of one text on an x86-64 processor without AVX2 and FMA. `lattice-encoder`.
-- D3: a run of the recorded texts on Linux on arm64 itself. `lattice-encoder`.
-- D3: a machine of the hosted checks with a matrix unit. Without one its three tests say so and pass. `lattice-encoder`.
-- D6: word rows of 768 bytes from a slow disk. `lattice-encoder`.
+- D3: the time of one text against the existing encoder, on Linux on arm64. Issue 4132.
+- D3: the time of one text on an x86-64 processor without AVX2 and FMA. Issue 4132.
+- D3: a run of the recorded texts on Linux on arm64 itself. Issue 4132.
+- D3: a machine of the hosted checks with a matrix unit. Without one its three tests say so and pass. Issue 4133.
+- D6: word rows of 768 bytes from a slow disk. Issue 4132.
 
 ## References
 
