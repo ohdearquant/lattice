@@ -42,7 +42,7 @@ compared with itself.
 | 3, a search with four bits that still compresses each time, 1,000 vectors | 1,623 µs before, 765 µs after                                                              |
 
 The same program compared with itself differed by 0.59 percent in the row of the third change. In other rows it differed
-by up to 14 percent.
+by up to 14.3 percent.
 
 ## Outcome
 

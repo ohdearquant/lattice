@@ -15,8 +15,8 @@ copied_from: ADR-018 and ADR-085 before they moved here, and the code in `crates
   in 32-bit floating point, and the root is taken at the end. A kernel may not change that order.
 - To round means to the nearest whole number, and a half goes away from zero.
 - For eight and four bits the cosine is 0 if the product of both lengths is zero or not finite. It is cut to the range
-  from −1 to 1, because a compressed product can be slightly larger than the product of the lengths. One bit does not look
-  at the lengths: two vectors of zeros have the same bits and count as equal.
+  from −1 to 1, because a compressed product can be slightly larger than the product of the lengths. One bit does not
+  look at the lengths: two vectors of zeros have the same bits and count as equal.
 
 ## Int8
 

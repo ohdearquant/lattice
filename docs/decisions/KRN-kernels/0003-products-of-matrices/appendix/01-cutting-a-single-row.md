@@ -61,7 +61,8 @@ The whole model, in tokens per second:
 | reading |       8 |  71.80 | 70.97 |
 | reading |       1 |  29.29 | 28.72 |
 
-The slowest new run wrote 1.57 times as fast as the fastest old one. The words were the same.
+The slowest new run wrote 1.57 times as fast as the fastest old one. The words were the same. The first two old runs
+with eight threads differed by 13 percent, so the whole set was repeated, and the table holds both.
 
 The limit for several rows is older, from 2026-10-04, and was measured on another x86-64 machine with 16 threads.
 Reading 512 tokens with the same model took 5.77 seconds in place of 14.08. With one thread the ratio was 1.03. Three
@@ -85,8 +86,8 @@ With 64 weight rows there are only four groups of 16, so eight threads cannot al
 ## Not measured
 
 Other processors. A benchmark that runs a whole made-up model step could not run on this machine, because it stopped in
-a check of its own before the first timing. Rows of a search benchmark that this change cannot reach moved by 20 percent
-in both directions in the same run, so short benchmarks on this machine say nothing about changes of that size.
+a check of its own before the first timing. Rows of a search benchmark that this change cannot reach moved by +20 and by
+-14 percent in the same run, so short benchmarks on this machine say nothing about changes of that size.
 
 ## When to try again
 

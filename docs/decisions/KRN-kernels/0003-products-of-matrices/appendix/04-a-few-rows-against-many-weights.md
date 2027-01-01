@@ -26,7 +26,9 @@ Three steps:
 Step 1: an Apple M4, a quiet machine, old and new in the order old, new, new, old, with a made-up encoder of width 384.
 
 Step 2: the four products of a layer of Qwen3-Embedding-0.6B, on two computers with Apple silicon. The first was not
-quiet. On the second the machine was idle for at least 89 percent.
+quiet. The second was idle for at least 89 percent before and after, and nobody looked in between. Both programs took
+turns, and each number is the sum of the four medians of one run. More than one pair was run on each computer. The table
+shows the first pair of the first computer, and the second old run with the first new one of the second.
 
 ## Numbers
 
@@ -39,8 +41,8 @@ Step 1, time of the attention part alone and of a whole pass:
 |     64 |   -11.0 % |     -2.4 % |
 |    128 |    -5.6 % |     -1.6 % |
 
-A separate test read the weights from twelve copies, as a real model does. Then the new order was 38 percent faster at 8
-and 16 rows, and **4 to 8 percent slower at 20 to 32 rows**.
+A separate test on another Apple processor read the weights from twelve copies, as a real model does. Then the new order
+was 38 percent faster at 8 and 16 rows, and **4 to 8 percent slower at 20 to 32 rows**.
 
 Step 2, sum of the four products in microseconds:
 
@@ -55,7 +57,8 @@ Step 2, sum of the four products in microseconds:
 The rows with 1 and 16 did not change their way. On smaller matrices, such as those of an encoder of width 384, the dot
 products were **1.1 to 5 times slower**.
 
-Step 3 made no difference that could be seen. No model here has such a small matrix.
+For step 3 only shapes were timed whose way did not change, and they took the same time. No model here has such a small
+matrix.
 
 ## Outcome
 

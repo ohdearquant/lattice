@@ -45,15 +45,15 @@ EMB0005 decides how an encoder uses these products: which level spreads its work
 
 ### D1: The system and the shape decide which product runs
 
-| where                   | which products                                                                                        | what runs                              |
-| ----------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| macOS                   | 2 to 8 rows, with at least 524,288 weights for each row and more than 64 weight rows                  | dot products, shared out over the pool |
-| macOS                   | all others                                                                                            | Accelerate                             |
-| other systems on x86-64 | full groups of four rows, in a product of at least 1,048,576 multiplications and 128 numbers in a row | the tile for AVX2                      |
-| other systems on x86-64 | the other rows                                                                                        | a direct kernel, AVX-512 or AVX2       |
-| other systems on arm64  | products as large as for the tile above                                                               | the tile for NEON                      |
-| other systems on arm64  | the others                                                                                            | a direct kernel for NEON               |
-| any other processor     | all                                                                                                   | plain Rust                             |
+| where                                                | which products                                                                                                         | what runs                                                           |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| macOS                                                | 2 to 8 rows against more than 64 weight rows, if the weight matrix has at least 524,288 numbers for each of the 2 to 8 | dot products, shared out over the pool                              |
+| macOS                                                | all others                                                                                                             | Accelerate                                                          |
+| other systems on x86-64 with AVX2 and FMA            | full groups of four rows, in a product of at least 1,048,576 multiplications and 128 numbers in a row                  | the tile for AVX2                                                   |
+| other systems on x86-64 with AVX2 and FMA            | the other rows                                                                                                         | a direct kernel, for AVX-512 if the processor has it, else for AVX2 |
+| other systems on arm64                               | products as large as for the tile above                                                                                | the tile for NEON                                                   |
+| other systems on arm64                               | the others                                                                                                             | a direct kernel for NEON                                            |
+| any other processor, and x86-64 without AVX2 and FMA | all                                                                                                                    | plain Rust                                                          |
 
 The first line of the table does not apply inside a task of the pool or in a pool of one thread. With the feature for
 `gemm`, EMB0005 D3 says what changes.
@@ -88,7 +88,10 @@ times as long ([appendix 01](appendix/01-cutting-a-single-row.md)).
 On x86-64 a limit for sharing out is twice the smallest product that gained at every number of threads that was tried:
 
 - a single row is cut from 524,288 multiplications on, and never inside a task of the pool;
-- a product of 32 rows or more is cut from 117,440,512 multiplications on.
+- a product of several rows is cut from 117,440,512 multiplications on. A part has at least 16 rows, so this needs 32.
+
+A single row is cut into groups of at least 16 results, so it needs 32 weight rows too. Neither happens in a pool with
+one thread.
 
 A limit that was measured with one kernel says little about the next one. Whoever makes a kernel much faster measures
 the limits again that were set with the old one.
@@ -109,20 +112,22 @@ Violated when: the inner loop of a kernel stores a running sum in memory.
 ### D5: Rows that are left over get a kernel too
 
 A tile covers a fixed number of rows. The rest is not handed to a plain loop, because one row at a time is the normal
-case for a language model and not a rest. Such rows go to the direct kernel.
+case for a language model and not a rest. On x86-64 such rows go to the direct kernel. The tile for NEON has
+instructions for its edges itself.
 
 Violated when: a product whose shared side has at least 16 numbers runs a whole row in plain Rust on a processor with
 AVX2 or NEON.
 
 ### D6: Weights with fewer bits stay as they are in memory, and the kernel widens what it reads
 
-A model may keep its weights in 16 bits (`F16`, `BF16`) or in 8. Then there is never a full copy in 32 bits.
+A model may keep its weights in 16 bits (`F16`, `BF16`) or in 8. Then no second copy of them in 32 bits is kept. A
+product may widen a part of a matrix into a buffer for its own use, and for a small matrix this part can be the whole.
 
 - **16 bits, few rows.** Each weight is widened in the register where it is used. For `BF16` this holds for up to 12
   rows ([appendix 05](appendix/05-weights-in-16-bits.md)).
 - **16 bits, many rows.** A part of the matrix is widened into a buffer and then multiplied in 32 bits. The widened part
-  is used by every row, so it pays. The caller owns the buffer and uses it again. On macOS `F16` goes this way for every
-  number of rows.
+  is used by every row, so it pays. For `BF16` the caller owns the buffer and uses it again. On macOS `F16` goes this
+  way for every number of rows.
 - **8 bits with a scale for each block of 32 (`Q8_0`).** The input is rounded to whole numbers as well, and the sums are
   whole numbers ([appendix 06](appendix/06-blocks-in-8-bits.md)). The weights are not turned back into 32 bits.
 
@@ -132,7 +137,8 @@ no time. New code does not use it.
 Widening is exact. So a product with `F16` or `BF16` differs from the one with 32-bit weights of the same value only by
 the order of the sums.
 
-Violated when: a product makes a 32-bit copy of a whole weight matrix, or widening changes a value.
+Violated when: a model keeps a 32-bit copy beside its short weights, a large matrix is widened as a whole for one
+product, or widening changes a value.
 
 ## Alternatives
 

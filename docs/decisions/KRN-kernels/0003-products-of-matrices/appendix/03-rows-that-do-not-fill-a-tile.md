@@ -53,8 +53,9 @@ The tests compared values. A plain loop gives correct values, so they passed.
 
 ## Not measured
 
-The effect on a whole model. At 16 rows the direct kernel was 1.42 times as fast as the tile. That was before the tile
-got its new blocks ([appendix 02](02-more-sums-than-registers.md)), and it was not followed up.
+The effect on a whole model. At 16 rows, 1,024 numbers in a row and 3,584 columns, the direct kernel was 1.42 times as
+fast as the tile. That was before the tile got its new blocks ([appendix 02](02-more-sums-than-registers.md)), and it
+was not followed up.
 
 ## When to try again
 

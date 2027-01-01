@@ -19,12 +19,13 @@ No. That product works on 128 numbers at a time, and here the scale changes afte
 only run its slow end. So a kernel for these blocks was written for AVX2.
 
 The sums inside a block are whole numbers and exact. The steps with the scales are done in the same order as in the
-plain loop, so both give the same bits.
+plain loop, so both give the same bits. If a result is NaN, only that is the same, and not which NaN.
 
 ## Method
 
 An AMD Ryzen 7 PRO 8700GE with Linux, a quiet machine. Order: old, new, new, old. Written down before: at least 5
-percent faster in the step with 128 tokens before it, and nothing slower by more than 2 percent.
+percent faster in the step with 128 tokens before it, with bounds that exclude zero, and none of the other steps slower
+by more than 2 percent.
 
 ## Numbers
 

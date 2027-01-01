@@ -17,13 +17,14 @@ What does the inner loop do with its time?
 
 A tile multiplies 4 rows by 8 columns at once, so it keeps 32 sums. Each of them fills a register.
 
-| processor        | registers | needed by the old loop | new blocks                   | needed by a block |
-| ---------------- | --------: | ---------------------: | ---------------------------- | ----------------: |
-| x86-64 with AVX2 |        16 |                     41 | four of 2 rows and 4 columns |                13 |
-| arm64 with NEON  |        32 |                     41 | two of 4 rows and 4 columns  |                21 |
+| processor        | registers | values in use at once, old loop | new blocks                   | values in use at once, one block |
+| ---------------- | --------: | ------------------------------: | ---------------------------- | -------------------------------: |
+| x86-64 with AVX2 |        16 |                              41 | four of 2 rows and 4 columns |                               13 |
+| arm64 with NEON  |        32 |                              41 | two of 4 rows and 4 columns  |                               21 |
 
-The order of the additions in each sum did not change. In the kernel for NEON, instructions that fetch numbers ahead and
-a second copy of the loop were removed as well.
+These are counts from the source: the sums, and the numbers that are read for them. The order of the additions in each
+sum did not change. In the kernel for NEON, instructions that fetch numbers ahead and a second copy of the loop were
+removed as well.
 
 ## Method
 
@@ -51,12 +52,15 @@ The whole encoding on arm64:
 
 | text                   |    before |     after | ratio |
 | ---------------------- | --------: | --------: | ----: |
-| question of 12 tokens  |  12.26 ms |   5.84 ms |  0.48 |
-| question of 17 tokens  |  17.99 ms |   9.44 ms |  0.53 |
-| document of 205 tokens | 228.07 ms | 110.84 ms |  0.49 |
-| document of 293 tokens | 336.99 ms | 166.66 ms |  0.50 |
+| question of 12 tokens  |  12.26 ms |   5.84 ms | 0.476 |
+| question of 17 tokens  |  17.99 ms |   9.44 ms | 0.525 |
+| document of 205 tokens | 228.07 ms | 110.84 ms | 0.486 |
+| document of 293 tokens | 336.99 ms | 166.66 ms | 0.495 |
 
-Old and new gave the same bits in every product that was compared, 123,540 of them on arm64.
+The old program itself drifted between 17.0 and 18.1 milliseconds for the question of 17 tokens.
+
+Old and new gave the same bits in every product that was compared. The 123,540 on arm64 were compared on another Apple
+processor, with the code that runs under Linux.
 
 ## Outcome
 
@@ -65,8 +69,8 @@ in the first one said that both were built alike.
 
 ## Cause
 
-On arm64 the machine code was read. One pass of the old loop read 41 registers from memory and wrote 40. The new loop
-does neither. On x86-64 the count comes from the source, and the machine code was not read.
+On arm64 the machine code for Linux was read. One pass of the old loop read 41 registers from memory and wrote 40. The
+new loop does neither. On x86-64 the count comes from the source, and the machine code was not read.
 
 ## Not measured
 
