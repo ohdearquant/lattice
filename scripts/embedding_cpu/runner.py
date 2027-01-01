@@ -1,12 +1,13 @@
 """Launch one worker per engine and thread count, never including startup in a sample."""
 import json
+import math
 import os
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from threading import Event, Timer
 
 from . import host
 from .build import digest
@@ -14,6 +15,7 @@ from .records import Different, Incomplete, Unfinished, check, parse
 
 HERE = Path(__file__).resolve().parent
 GRAPHS = ("ort", "ort-opt", "torch", "openvino")
+POLL_S = 0.05
 WEIGHTS = "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477"
 TOKENIZER = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
 ONNX = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
@@ -195,19 +197,19 @@ class Runner:
             inp.seek(0)
             with subprocess.Popen(cmd, stdin=inp, stdout=out, stderr=err, cwd=self.out,
                                   env=environment(self.out, intra, engine)) as proc:
-                expired = Event()
-
-                def stop(pid=proc.pid):
-                    expired.set()
-                    # Popen.kill would poll, and could reap the child before wait4 does.
-                    os.kill(pid, signal.SIGKILL)
-
-                timer = Timer(self.args.step_limit, stop)
-                timer.daemon = True
-                timer.start()
+                expired = False
+                polls = math.ceil(self.args.step_limit / POLL_S)
                 # wait4 attributes the high-water mark to this child, not the largest previous child.
-                _, status, usage = os.wait4(proc.pid, 0)
-                timer.cancel()
+                # The kill is sent only while wait4 has not reaped the child, so the pid is still its own.
+                while True:
+                    done, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                    if done:
+                        break
+                    if not expired and polls <= 0:
+                        expired = True
+                        os.kill(proc.pid, signal.SIGKILL)
+                    polls -= 1
+                    time.sleep(POLL_S)
                 proc.returncode = os.waitstatus_to_exitcode(status)
             err.flush()
             rss = usage.ru_maxrss * (1 if host.MAC else 1024)
@@ -232,7 +234,7 @@ class Runner:
             if engine == "llama":
                 event.setdefault("settings", {})["attention"] = attention(lines)
             event["isa"] = isa
-            stopped = expired.is_set() and proc.returncode == -signal.SIGKILL
+            stopped = expired and proc.returncode == -signal.SIGKILL
             if stopped:
                 event["reason"] = f"did not finish in {self.args.step_limit} s"
             append(self.out / "processes.jsonl", event)

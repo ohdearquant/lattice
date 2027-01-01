@@ -98,6 +98,9 @@ Check the available memory estimate before increasing batch size. `--min-free-mi
 is a pre-load floor, not a cap on allocations.
 
 A worker process that runs longer than `--step-limit` seconds (600 by default) is stopped. The
+runner checks for the end of the process every 0.05 s, counts the checks against the limit, and
+stops the process only before it has collected the exit status, so the signal cannot reach
+another process that took over the same number. The
 limit is the same for every engine. Each case of the stopped process then gets one run of its
 own. In the sweep a case that is stopped again is left out with its thread count, and the
 engine's other settings stay candidates. The report names what was left out. An engine without
