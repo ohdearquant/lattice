@@ -1,0 +1,176 @@
+---
+id: KRN0001
+title: Which kernel runs on which processor
+status: accepted
+date: 2026-12-31
+accepted: 2026-05-13
+depends_on: []
+amends: []
+supersedes: []
+amended_by: []
+superseded_by: []
+was: [ADR-002, ADR-012, ADR-083, ADR-085]
+---
+
+# KRN0001: Which kernel runs on which processor
+
+## Instruction
+
+One program has to run on every processor of its architecture and be fast on each. A user downloads one file and sets
+nothing.
+
+## Context
+
+A kernel is a small function that does arithmetic on a row of numbers: a product, a sum, a distance. Processors have
+instructions that work on 4, 8 or 16 numbers at once, and not every processor has the same ones. An x86-64 processor may
+have AVX2, FMA, AVX-512, some of them or none. Every 64-bit Arm processor has NEON, and newer ones have more.
+
+A program that uses an instruction that the processor lacks is stopped by the system. A program that uses none of them
+is several times slower. So each kernel exists in more than one form, and something has to choose.
+
+Two things went wrong before. A loop that the compiler had turned into vector instructions lost them after a change in
+another file, and nobody saw it for a month ([appendix 01](appendix/01-a-loop-that-the-compiler-gave-up.md)). And
+kernels that had not changed by a single instruction were measured up to 35 percent slower, because they had moved in
+memory ([appendix 02](appendix/02-the-same-instructions-at-another-address.md)).
+
+## Assumptions
+
+| id | statement                                                                                                                                | where it was read                                              | fails with it |
+| -- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------- |
+| A1 | What a processor can do does not change while a program runs.                                                                            | the documentation of `std::arch`                               | D1            |
+| A2 | Every 64-bit Arm processor that this project builds for has NEON.                                                                        | the Arm architecture manual, the targets of the Rust compiler  | D1            |
+| A3 | The compiler gives no promise that a loop becomes vector instructions.                                                                   | [appendix 01](appendix/01-a-loop-that-the-compiler-gave-up.md) | D4            |
+| A4 | A different order of additions changes the last bits of a sum of floating-point numbers, and whole numbers add up the same in any order. | arithmetic                                                     | D2, D4        |
+
+## Decisions
+
+### D1: The program asks the processor while it runs, and keeps the answer
+
+On x86-64 the program asks which extensions are there. On 64-bit Arm NEON is taken as given, and only what goes beyond
+it is asked for. The answer is kept for the life of the process. Nobody has to build for a certain processor.
+
+In a WebAssembly module there is nothing to ask. It either contains the instructions or not, and that is settled when it
+is built.
+
+Violated when: a build needs a flag for the processor to be fast, a program stops because of an instruction that is not
+there, or an inner loop asks again.
+
+### D2: Every kernel has a form in plain Rust
+
+The plain form is the one that runs where no other fits. It is also the measure for the others: a test runs both on the
+same numbers, with lengths around the width of a register, and with special values where the kernel promises something
+about them.
+
+Results in whole numbers have to be equal. Results in floating-point numbers may differ in the last bits, because the
+numbers are added in another order, and the test says by how much. Nobody may rely on equal bits between two processors
+unless a record promises it, as EMB0001 does.
+
+Violated when: an operation cannot run on a processor without extensions, or a kernel exists that no test compares with
+the plain form.
+
+### D3: Each operation has its own order, and wider is not enough
+
+An operation tries its kernels in a fixed order and takes the first that the processor can run. The order belongs to the
+operation. The product of one vector with four others has no kernel for AVX-512, and on Arm the product of whole numbers
+needs an extension that the product of floating-point numbers does not need. The orders for vectors are listed in
+`crates/simd/docs/simd.md`.
+
+A new kernel goes in front of an older one after it was measured as faster on a processor that has both. Twice the width
+is not twice the speed.
+
+Violated when: a kernel is placed first because its registers are wider.
+
+### D4: A loop that has to be fast names its instructions
+
+Where somebody relies on the speed of a loop, it is written with the instructions of the processor and not left to the
+compiler. The plain form beside it may be as fast today. It may lose that with the next change anywhere in the crate.
+
+A sum whose order is part of the result stays plain. The length of a vector that is made smaller is such a sum: its
+value is stored, and another order would change it.
+
+Violated when: a loop that a benchmark guards gets its speed only from the compiler, or a sum changes its order without
+a decision about the result.
+
+### D5: A safe function stands before every unsafe one
+
+A kernel trusts its caller. The function before it checks that the lengths fit together and that the processor has the
+instructions. The kernel reads whole registers only, without a demand on the address, and the rest at the end is done
+number by number. Each `unsafe` block says in a comment why it is allowed.
+
+A kernel that other crates can call directly is an `unsafe fn` and lists what it trusts. What an application calls is
+safe.
+
+Violated when: a safe function reads or writes outside the slices it was given, or reaches a kernel whose instructions
+were not confirmed.
+
+### D6: Gradients follow the same rules, in an order that measurements decide
+
+The gradients of the training code are computed with plain loops and with the products of KRN0003. A vector kernel for
+them goes into `crates/backward/src/dispatch/`, under D1 to D5, with NEON first on Arm and AVX2 with FMA on x86-64.
+AVX-512 and the graphics processor are not part of this.
+
+A test can demand one kernel. If that kernel is not there, the demand fails. It never runs another one and reports
+success.
+
+The order of the work and the test for each step are in [appendix 03](appendix/03-steps-for-the-gradients.md). A step is
+taken only if a measurement shows that the step before left something to gain. In the gated recurrence, time steps
+depend on each other, so a kernel may work on several heads at once and never on several time steps.
+
+Violated when: a demanded kernel is replaced silently, or a step lands without the measurement before it.
+
+## Alternatives
+
+- **One build for each kind of processor.** The user would have to know their processor, and the wrong file stops with
+  an error that says nothing. Each release would need several times the builds and tests.
+- **Plain Rust only.** No unsafe code. The compiler decides the speed, and appendix 01 shows how that ends.
+- **The portable vector types of the standard library.** One kernel for all processors. They exist only in the
+  unreleased compiler. `lattice-encoder` has a small set of its own for its one model (EMB0001).
+- **A crate that wraps the instructions.** One more dependency in the part that everything else stands on, and the
+  newest instructions come late.
+- **Ask the processor in every call.** The standard library keeps the answer, so this is cheaper than it looks. It was
+  not chosen because then no single place says what a process uses. See Open for where the code does not follow this
+  yet.
+- **Vector kernels for all gradients at once.** More unsafe code than anyone has shown a use for. With adapters of low
+  rank the setup may cost more than the arithmetic.
+
+## Consequences
+
+- Each fast operation has two to five forms, and all of them are tested.
+- A kernel for an extension is tested only on a machine that has it. A test on another machine is skipped.
+- A benchmark of a kernel that takes nanoseconds can move by a quarter without any change of the kernel. A slower row is
+  explained with the instructions of both programs, or measured with aligned loops, before it counts as a regression.
+
+## Evidence
+
+Paths are relative to `crates`.
+
+- D1 test `simd/src/tests.rs::test_simd_config_detection`
+- D1 test `compute/tests/bert_cpu_kernel_policy_api.rs`
+- D1 the job `wasm-simd128-parity` in `.github/workflows/e2e-parity.yml`, which builds the module with and without the
+  instructions
+- D2 test `simd/src/quantized/simd_parity_tests.rs::test_i8_avx2_scalar_parity`, and its siblings for NEON and AVX-512
+- D2 test `compute/src/forward/cpu/tests.rs::test_rms_norm_simd_scalar_parity`, and its siblings in that file
+- D4 appendix 01
+- D4 test `simd/src/quantized/simd_parity_tests.rs::test_i8_quantize_explicit_simd_matches_scalar_and_is_dispatched`,
+  and its siblings for four bits and one bit. They count that the kernel ran.
+- D5 test `compute/src/forward/cpu/q8_neon/tests.rs::avx2_rejects_invalid_extents_before_loading`
+- D5 test `simd/src/tests.rs::scalar_fallback_kernels_return_zero_on_length_mismatch`
+- D6 test `backward/src/dispatch/mod.rs::unavailable_accelerated_backend_fails_closed`
+- D6 test `backward/src/dispatch/mod.rs::real_linear_backend_is_observed_and_forced_fallback_is_not_accelerate`
+
+## Open
+
+- D1: two places keep an answer, one in `lattice-compute` and one in `lattice-simd`, and ten source files ask for
+  themselves. Issue 4143.
+- D2: a hosted test run does not say which kernels it ran. A green run may have skipped those for AVX-512. Issue 4142.
+- D3: which kernels are first because of a measurement, and which only because they are wider, is not written down for
+  the older ones. Issue 4144.
+- D6: no gradient has a vector kernel yet. Only the plain forms and the test that demands a kernel exist. Issue 737.
+
+## References
+
+| No. | File                                                                                                      | Kind          | What it is                                                      |
+| --- | --------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------- |
+| 01  | [01-a-loop-that-the-compiler-gave-up.md](appendix/01-a-loop-that-the-compiler-gave-up.md)                 | evidence      | Half as slow again, without a change in the file                |
+| 02  | [02-the-same-instructions-at-another-address.md](appendix/02-the-same-instructions-at-another-address.md) | evidence      | Kernels that were slower although nothing in them had changed   |
+| 03  | [03-steps-for-the-gradients.md](appendix/03-steps-for-the-gradients.md)                                   | specification | In which order gradients may get kernels, and the test for each |
