@@ -205,9 +205,9 @@ current message:
 1. It limits an individual input to `MAX_MESSAGE_LENGTH` (10,000 bytes),
    stopping at a UTF-8 character boundary.
 2. It removes control characters except newline, tab, and carriage return.
-3. After assembling the labeled prompt, it truncates the content to
-   `MAX_PROMPT_LENGTH` (50,000 bytes) and appends `\n[truncated]` when the
-   limit was exceeded. The marker is appended after truncation, so the final
+3. After assembling the labeled prompt, it truncates the content to at most
+   `MAX_PROMPT_LENGTH` (50,000 bytes), stopping at a UTF-8 character boundary,
+   and appends `\n[truncated]` when the limit was exceeded. The marker is appended after truncation, so the final
    output includes the marker in addition to the capped content.
 
 The limits prevent unbounded prompt construction before an eventual network

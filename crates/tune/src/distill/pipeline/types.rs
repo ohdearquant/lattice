@@ -380,7 +380,7 @@ impl RawExample {
 
         // Truncate total prompt if needed
         if prompt.len() > MAX_PROMPT_LENGTH {
-            prompt.truncate(MAX_PROMPT_LENGTH);
+            prompt.truncate(prompt.floor_char_boundary(MAX_PROMPT_LENGTH));
             prompt.push_str("\n[truncated]");
         }
 
