@@ -152,6 +152,12 @@ spelling in the pinned vocabulary has 93 bytes, including when the input contain
 spaces and spelling fallback bytes cannot shorten the input. Each merge concatenates two spellings. Within the byte limit,
 `count` gives the full piece count and an overlong text is refused with that count.
 
+Two checks hold the 93. The converter refuses a vocabulary spelling longer than 93 bytes
+(`crates/models/embeddinggemma2/encoder/src/write.rs`). The test
+`byte_budget_covers_literal_space_markers_and_added_tokens` in `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs`
+reads the pinned `tokenizer.json`, checks its size and digest, and asserts a longest spelling of 93 bytes, a longest added
+token of 16 bytes and a limit of 93 × 2,046 bytes. It is ignored by default because it needs the pinned file.
+
 In 20 of the 24 layers a piece looks at no more than 512 pieces on each side. That window is part of the model and no
 limit of the caller.
 
@@ -159,7 +165,8 @@ The model card allows 8,192. The products of the four other layers grow with the
 long takes far more than four times as long as one of 2,048 pieces, and it gives one vector for some ten pages.
 
 Violated when: a vector comes from a part of a text, a text of 190,278 bytes or fewer is refused for its byte length,
-a longer one reaches tokenization, or a length error omits its byte length or piece count as applicable.
+a longer one reaches tokenization, a length error omits its byte length or piece count as applicable, or a converted file
+holds a spelling longer than 93 bytes.
 
 ### D8: Only the strict entry point
 
