@@ -1609,6 +1609,13 @@ name = "lattice-encoder"
 version = "0.24.0"
 
 [[package]]
+name = "lattice-encoder-e5-small"
+version = "0.24.0"
+dependencies = [
+ "lattice-encoder",
+]
+
+[[package]]
 name = "lattice-fann"
 version = "0.24.0"
 dependencies = [
@@ -1735,7 +1742,7 @@ dependencies = [
  "approx",
  "lattice-arch",
  "lattice-compute",
- "lattice-encoder",
+ "lattice-encoder-e5-small",
  "lattice-inference-core",
  "lattice-model-io",
  "lattice-tokenizer",

@@ -45,7 +45,7 @@ class CheckDocsCurrentTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "repo"
         manifests = [str(p.relative_to(REPO)) for p in (REPO / "crates").glob("*/Cargo.toml")]
-        manifests += [str(p.relative_to(REPO)) for p in (REPO / "crates/models").glob("*/Cargo.toml")]
+        manifests += [str(p.relative_to(REPO)) for p in (REPO / "crates/models").rglob("Cargo.toml")]
         for name in (*FILES, *manifests):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)

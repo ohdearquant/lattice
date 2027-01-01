@@ -1,30 +1,25 @@
-//! The arithmetic of the encoder.
+//! The arithmetic that encoders share.
 
 use crate::lanes::{Lanes, Layout};
 
 /// Output columns that one pass over a matrix computes together.
-pub(crate) const PANEL: usize = 16;
+pub const PANEL: usize = 16;
 
-pub(crate) type Block = [[f32; 4]; 4];
+pub type Block = [[f32; 4]; 4];
 
-fn blocks(values: &[f32]) -> &[Block] {
+pub fn blocks(values: &[f32]) -> &[Block] {
     values.as_chunks::<4>().0.as_chunks::<4>().0
 }
 
-fn blocks_mut(values: &mut [f32]) -> &mut [Block] {
+pub fn blocks_mut(values: &mut [f32]) -> &mut [Block] {
     values.as_chunks_mut::<4>().0.as_chunks_mut::<4>().0
-}
-
-#[inline(always)]
-fn total<L: Lanes>([a, b, c, d]: [L; 4]) -> f32 {
-    a.add(b).add(c.add(d)).sum()
 }
 
 /// Rows that start `stride` values apart.
 #[derive(Clone, Copy)]
-pub(crate) struct Rows<'a> {
-    pub(crate) data: &'a [f32],
-    pub(crate) stride: usize,
+pub struct Rows<'a> {
+    pub data: &'a [f32],
+    pub stride: usize,
 }
 
 /// `out = start + a · b` for as many rows of `a` as `out` has, which start `out_stride` values apart.
@@ -33,7 +28,7 @@ pub(crate) struct Rows<'a> {
 /// row that is added to every row of the product. A matrix unit needs `room` for the rows of `a`, up
 /// to the next multiple of [`PANEL`] rows.
 #[inline(always)]
-pub(crate) fn product<L: Lanes>(
+pub fn product<L: Lanes>(
     a: Rows<'_>,
     b: &[f32],
     inner: usize,
@@ -122,18 +117,6 @@ pub(crate) const EXP: [f32; 5] = [
     0.999_963_4,
     0.999_999_3,
 ];
-pub(crate) const GELU: [f32; 9] = [
-    -2.9588153e-07,
-    7.4795475e-06,
-    -6.0257604e-05,
-    3.4294928e-05,
-    1.5043626e-03,
-    -6.719559e-04,
-    -3.1928077e-02,
-    -9.145741e-02,
-    9.17004e-01,
-];
-
 /// `e^x` for `x` from minus infinity to 0, never below `e^-87.33`.
 #[inline(always)]
 fn exp<L: Lanes>(x: L) -> L {
@@ -186,7 +169,7 @@ fn weight<L: Lanes>(x: &[f32; 4], max: L, scale: L) -> L {
 
 /// Replaces each score `x` of a row by `e^((x - max) * scale)` and returns their sum.
 #[inline(always)]
-pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
+pub fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
     let (blocks, rest) = row.as_chunks_mut::<4>();
     let mut last = [f32::NEG_INFINITY; 4];
     last[..rest.len()].copy_from_slice(rest);
@@ -215,12 +198,7 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
 /// belongs to row `r`. The sums see their values in the same order, so every number has the same bits.
 /// The bits inside a NaN can differ.
 #[inline(always)]
-pub(crate) fn weigh_turned<L: Lanes>(
-    group: &mut [f32],
-    rows: usize,
-    scale: f32,
-    sums: &mut [f32; PANEL],
-) {
+pub fn weigh_turned<L: Lanes>(group: &mut [f32], rows: usize, scale: f32, sums: &mut [f32; PANEL]) {
     let (columns, sums) = (blocks_mut(group), &mut blocks_mut(sums)[0]);
     match rows.div_ceil(4) {
         1 => weigh_fours::<L, 1>(columns, scale, sums),
@@ -273,18 +251,25 @@ fn weigh_fours<L: Lanes, const N: usize>(columns: &mut [Block], scale: f32, sums
     }
 }
 
-/// The GELU activation: `x` times the chance that a standard normal value lies below `x`.
+/// A GELU activation, in the one form that fits them all: `max(x, 0) - a * above(a)` with `a = |x|`.
+///
+/// For the exact GELU `above(a)` is the chance that a standard normal value lies above `a`.
+#[derive(Clone, Copy)]
+pub struct Gate {
+    /// The eighth root of `above`, as a polynomial. The highest power stands first.
+    pub terms: [f32; 9],
+    /// Where `a` stops, because `a * above(a)` no longer counts.
+    pub end: f32,
+}
+
+/// Applies `gate` to each value.
 #[inline(always)]
-pub(crate) fn gelu<L: Lanes>(values: &mut [f32]) {
+pub fn gelu<L: Lanes>(values: &mut [f32], gate: &Gate) {
     let zero = L::splat(0.0);
-    for x in L::gelu_pairs(values.as_chunks_mut::<4>().0) {
+    for x in L::gelu_pairs(values.as_chunks_mut::<4>().0, gate) {
         let v = L::load(x);
-        // With `a = |x|` this is `max(x, 0) - a * above(a)`, where `above(a)` is the chance of a
-        // value above `a`. From 5.5 on that product is at most 1.1e-7, so `a` stops there.
-        let a = v.max(zero.sub(v)).min(L::splat(5.5));
-        // The eighth root of `above(a)`, as the polynomial of degree 8 with the smallest error of the
-        // product.
-        let [start, terms @ ..] = GELU;
+        let a = v.max(zero.sub(v)).min(L::splat(gate.end));
+        let [start, terms @ ..] = gate.terms;
         let root = terms
             .into_iter()
             .fold(L::splat(start), |p, c| L::splat(c).plus_product(p, a));
@@ -293,82 +278,4 @@ pub(crate) fn gelu<L: Lanes>(values: &mut [f32]) {
         let above = fourth.mul(fourth);
         v.max(zero).plus_product(a, zero.sub(above)).store(x);
     }
-}
-
-/// Adds `change` to `rows` and normalizes each row: `(x - mean) / deviation * scale + shift`.
-#[inline(always)]
-pub(crate) fn add_and_normalize<L: Lanes>(
-    rows: &mut [f32],
-    change: &[f32],
-    scale: &[f32],
-    shift: &[f32],
-    eps: f32,
-) {
-    let width = scale.len();
-    let zero = [L::splat(0.0); 4];
-    for (row, change) in rows.chunks_exact_mut(width).zip(change.chunks_exact(width)) {
-        let row = blocks_mut(row);
-        let mut sums = zero;
-        for (x, change) in row.iter_mut().zip(blocks(change)) {
-            for c in 0..4 {
-                let sum = L::load(&x[c]).add(L::load(&change[c]));
-                sum.store(&mut x[c]);
-                sums[c] = sums[c].add(sum);
-            }
-        }
-        // The rounded mean leaves a rest. The second pass measures it, and the third removes it.
-        let mean = L::splat(total(sums) / width as f32);
-        let (mut rests, mut squares) = (zero, zero);
-        for x in row.iter() {
-            for c in 0..4 {
-                let d = L::load(&x[c]).sub(mean);
-                rests[c] = rests[c].add(d);
-                squares[c] = squares[c].plus_product(d, d);
-            }
-        }
-        let rest = total(rests) / width as f32;
-        let variance = (total(squares) / width as f32 - rest * rest).max(0.0);
-        let (rest, inverse) = (L::splat(rest), L::splat(1.0 / (variance + eps).sqrt()));
-        for ((x, scale), shift) in row.iter_mut().zip(blocks(scale)).zip(blocks(shift)) {
-            for c in 0..4 {
-                let x_c = L::load(&x[c]).sub(mean).sub(rest).mul(inverse);
-                L::load(&shift[c])
-                    .plus_product(x_c, L::load(&scale[c]))
-                    .store(&mut x[c]);
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Output {
-    Unit,
-    Sum,
-}
-
-/// Sum the rows in the same order for both output policies.
-#[inline(always)]
-pub(crate) fn pool<L: Lanes>(rows: &[f32], width: usize, output: Output) -> Vec<f32> {
-    // The number of rows cancels against the length, so the sum stands for the mean.
-    let mut sum = vec![0.0; width];
-    for row in rows.chunks_exact(width) {
-        for (sum, x) in sum.iter_mut().zip(row) {
-            *sum += x;
-        }
-    }
-    if matches!(output, Output::Sum) {
-        return sum;
-    }
-    let mut squares = [L::splat(0.0); 4];
-    for x in blocks(&sum) {
-        for c in 0..4 {
-            let x = L::load(&x[c]);
-            squares[c] = squares[c].plus_product(x, x);
-        }
-    }
-    let length = total(squares).sqrt();
-    for x in &mut sum {
-        *x /= length;
-    }
-    sum
 }
