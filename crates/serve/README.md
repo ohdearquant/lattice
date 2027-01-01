@@ -331,10 +331,11 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-serve` or `crate
 - [ADR-090: Shared decoder generation with model-owned execution sessions](../../docs/adr/ADR-090-shared-decoder-generation.md)
 - [ADR-098: A multi-slot decision read-out and a `/v1/systemone` endpoint](../../docs/adr/ADR-098-decision-readout.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
-- [ADR-104: Embedding Vector-Space Identity](../../docs/adr/ADR-104-embedding-vector-space-identity.md)
 - [ADR-105: lattice-lora, One Home for Adapter Format and Execution Contracts](../../docs/adr/ADR-105-lattice-lora.md)
 - [ADR-106: Running Inkling 2 Mini, a Looped Mixture-of-Experts Text Model, on the CPU](../../docs/adr/ADR-106-inkling2-loop-model.md)
 - [ADR-107: An opt-in bf16 weight store for the Qwen3.5 CPU path](../../docs/adr/ADR-107-cpu-bf16-weight-store.md)
+- [EMB0004: The name of a vector space, and normalization](../../docs/decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)
+- [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 
 <!-- generated:adrs:end -->
 

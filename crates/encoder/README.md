@@ -176,6 +176,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-encoder` or `crates/encoder/`:
 
 - [EMB0001: A sentence encoder with no outside packages](../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
+- [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 
 <!-- generated:adrs:end -->
 
