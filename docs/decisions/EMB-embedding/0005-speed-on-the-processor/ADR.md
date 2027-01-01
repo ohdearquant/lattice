@@ -74,7 +74,8 @@ One method does it the other way round, and a caller has to choose it. `CrossEnc
 documents at the same time. On x86-64 a large product inside such a task may still split. It uses the same pool and
 starts no thread.
 
-An application that wants fewer cores gives the pool fewer threads, or calls inside a smaller pool of its own.
+An application that wants fewer cores gives the pool fewer threads, or calls inside a smaller pool of its own. On macOS
+this does not bind Accelerate, which chooses its number of threads itself.
 
 Violated when: a parallel loop is put around parallel products without a measurement of the whole encoding on that
 platform that shows a gain.
@@ -84,10 +85,11 @@ platform that shows a gain.
 Two cargo features send every product with more than one row to the crate `gemm`: `x86-gemm` and `aarch64-gemm`. The
 product then runs on the calling thread alone.
 
-On one core this takes 0.29 to 0.65 of the time, and the shorter the text, the smaller the gain. On eight cores with 32
-or more texts at once it takes 1.27 to 1.93 times as long, because the ordinary product uses all eight and this one does
-not. So the feature is right for a program that embeds one text at a time or has one core, and wrong for filling a store
-on a large machine.
+These numbers are for `x86-gemm`, from one x86-64 machine (Zen 4). On one core it takes 0.29 to 0.65 of the time, and
+the shorter the text, the smaller the gain. On eight cores with 32 or more texts at once it takes 1.27 to 1.93 times as
+long, because the ordinary product uses all eight and this one does not. So the feature is right there for a program
+that embeds one text at a time or has one core, and wrong for filling a store on a large machine. For `aarch64-gemm`
+there is no such measurement (D4).
 
 It does not become the default before it can share out its work. `gemm` has threads of its own, but each of them
 allocates memory in every call, which the inner loop of a model must not do. The version is pinned to 0.18.2, and a test
@@ -140,15 +142,23 @@ Violated when: a change for speed moves a vector past the limit, or stored vecto
 
 ### D8: A comparison with another engine is made on equal terms, and the lost rows are shown
 
-Equal terms are: the same weights, the same tokens, the same number of threads, the same machine in one run, and vectors
-that agree. The machine is quiet, and what counts as faster is written down before the run. The result shows every row
-that was measured, also where the other engine is faster. Numbers from a busy machine are for our own use.
+Equal terms are:
 
-Until such a run exists for a model and a platform, no text of this project says that lattice is as fast as another
-engine there.
+- the same weights, the same tokens, the same machine in one run, and vectors that agree;
+- the clock covers the same work: from the text or from the tokens, and up to the finished vector of length one;
+- the same texts in a batch, and the same number of calls before the clock starts;
+- the same number of threads asked for. Where an engine uses another number, the result says so.
 
-Violated when: a text claims a place against another engine without the run behind it, or leaves out the rows that were
-lost.
+The machine is quiet, and what counts as faster is written down before the run. The result shows every row that was
+measured, also where the other engine is faster. An engine that is set up with more threads or otherwise than the rest
+gets a row of its own, which answers another question. Numbers from a busy machine are for our own use.
+
+A claim names the model, the machine and the cases that were measured, and holds for those only. ADR-070 allowed a
+general claim once lattice was not slower for one text and for batches of 8, 32 and 64. That rule ends here: four rows
+do not carry a sentence about all others.
+
+Violated when: a text claims a place against another engine without the run behind it, claims more than the cases that
+were run, or leaves out the rows that were lost.
 
 ## Alternatives
 

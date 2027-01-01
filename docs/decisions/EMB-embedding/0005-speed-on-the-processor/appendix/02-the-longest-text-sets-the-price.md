@@ -67,4 +67,5 @@ None of these numbers is from Linux.
 
 ## When to try again
 
-There is nothing to try again. The form with padding has no case in which it is better.
+Only for texts of one length. There the two forms could not be told apart on Apple silicon, and Linux was not measured.
+With mixed lengths the filled rows are work that nobody reads, on every machine.
