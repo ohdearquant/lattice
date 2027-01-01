@@ -85,6 +85,10 @@ this crate rounds in its own order and can be as far from the exact value as the
 The number is written here before the comparison runs, and the 64 texts are not among the 2,048 of the comparison.
 
 Equal bits on every processor hold as in [EMB0001/D3](../0001-encoder-without-packages/ADR.md).
+For a matrix test that supplies nonfinite operands, a NaN must occur in the same places on both sides.
+Every other pair must agree bit for bit, including the sign of zero and of infinity. No such test changes the
+strict call. It returns only finite components and refuses a nonfinite result for the whole batch.
+The matrix products assume the default floating-point control settings and make no promise about status flags raised by padded rows.
 
 Violated when: one number of a vector lies further from the reference than the limit, or the limit is changed after the
 comparison has run.
@@ -211,8 +215,7 @@ Violated when: a version is published without the comparison, or the README does
 
 ## Evidence
 
-No code is written yet.
-
+- D3 tests `crates/encoder/src/tests.rs::bf16::verify_edges`, `verify_pairs` and `verify_direct`
 - D6 appendix 01
 
 ## Open

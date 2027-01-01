@@ -225,6 +225,7 @@ mod neon {
 }
 
 /// Matrix products on the matrix unit of Apple processors, from the M4 on (SME2).
+/// Fixed instruction words leave the assembler features of surrounding code unchanged.
 ///
 /// The unit adds one product to each of 16 by 16 sums at a time, in a single rounding. The sums see
 /// their products in the order of the lanes, so the bits are the same.
@@ -274,13 +275,12 @@ pub(crate) mod matrix {
         // nothing.
         unsafe {
             asm!(
-                ".arch_extension sme",
-                "mrs {mode}, svcr",
-                "mrs {saved}, tpidr2_el0",
-                "rdsvl {bytes}, #1",
-                mode = out(reg) mode,
-                saved = out(reg) saved,
-                bytes = out(reg) bytes,
+                ".inst 0xd53b4248", // mrs x8, svcr
+                ".inst 0xd53bd0a9", // mrs x9, tpidr2_el0
+                ".inst 0x04bf582a", // rdsvl x10, #1
+                out("x8") mode,
+                out("x9") saved,
+                out("x10") bytes,
                 options(nomem, nostack, preserves_flags),
             );
         }
@@ -289,6 +289,7 @@ pub(crate) mod matrix {
 
     /// Writes each group of 16 rows of `a` as `inner` columns of 16. Missing rows become zeros,
     /// because the unit starts with them.
+    #[inline(never)]
     pub(crate) fn turn(a: Rows<'_>, count: usize, inner: usize, to: &mut [f32]) {
         assert_ne!(inner, 0);
         for (group, to) in to
@@ -305,17 +306,16 @@ pub(crate) mod matrix {
             // declared as changed, v8 to v15 by name because the C ABI keeps their lower halves.
             unsafe {
                 asm!(
-                    ".arch_extension sme2",
-                    "smstart",
-                    "ptrue p0.s",
-                    "ptrue pn8.s",
+                    ".inst 0xd503477f", // smstart
+                    ".inst 0x2598e3e0", // ptrue p0.s
+                    ".inst 0x25a07810", // ptrue pn8.s
                     "mov x8, #0",
                     "2:", // 16 columns
-                    "whilelo p1.s, x8, x3",
+                    ".inst 0x25a31d01", // whilelo p1.s, x8, x3
                     "add x9, x0, x8, lsl #2",
                     "mov w12, #0",
                     "3:",
-                    "ld1w {{za0h.s[w12, 0]}}, p1/z, [x9]",
+                    ".inst 0xe09f0520", // ld1w {za0h.s[w12, 0]}, p1/z, [x9]
                     "add x9, x9, x1",
                     "add w12, w12, #1",
                     "cmp w12, w2",
@@ -325,8 +325,8 @@ pub(crate) mod matrix {
                     "sub x9, x3, x8",
                     "cmp x9, #4",
                     "b.lo 6f",
-                    "mova {{z0.s-z3.s}}, za0v.s[w12, 0:3]",
-                    "st1w {{z0.s-z3.s}}, pn8, [x4]",
+                    ".inst 0xc0868400", // mova {z0.s-z3.s}, za0v.s[w12, 0:3]
+                    ".inst 0xa060c080", // st1w {z0.s-z3.s}, pn8, [x4]
                     "add x4, x4, #256",
                     "add w12, w12, #4",
                     "add x8, x8, #4",
@@ -336,14 +336,14 @@ pub(crate) mod matrix {
                     "b.lo 4b",
                     "b 2b",
                     "6:", // the last one to three columns
-                    "st1w {{za0v.s[w12, 0]}}, p0, [x4]",
+                    ".inst 0xe0bf8080", // st1w {za0v.s[w12, 0]}, p0, [x4]
                     "add x4, x4, #64",
                     "add w12, w12, #1",
                     "add x8, x8, #1",
                     "cmp x8, x3",
                     "b.lo 6b",
                     "5:",
-                    "smstop",
+                    ".inst 0xd503467f", // smstop
                     inout("x0") from.as_ptr() => _,
                     inout("x1") a.stride * size_of::<f32>() => _,
                     inout("x2") rows => _,
@@ -456,24 +456,28 @@ pub(crate) mod matrix {
     /// [`free`] was true on this thread, and the pointers of each tile are valid: `inner` blocks of 16
     /// values at `columns` and `panel`, 16 values at `start`, and 16 at each of `rows` rows of `out`,
     /// which start `step` values apart. With `turned` they are columns, and `step` is 16.
+    #[inline(never)]
     unsafe fn sums(tiles: &[Tile; 4], inner: usize, step: usize, turned: bool) {
         macro_rules! store {
-            ($tile:literal, $out:literal, $rows:literal) => {
+            ($tile:literal, $out:literal, $rows:literal, $transfer:literal, $single:literal) => {
                 concat!(
                     "ldr x14, [x0, #",
                     $out,
                     "]\n ldr x15, [x0, #",
                     $rows,
                     "]\n mov w12, #0\n subs x15, x15, #4\n b.lo 7f\n 6:\n",
-                    "mova {{z0.s-z3.s}}, za",
+                    $transfer,
+                    " // mova {{z0.s-z3.s}}, za",
                     $tile,
                     "h.s[w12, 0:3]\n",
-                    "st1w {{z0.s}}, p0, [x14]\n add x14, x14, x2\n",
-                    "st1w {{z1.s}}, p0, [x14]\n add x14, x14, x2\n",
-                    "st1w {{z2.s}}, p0, [x14]\n add x14, x14, x2\n",
-                    "st1w {{z3.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    ".inst 0xe540e1c0 // st1w {{z0.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    ".inst 0xe540e1c1 // st1w {{z1.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    ".inst 0xe540e1c2 // st1w {{z2.s}}, p0, [x14]\n add x14, x14, x2\n",
+                    ".inst 0xe540e1c3 // st1w {{z3.s}}, p0, [x14]\n add x14, x14, x2\n",
                     "add w12, w12, #4\n subs x15, x15, #4\n b.hs 6b\n 7:\n",
-                    "adds x15, x15, #4\n b.eq 9f\n 6:\n st1w {{za",
+                    "adds x15, x15, #4\n b.eq 9f\n 6:\n ",
+                    $single,
+                    " // st1w {{za",
                     $tile,
                     "h.s[w12, 0]}}, p0, [x14]\n",
                     "add x14, x14, x2\n add w12, w12, #1\n subs x15, x15, #1\n b.ne 6b\n 9:",
@@ -481,18 +485,21 @@ pub(crate) mod matrix {
             };
         }
         macro_rules! store_columns {
-            ($tile:literal, $out:literal, $rows:literal) => {
+            ($tile:literal, $out:literal, $rows:literal, $transfer:literal, $single:literal) => {
                 concat!(
                     "ldr x14, [x0, #",
                     $out,
                     "]\n ldr x15, [x0, #",
                     $rows,
                     "]\n mov w12, #0\n subs x15, x15, #4\n b.lo 7f\n 6:\n",
-                    "mova {{z0.s-z3.s}}, za",
+                    $transfer,
+                    " // mova {{z0.s-z3.s}}, za",
                     $tile,
-                    "v.s[w12, 0:3]\n st1w {{z0.s-z3.s}}, pn8, [x14]\n",
+                    "v.s[w12, 0:3]\n .inst 0xa060c1c0 // st1w {{z0.s-z3.s}}, pn8, [x14]\n",
                     "add x14, x14, #256\n add w12, w12, #4\n subs x15, x15, #4\n b.hs 6b\n 7:\n",
-                    "adds x15, x15, #4\n b.eq 9f\n 6:\n st1w {{za",
+                    "adds x15, x15, #4\n b.eq 9f\n 6:\n ",
+                    $single,
+                    " // st1w {{za",
                     $tile,
                     "v.s[w12, 0]}}, p0, [x14]\n",
                     "add x14, x14, #64\n add w12, w12, #1\n subs x15, x15, #1\n b.ne 6b\n 9:",
@@ -502,24 +509,23 @@ pub(crate) mod matrix {
         // SAFETY: the caller checked the pointers. The unit is on only inside this block, as in `turn`.
         unsafe {
             asm!(
-                ".arch_extension sme2",
-                "smstart",
-                "ptrue p0.s",
-                "ptrue pn8.s",
+                ".inst 0xd503477f", // smstart
+                ".inst 0x2598e3e0", // ptrue p0.s
+                ".inst 0x25a07810", // ptrue pn8.s
                 "ldr x13, [x0, #16]",
-                "ld1w {{z0.s}}, p0/z, [x13]",
+                ".inst 0xa540a1a0", // ld1w {z0.s}, p0/z, [x13]
                 "ldr x13, [x0, #56]",
-                "ld1w {{z1.s}}, p0/z, [x13]",
+                ".inst 0xa540a1a1", // ld1w {z1.s}, p0/z, [x13]
                 "ldr x13, [x0, #96]",
-                "ld1w {{z2.s}}, p0/z, [x13]",
+                ".inst 0xa540a1a2", // ld1w {z2.s}, p0/z, [x13]
                 "ldr x13, [x0, #136]",
-                "ld1w {{z3.s}}, p0/z, [x13]",
+                ".inst 0xa540a1a3", // ld1w {z3.s}, p0/z, [x13]
                 "mov w12, #0",
                 "2:",
-                "mov za0h.s[w12, 0], p0/m, z0.s",
-                "mov za1h.s[w12, 0], p0/m, z1.s",
-                "mov za2h.s[w12, 0], p0/m, z2.s",
-                "mov za3h.s[w12, 0], p0/m, z3.s",
+                ".inst 0xc0800000", // mov za0h.s[w12, 0], p0/m, z0.s
+                ".inst 0xc0800024", // mov za1h.s[w12, 0], p0/m, z1.s
+                ".inst 0xc0800048", // mov za2h.s[w12, 0], p0/m, z2.s
+                ".inst 0xc080006c", // mov za3h.s[w12, 0], p0/m, z3.s
                 "add w12, w12, #1",
                 "cmp w12, #16",
                 "b.lo 2b",
@@ -530,14 +536,14 @@ pub(crate) mod matrix {
                 "subs x1, x1, #4",
                 "b.lo 4f",
                 "3:", // four terms of each sum
-                "ld1w {{z0.s-z3.s}}, pn8/z, [x3]",
-                "ld1w {{z4.s-z7.s}}, pn8/z, [x4]",
-                "ld1w {{z8.s-z11.s}}, pn8/z, [x5]",
-                "ld1w {{z12.s-z15.s}}, pn8/z, [x6]",
-                "ld1w {{z16.s-z19.s}}, pn8/z, [x7]",
-                "ld1w {{z20.s-z23.s}}, pn8/z, [x8]",
-                "ld1w {{z24.s-z27.s}}, pn8/z, [x9]",
-                "ld1w {{z28.s-z31.s}}, pn8/z, [x10]",
+                ".inst 0xa040c060", // ld1w {z0.s-z3.s}, pn8/z, [x3]
+                ".inst 0xa040c084", // ld1w {z4.s-z7.s}, pn8/z, [x4]
+                ".inst 0xa040c0a8", // ld1w {z8.s-z11.s}, pn8/z, [x5]
+                ".inst 0xa040c0cc", // ld1w {z12.s-z15.s}, pn8/z, [x6]
+                ".inst 0xa040c0f0", // ld1w {z16.s-z19.s}, pn8/z, [x7]
+                ".inst 0xa040c114", // ld1w {z20.s-z23.s}, pn8/z, [x8]
+                ".inst 0xa040c138", // ld1w {z24.s-z27.s}, pn8/z, [x9]
+                ".inst 0xa040c15c", // ld1w {z28.s-z31.s}, pn8/z, [x10]
                 "add x3, x3, #256",
                 "add x4, x4, #256",
                 "add x5, x5, #256",
@@ -546,36 +552,36 @@ pub(crate) mod matrix {
                 "add x8, x8, #256",
                 "add x9, x9, #256",
                 "add x10, x10, #256",
-                "fmopa za0.s, p0/m, p0/m, z0.s, z16.s",
-                "fmopa za1.s, p0/m, p0/m, z4.s, z20.s",
-                "fmopa za2.s, p0/m, p0/m, z8.s, z24.s",
-                "fmopa za3.s, p0/m, p0/m, z12.s, z28.s",
-                "fmopa za0.s, p0/m, p0/m, z1.s, z17.s",
-                "fmopa za1.s, p0/m, p0/m, z5.s, z21.s",
-                "fmopa za2.s, p0/m, p0/m, z9.s, z25.s",
-                "fmopa za3.s, p0/m, p0/m, z13.s, z29.s",
-                "fmopa za0.s, p0/m, p0/m, z2.s, z18.s",
-                "fmopa za1.s, p0/m, p0/m, z6.s, z22.s",
-                "fmopa za2.s, p0/m, p0/m, z10.s, z26.s",
-                "fmopa za3.s, p0/m, p0/m, z14.s, z30.s",
-                "fmopa za0.s, p0/m, p0/m, z3.s, z19.s",
-                "fmopa za1.s, p0/m, p0/m, z7.s, z23.s",
-                "fmopa za2.s, p0/m, p0/m, z11.s, z27.s",
-                "fmopa za3.s, p0/m, p0/m, z15.s, z31.s",
+                ".inst 0x80900000", // fmopa za0.s, p0/m, p0/m, z0.s, z16.s
+                ".inst 0x80940081", // fmopa za1.s, p0/m, p0/m, z4.s, z20.s
+                ".inst 0x80980102", // fmopa za2.s, p0/m, p0/m, z8.s, z24.s
+                ".inst 0x809c0183", // fmopa za3.s, p0/m, p0/m, z12.s, z28.s
+                ".inst 0x80910020", // fmopa za0.s, p0/m, p0/m, z1.s, z17.s
+                ".inst 0x809500a1", // fmopa za1.s, p0/m, p0/m, z5.s, z21.s
+                ".inst 0x80990122", // fmopa za2.s, p0/m, p0/m, z9.s, z25.s
+                ".inst 0x809d01a3", // fmopa za3.s, p0/m, p0/m, z13.s, z29.s
+                ".inst 0x80920040", // fmopa za0.s, p0/m, p0/m, z2.s, z18.s
+                ".inst 0x809600c1", // fmopa za1.s, p0/m, p0/m, z6.s, z22.s
+                ".inst 0x809a0142", // fmopa za2.s, p0/m, p0/m, z10.s, z26.s
+                ".inst 0x809e01c3", // fmopa za3.s, p0/m, p0/m, z14.s, z30.s
+                ".inst 0x80930060", // fmopa za0.s, p0/m, p0/m, z3.s, z19.s
+                ".inst 0x809700e1", // fmopa za1.s, p0/m, p0/m, z7.s, z23.s
+                ".inst 0x809b0162", // fmopa za2.s, p0/m, p0/m, z11.s, z27.s
+                ".inst 0x809f01e3", // fmopa za3.s, p0/m, p0/m, z15.s, z31.s
                 "subs x1, x1, #4",
                 "b.hs 3b",
                 "4:",
                 "adds x1, x1, #4",
                 "b.eq 8f",
                 "5:", // one term
-                "ld1w {{z0.s}}, p0/z, [x3]",
-                "ld1w {{z4.s}}, p0/z, [x4]",
-                "ld1w {{z8.s}}, p0/z, [x5]",
-                "ld1w {{z12.s}}, p0/z, [x6]",
-                "ld1w {{z16.s}}, p0/z, [x7]",
-                "ld1w {{z20.s}}, p0/z, [x8]",
-                "ld1w {{z24.s}}, p0/z, [x9]",
-                "ld1w {{z28.s}}, p0/z, [x10]",
+                ".inst 0xa540a060", // ld1w {z0.s}, p0/z, [x3]
+                ".inst 0xa540a084", // ld1w {z4.s}, p0/z, [x4]
+                ".inst 0xa540a0a8", // ld1w {z8.s}, p0/z, [x5]
+                ".inst 0xa540a0cc", // ld1w {z12.s}, p0/z, [x6]
+                ".inst 0xa540a0f0", // ld1w {z16.s}, p0/z, [x7]
+                ".inst 0xa540a114", // ld1w {z20.s}, p0/z, [x8]
+                ".inst 0xa540a138", // ld1w {z24.s}, p0/z, [x9]
+                ".inst 0xa540a15c", // ld1w {z28.s}, p0/z, [x10]
                 "add x3, x3, #64",
                 "add x4, x4, #64",
                 "add x5, x5, #64",
@@ -584,26 +590,26 @@ pub(crate) mod matrix {
                 "add x8, x8, #64",
                 "add x9, x9, #64",
                 "add x10, x10, #64",
-                "fmopa za0.s, p0/m, p0/m, z0.s, z16.s",
-                "fmopa za1.s, p0/m, p0/m, z4.s, z20.s",
-                "fmopa za2.s, p0/m, p0/m, z8.s, z24.s",
-                "fmopa za3.s, p0/m, p0/m, z12.s, z28.s",
+                ".inst 0x80900000", // fmopa za0.s, p0/m, p0/m, z0.s, z16.s
+                ".inst 0x80940081", // fmopa za1.s, p0/m, p0/m, z4.s, z20.s
+                ".inst 0x80980102", // fmopa za2.s, p0/m, p0/m, z8.s, z24.s
+                ".inst 0x809c0183", // fmopa za3.s, p0/m, p0/m, z12.s, z28.s
                 "subs x1, x1, #1",
                 "b.ne 5b",
                 "8:",
                 "cbnz x17, 20f",
-                store!(0, 24, 32),
-                store!(1, 64, 72),
-                store!(2, 104, 112),
-                store!(3, 144, 152),
+                store!(0, 24, 32, ".inst 0xc0860400", ".inst 0xe0bf01c0"),
+                store!(1, 64, 72, ".inst 0xc0860420", ".inst 0xe0bf01c4"),
+                store!(2, 104, 112, ".inst 0xc0860440", ".inst 0xe0bf01c8"),
+                store!(3, 144, 152, ".inst 0xc0860460", ".inst 0xe0bf01cc"),
                 "b 21f",
                 "20:",
-                store_columns!(0, 24, 32),
-                store_columns!(1, 64, 72),
-                store_columns!(2, 104, 112),
-                store_columns!(3, 144, 152),
+                store_columns!(0, 24, 32, ".inst 0xc0868400", ".inst 0xe0bf81c0"),
+                store_columns!(1, 64, 72, ".inst 0xc0868420", ".inst 0xe0bf81c4"),
+                store_columns!(2, 104, 112, ".inst 0xc0868440", ".inst 0xe0bf81c8"),
+                store_columns!(3, 144, 152, ".inst 0xc0868460", ".inst 0xe0bf81cc"),
                 "21:",
-                "smstop",
+                ".inst 0xd503467f", // smstop
                 inout("x0") tiles.as_ptr() => _,
                 inout("x1") inner => _,
                 inout("x2") step * size_of::<f32>() => _,
@@ -615,6 +621,270 @@ pub(crate) mod matrix {
             );
         }
     }
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "aarch64", target_os = "macos", target_endian = "little")
+))]
+/// Multiply turned f32 rows by panels of BF16 words, in increasing inner order.
+/// Both inputs are packed in groups of 16. Row `i` of the left input at step `k` is
+/// at `(i / 16 * inner + k) * 16 + i % 16`. Column `j` of the right input uses
+/// the same index with `j` in place of `i`. A BF16 word holds the upper 16 bits
+/// of the f32 value. The output stride counts f32 values.
+///
+/// Returns true if this thread used the matrix unit. Otherwise the same turned
+/// operands are multiplied with scalar f32 fused operations.
+///
+/// # Panics
+///
+/// The row count must be in 1..=32. The supported inner sizes are 4, 8, 64,
+/// 256, 512, 1024 and 2048. Column counts are 64, 128, 512, 768, 1024 or 2048.
+/// The stride must be between the column count and 4096. The left slice must
+/// cover the rows rounded up to 16, the right slice exactly one matrix and
+/// the output through the last column of the last row.
+pub fn multiply_bf16(
+    a: &[f32],
+    b: &[u16],
+    out: &mut [f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    stride: usize,
+) -> bool {
+    bf16_product::<true>(a, b, out, rows, inner, cols, stride)
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "aarch64", target_os = "macos", target_endian = "little")
+))]
+#[inline(never)]
+pub(crate) fn bf16_product<const TRY_UNIT: bool>(
+    a: &[f32],
+    b: &[u16],
+    out: &mut [f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    stride: usize,
+) -> bool {
+    use crate::kernels::PANEL;
+    const _: () = assert!(PANEL == 16);
+    assert!((1..=32).contains(&rows));
+    assert!(matches!(inner, 4 | 8 | 64 | 256 | 512 | 1024 | 2048));
+    assert!(matches!(cols, 64 | 128 | 512 | 768 | 1024 | 2048));
+    assert!(a.len() >= inner * rows.next_multiple_of(16));
+    assert_eq!(b.len(), inner * cols);
+    assert!((cols..=4096).contains(&stride));
+    assert!(out.len() >= (rows - 1) * stride + cols);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
+    if TRY_UNIT && matrix::free() {
+        use std::arch::asm;
+        if rows > 16 {
+            // SAFETY: SME2 is free on this thread with 64-byte streaming vectors. The bounded
+            // multiples above give four inner steps per iteration, reading 256 bytes per A group
+            // and 128 per B panel. As in turn, all vector registers are declared clobbered.
+            // The final row ends at (rows-1)*stride + cols. smstop leaves SM and ZA off as checked.
+            unsafe {
+                asm!(
+                    ".inst 0xd503477f", // smstart
+                    ".inst 0x2598e3e0", // ptrue p0.s
+                    ".inst 0x25a07810", // ptrue pn8.s
+                    ".inst 0x25607811", // ptrue pn9.h
+                    ".inst 0x2538c01f", // mov z31.b, #0
+                    "2:",
+                    ".inst 0xc00800ff", // zero {za}
+                    "mov x8, x0",
+                    "add x9, x1, x4",
+                    "add x10, x0, x4, lsl #1",
+                    "mov x13, x3",
+                    "3:",
+                    ".inst 0xa040c100", // ld1w {z0.s-z3.s}, pn8/z, [x8]
+                    ".inst 0xa040c144", // ld1w {z4.s-z7.s}, pn8/z, [x10]
+                    ".inst 0xa0402428", // ld1h {z8.h, z9.h}, pn9/z, [x1]
+                    ".inst 0xa040252a", // ld1h {z10.h, z11.h}, pn9/z, [x9]
+                    "add x8, x8, #256",
+                    "add x10, x10, #256",
+                    "add x1, x1, #128",
+                    "add x9, x9, #128",
+                    ".inst 0x056863ec", // zip1 z12.h, z31.h, z8.h
+                    ".inst 0x056a63ed", // zip1 z13.h, z31.h, z10.h
+                    ".inst 0x056867ee", // zip2 z14.h, z31.h, z8.h
+                    ".inst 0x056a67ef", // zip2 z15.h, z31.h, z10.h
+                    ".inst 0x808c0000", // fmopa za0.s, p0/m, p0/m, z0.s, z12.s
+                    ".inst 0x808d0001", // fmopa za1.s, p0/m, p0/m, z0.s, z13.s
+                    ".inst 0x808c0082", // fmopa za2.s, p0/m, p0/m, z4.s, z12.s
+                    ".inst 0x808d0083", // fmopa za3.s, p0/m, p0/m, z4.s, z13.s
+                    ".inst 0x056963f0", // zip1 z16.h, z31.h, z9.h
+                    ".inst 0x056b63f1", // zip1 z17.h, z31.h, z11.h
+                    ".inst 0x808e0020", // fmopa za0.s, p0/m, p0/m, z1.s, z14.s
+                    ".inst 0x808f0021", // fmopa za1.s, p0/m, p0/m, z1.s, z15.s
+                    ".inst 0x808e00a2", // fmopa za2.s, p0/m, p0/m, z5.s, z14.s
+                    ".inst 0x808f00a3", // fmopa za3.s, p0/m, p0/m, z5.s, z15.s
+                    ".inst 0x056967f2", // zip2 z18.h, z31.h, z9.h
+                    ".inst 0x056b67f3", // zip2 z19.h, z31.h, z11.h
+                    ".inst 0x80900040", // fmopa za0.s, p0/m, p0/m, z2.s, z16.s
+                    ".inst 0x80910041", // fmopa za1.s, p0/m, p0/m, z2.s, z17.s
+                    ".inst 0x809000c2", // fmopa za2.s, p0/m, p0/m, z6.s, z16.s
+                    ".inst 0x809100c3", // fmopa za3.s, p0/m, p0/m, z6.s, z17.s
+                    ".inst 0x80920060", // fmopa za0.s, p0/m, p0/m, z3.s, z18.s
+                    ".inst 0x80930061", // fmopa za1.s, p0/m, p0/m, z3.s, z19.s
+                    ".inst 0x809200e2", // fmopa za2.s, p0/m, p0/m, z7.s, z18.s
+                    ".inst 0x809300e3", // fmopa za3.s, p0/m, p0/m, z7.s, z19.s
+                    "subs x13, x13, #4",
+                    "b.ne 3b",
+                    "mov x1, x9",
+                    "mov w12, #0",
+                    "mov x14, x2",
+                    "4:",
+                    ".inst 0xe0bf01c0", // st1w {za0h.s[w12, 0]}, p0, [x14]
+                    "add x15, x14, #64",
+                    ".inst 0xe0bf01e4", // st1w {za1h.s[w12, 0]}, p0, [x15]
+                    "add x14, x14, x6",
+                    "add w12, w12, #1",
+                    "cmp w12, #16",
+                    "b.lo 4b",
+                    "mov w12, #0",
+                    "5:",
+                    ".inst 0xe0bf01c8", // st1w {za2h.s[w12, 0]}, p0, [x14]
+                    "add x15, x14, #64",
+                    ".inst 0xe0bf01ec", // st1w {za3h.s[w12, 0]}, p0, [x15]
+                    "add x14, x14, x6",
+                    "add w12, w12, #1",
+                    "cmp x12, x5",
+                    "b.lo 5b",
+                    "add x2, x2, #128",
+                    "subs x7, x7, #1",
+                    "b.ne 2b",
+                    ".inst 0xd503467f", // smstop
+                    in("x0") a.as_ptr(),
+                    inout("x1") b.as_ptr()=>_,
+                    inout("x2") out.as_mut_ptr()=>_,
+                    in("x3") inner,
+                    in("x4") inner*32,
+                    in("x5") rows-16,
+                    in("x6") stride*4,
+                    inout("x7") cols/32=>_,
+                    out("v8") _,out("v9") _,out("v10") _,out("v11") _,
+                    out("v12") _,out("v13") _,out("v14") _,out("v15") _,
+                    clobber_abi("C"),
+                    options(nostack)
+                );
+            }
+            return true;
+        }
+        // SAFETY: SME2 is free with the same vector length and clobbers. Four inner
+        // steps read 256 bytes from the only A group and 128 from each of four B panels.
+        // The final row ends at (rows-1)*stride + cols. smstop leaves SM and ZA off as checked.
+        unsafe {
+            asm!(
+                ".inst 0xd503477f", // smstart
+                ".inst 0x2598e3e0", // ptrue p0.s
+                ".inst 0x25a07810", // ptrue pn8.s
+                ".inst 0x25607811", // ptrue pn9.h
+                ".inst 0x2538c01f", // mov z31.b, #0
+                "2:",
+                ".inst 0xc00800ff", // zero {za}
+                "mov x8, x0",
+                "add x9, x1, x4",
+                "add x10, x9, x4",
+                "add x11, x10, x4",
+                "mov x13, x3",
+                "3:",
+                ".inst 0xa040c100", // ld1w {z0.s-z3.s}, pn8/z, [x8]
+                ".inst 0xa0402424", // ld1h {z4.h, z5.h}, pn9/z, [x1]
+                ".inst 0xa0402526", // ld1h {z6.h, z7.h}, pn9/z, [x9]
+                ".inst 0xa0402548", // ld1h {z8.h, z9.h}, pn9/z, [x10]
+                ".inst 0xa040256a", // ld1h {z10.h, z11.h}, pn9/z, [x11]
+                "add x8, x8, #256",
+                "add x1, x1, #128",
+                "add x9, x9, #128",
+                "add x10, x10, #128",
+                "add x11, x11, #128",
+                ".inst 0x056463ec", // zip1 z12.h, z31.h, z4.h
+                ".inst 0x056663ed", // zip1 z13.h, z31.h, z6.h
+                ".inst 0x056863ee", // zip1 z14.h, z31.h, z8.h
+                ".inst 0x056a63ef", // zip1 z15.h, z31.h, z10.h
+                ".inst 0x056467f0", // zip2 z16.h, z31.h, z4.h
+                ".inst 0x056667f1", // zip2 z17.h, z31.h, z6.h
+                ".inst 0x056867f2", // zip2 z18.h, z31.h, z8.h
+                ".inst 0x056a67f3", // zip2 z19.h, z31.h, z10.h
+                ".inst 0x808c0000", // fmopa za0.s, p0/m, p0/m, z0.s, z12.s
+                ".inst 0x808d0001", // fmopa za1.s, p0/m, p0/m, z0.s, z13.s
+                ".inst 0x808e0002", // fmopa za2.s, p0/m, p0/m, z0.s, z14.s
+                ".inst 0x808f0003", // fmopa za3.s, p0/m, p0/m, z0.s, z15.s
+                ".inst 0x056563f4", // zip1 z20.h, z31.h, z5.h
+                ".inst 0x056763f5", // zip1 z21.h, z31.h, z7.h
+                ".inst 0x056963f6", // zip1 z22.h, z31.h, z9.h
+                ".inst 0x056b63f7", // zip1 z23.h, z31.h, z11.h
+                ".inst 0x80900020", // fmopa za0.s, p0/m, p0/m, z1.s, z16.s
+                ".inst 0x80910021", // fmopa za1.s, p0/m, p0/m, z1.s, z17.s
+                ".inst 0x80920022", // fmopa za2.s, p0/m, p0/m, z1.s, z18.s
+                ".inst 0x80930023", // fmopa za3.s, p0/m, p0/m, z1.s, z19.s
+                ".inst 0x056567f8", // zip2 z24.h, z31.h, z5.h
+                ".inst 0x056767f9", // zip2 z25.h, z31.h, z7.h
+                ".inst 0x056967fa", // zip2 z26.h, z31.h, z9.h
+                ".inst 0x056b67fb", // zip2 z27.h, z31.h, z11.h
+                ".inst 0x80940040", // fmopa za0.s, p0/m, p0/m, z2.s, z20.s
+                ".inst 0x80950041", // fmopa za1.s, p0/m, p0/m, z2.s, z21.s
+                ".inst 0x80960042", // fmopa za2.s, p0/m, p0/m, z2.s, z22.s
+                ".inst 0x80970043", // fmopa za3.s, p0/m, p0/m, z2.s, z23.s
+                ".inst 0x80980060", // fmopa za0.s, p0/m, p0/m, z3.s, z24.s
+                ".inst 0x80990061", // fmopa za1.s, p0/m, p0/m, z3.s, z25.s
+                ".inst 0x809a0062", // fmopa za2.s, p0/m, p0/m, z3.s, z26.s
+                ".inst 0x809b0063", // fmopa za3.s, p0/m, p0/m, z3.s, z27.s
+                "subs x13, x13, #4",
+                "b.ne 3b",
+                "mov x1, x11",
+                "mov w12, #0",
+                "mov x14, x2",
+                "4:",
+                ".inst 0xe0bf01c0", // st1w {za0h.s[w12, 0]}, p0, [x14]
+                "add x15, x14, #64",
+                ".inst 0xe0bf01e4", // st1w {za1h.s[w12, 0]}, p0, [x15]
+                "add x15, x14, #128",
+                ".inst 0xe0bf01e8", // st1w {za2h.s[w12, 0]}, p0, [x15]
+                "add x15, x14, #192",
+                ".inst 0xe0bf01ec", // st1w {za3h.s[w12, 0]}, p0, [x15]
+                "add x14, x14, x6",
+                "add w12, w12, #1",
+                "cmp x12, x5",
+                "b.lo 4b",
+                "add x2, x2, #256",
+                "subs x7, x7, #1",
+                "b.ne 2b",
+                ".inst 0xd503467f", // smstop
+                in("x0") a.as_ptr(),
+                inout("x1") b.as_ptr()=>_,
+                inout("x2") out.as_mut_ptr()=>_,
+                in("x3") inner,
+                in("x4") inner*32,
+                in("x5") rows,
+                in("x6") stride*4,
+                inout("x7") cols/64=>_,
+                out("v8") _,out("v9") _,out("v10") _,out("v11") _,
+                out("v12") _,out("v13") _,out("v14") _,out("v15") _,
+                clobber_abi("C"),
+                options(nostack)
+            );
+        }
+        return true;
+    }
+    // The unit can become unavailable after the rows were turned.
+    // In that layout the lanes of a group are adjacent for each inner position.
+    for i in 0..rows {
+        for j in 0..cols {
+            let mut sum = 0.0f32;
+            for k in 0..inner {
+                let x = a[(i / PANEL * inner + k) * PANEL + i % PANEL];
+                let y = b[(j / PANEL * inner + k) * PANEL + j % PANEL];
+                sum = x.mul_add(f32::from_bits(u32::from(y) << 16), sum);
+            }
+            out[i * stride + j] = sum;
+        }
+    }
+    false
 }
 
 mod array {
@@ -1011,15 +1281,15 @@ fn a_thread_that_uses_the_matrix_unit_gets_the_lanes() {
     }
     assert!(matrix::free());
     // SAFETY: the unit is present. Turning its sums on and off changes no register of the lanes.
-    unsafe { asm!(".arch_extension sme", "smstart za", options(nostack)) };
+    unsafe { asm!(".inst 0xd503457f // smstart za", options(nostack)) };
     let while_on = matrix::free();
     // SAFETY: as above.
-    unsafe { asm!(".arch_extension sme", "smstop za", options(nostack)) };
+    unsafe { asm!(".inst 0xd503447f // smstop za", options(nostack)) };
     let mark = 1_u64;
     // SAFETY: the pointer in this register is only compared with 0 before it is reset.
-    unsafe { asm!(".arch_extension sme", "msr tpidr2_el0, {}", in(reg) &raw const mark) };
+    unsafe { asm!(".inst 0xd51bd0a8 // msr tpidr2_el0, x8", in("x8") &raw const mark) };
     let while_owed = matrix::free();
     // SAFETY: as above.
-    unsafe { asm!(".arch_extension sme", "msr tpidr2_el0, xzr") };
+    unsafe { asm!(".inst 0xd51bd0bf // msr tpidr2_el0, xzr") };
     assert!(!while_on && !while_owed && matrix::free());
 }
