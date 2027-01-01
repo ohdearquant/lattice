@@ -239,10 +239,11 @@ service returns that initialization failure rather than silently starting a fres
 
 `ensure_loaded` is the explicit preload hook. It performs the same lazy initialization as the
 first embedding request without an encoding pass. For BERT-family variants, the loader delegates
-to the inference crate's pretrained-model path. Qwen variants require a local model directory:
-`LATTICE_QWEN_MODEL_DIR` takes precedence, otherwise the service looks below
-`$HOME/.lattice/models` using the variant's Qwen directory name. Missing Qwen files produce
-`EmbedError::ModelInitialization` with download guidance.
+to the inference crate's pretrained-model path. Qwen variants and EmbeddingGemma 2 require a local
+model directory: `LATTICE_QWEN_MODEL_DIR` or `LATTICE_EMBEDDINGGEMMA2_MODEL_DIR` takes precedence,
+otherwise the service looks for the model's name below `LATTICE_MODEL_CACHE`, or below
+`$HOME/.lattice/models` if that is not set. Missing files produce `EmbedError::ModelInitialization`
+with the command that downloads them.
 
 ### Architecture-specific encode paths
 

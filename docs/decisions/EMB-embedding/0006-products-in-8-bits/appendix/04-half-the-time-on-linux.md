@@ -21,7 +21,10 @@ Three programs: the old 32-bit product, the new one, and the new one with the tw
 
 A virtual machine with Linux 6.18 on arm64, 8 processors, on a computer with an Apple M5 Pro. The model is
 `multilingual-e5-small`, with twelve layers of width 384. The program is `crates/models/bert/examples/encoder_cost.rs`.
-It gives the median of 21 single texts and of 5 batches.
+For each single text it encodes once without timing and gives the median of 21 repeats of the same text. For the batches
+it does the same with 5 repeats. A batch is two documents, 16 times each. Its time includes the start and the end of the
+threads. The table has that time divided by 32, so it shows how many texts pass in a second and not how long one text
+waits.
 
 One process at a time: four for each 32-bit product and two for 8 bits, mixed. The load of the machine at each start was
 between 1.15 and 1.65, left by the process before. It was written down before the run that the 8-bit rows decide
@@ -31,14 +34,14 @@ nothing, because they change the vectors.
 
 Median over the processes in milliseconds. The ratio is 8 bits against the new 32-bit product.
 
-| text                              | old, 32 bits | new, 32 bits | 8 bits | ratio |
-| --------------------------------- | -----------: | -----------: | -----: | ----: |
-| question of 12 tokens             |        12.26 |         5.84 |   2.88 |  0.49 |
-| question of 17 tokens             |        17.99 |         9.44 |   4.62 |  0.49 |
-| document of 205 tokens            |       228.07 |       110.84 |  61.55 |  0.56 |
-| document of 293 tokens            |       336.99 |       166.66 |  96.84 |  0.58 |
-| one of 32 documents, one thread   |       311.20 |       162.28 |  85.79 |  0.53 |
-| one of 32 documents, four threads |        81.73 |        41.96 |  22.72 |  0.54 |
+| text                                | old, 32 bits | new, 32 bits | 8 bits | ratio |
+| ----------------------------------- | -----------: | -----------: | -----: | ----: |
+| question of 12 tokens               |        12.26 |         5.84 |   2.88 |  0.49 |
+| question of 17 tokens               |        17.99 |         9.44 |   4.62 |  0.49 |
+| document of 205 tokens              |       228.07 |       110.84 |  61.55 |  0.56 |
+| document of 293 tokens              |       336.99 |       166.66 |  96.84 |  0.58 |
+| batch of 32, one thread, for each   |       311.20 |       162.28 |  85.79 |  0.53 |
+| batch of 32, four threads, for each |        81.73 |        41.96 |  22.72 |  0.54 |
 
 The two processes in 8 bits differed by at most 1.4 percent. At the end of a run the program held 614,764 kB with 32
 bits and 624,084 kB with 8 bits.

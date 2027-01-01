@@ -41,11 +41,11 @@ A layer multiplies every token by four fixed matrices. This is the count for a w
 
 ## Assumptions
 
-| id | statement                                                               | where it was read                                                                      | fails with it |
-| -- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------- |
-| A1 | The two feed-forward products are two thirds of the multiplications.    | the table above, for this shape only                                                   | D3            |
-| A2 | A result on two English sets says enough about retrieval with a model.  | [appendix 03](appendix/03-two-products-in-8-bits.md), which has no other language      | D5            |
-| A3 | One run of the quality test moves by about 0.0012 in nDCG@10 by chance. | [appendix 03](appendix/03-two-products-in-8-bits.md), five runs for each of two models | D5            |
+| id | statement                                                              | where it was read                                                                      | fails with it |
+| -- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------- |
+| A1 | The two feed-forward products are two thirds of the multiplications.   | the table above, for this shape only                                                   | D3            |
+| A2 | A result on two English sets says enough about retrieval with a model. | [appendix 03](appendix/03-two-products-in-8-bits.md), which has no other language      | D5            |
+| A3 | Moving the input by one last digit moves nDCG@10 by about 0.0012.      | [appendix 03](appendix/03-two-products-in-8-bits.md), five runs for each of two models | D5            |
 
 ## Decisions
 
@@ -67,8 +67,9 @@ Each row of a matrix is rounded to whole steps of its own scale. The sums are ex
 fraction is rounded once in a fixed order. So a plain loop and each fast kernel give the same bits
 ([appendix 06](appendix/06-the-arithmetic.md)).
 
-This has two uses. A kernel is tested for equality and not for closeness. And the quality that was measured on one
-machine is the quality of these products on every machine.
+This has two uses. A kernel is tested for equality and not for closeness. And a product adds no difference between two
+machines when the same input and the same weights go in. It does not promise the same order of results from a whole
+model on both, because the parts in 32 bits can still differ in their last digits.
 
 Each row of the input has a scale of its own too. One scale for the whole input would be simpler, but then the vector of
 a text would depend on the other texts in the batch.
@@ -115,18 +116,24 @@ The test runs the same texts in 32 bits and in 8 bits and looks at the first ten
 The mean over the questions decides. The interval that holds 95 percent of the values, when the questions are drawn
 again at random, is written beside it in the same sentence. A limit is not moved after a number is known.
 
-A result that is closer than 0.003 to a limit is measured again with inputs that are moved by at most one last digit, at
-least four times, and the mean of all runs decides. One run alone moves too much for that.
+A result that is closer than 0.003 to a limit is measured again with inputs that are moved by at most one last digit.
+The number of these runs, at least four, is fixed before the first one is scored. The mean of all runs decides, because
+one run alone moves too much. The limits are older than the runs in the appendices. This rule about repeats is not: it
+was written with this record.
+
+The interval of one run says nothing about the mean of several. For that mean, the change of each question is averaged
+over the runs first, and then the questions are drawn again. The five-run means in appendices 01 and 03 have no such
+interval, because the values for each question were not kept.
 
 Three models have passed with the feed-forward products in 8 bits: `bge-small-en-v1.5`, `all-MiniLM-L6-v2` and, for
 sorting again, `ms-marco-MiniLM-L-6-v2` ([appendix 03](appendix/03-two-products-in-8-bits.md)). No other model is
 accepted.
 
-Violated when: a model is offered in 8 bits without this test, or a number is given without its interval.
+Violated when: a model is offered in 8 bits without this test, or a new number is given without its interval.
 
 ### D6: multilingual-e5-small stays in 32 bits
 
-It lost 0.0060 in nDCG@10 on ArguAna, as the mean of five runs, and the limit is 0.005
+It lost 0.0060 in nDCG@10 on ArguAna, as the mean of five runs without an interval, and the limit is 0.005
 ([appendix 01](appendix/01-a-model-that-loses-on-long-questions.md)). Two other forms did not help. The reason is in the
 model: its scores lie so close together that even a small error changes the order
 ([appendix 02](appendix/02-close-scores-make-small-errors-count.md)).
@@ -170,8 +177,8 @@ Violated when: the call succeeds on a processor for which there is no kernel.
 
 ## Consequences
 
-- A caller loses a little quality that was measured and builds the store again. In return the products are faster. For
-  a whole model this was shown only with `multilingual-e5-small`, and not yet with the models that passed (Open).
+- A caller loses a little quality that was measured and builds the store again. In return the products are faster. For a
+  whole model this was shown only with `multilingual-e5-small`, and not yet with the models that passed (Open).
 - There are two families of products to keep up. The plain loop says what the second one means.
 - The gain in memory is not shown. In the run on Linux the 8-bit model held 9 MB more at the end than the 32-bit one.
 - Every new model needs the test of quality, and the data for it may not be passed on. They are downloaded for the test.

@@ -14,8 +14,10 @@ needs the test of quality again.
 
 For an input row `a` and a row `w` of weights, both with k numbers:
 
-1. **Weights.** `s_w` is the largest magnitude in `w` divided by 127. Every weight is rounded to whole steps of `s_w`,
-   from -127 to 127. This happens once, when the model is loaded. A weight that is not finite is refused.
+1. **Weights.** `s_w` is the largest magnitude in `w` divided by 127. Every weight is divided by `s_w` and rounded to
+   the nearest whole number from -127 to 127, and halves go away from zero. A row of zeros has the scale 1. For a row so
+   small that `s_w` was rounded down, the next larger number is taken. This happens once, when the model is loaded. A
+   weight that is not finite is refused.
 2. **Input.** `s_a` is the largest magnitude in `a` divided by 127. A number x becomes x times (127 divided by the
    largest magnitude), rounded to the nearest whole number, and halves go to the even one.
 3. **Sum.** The products of the two rows of steps are added in 32-bit whole numbers. The sum is exact.
@@ -40,8 +42,17 @@ The order of the sums does not matter, because they are exact. Every other step 
 
 ## How far an output can be off
 
-At most the sum over all columns of `|a| * s_w / 2 + (|w| + s_w / 2) * s_a / 2`. The tests allow one part in 10,000 more
-for the steps in 32 bits.
+The sum over all columns of `|a| * s_w / 2 + (|w| + s_w / 2) * s_a / 2` is a limit under three conditions: every number
+of both rows is finite, each rounded number is within half a step of its original, and the product is computed exactly.
+It is the error of the product before the bias is added.
+
+The steps in 32 bits add a little. The test allows one part in 10,000 more, for its own samples of ordinary size. That
+is no limit for every input. Two cases are outside it, both with very small numbers:
+
+- An input row whose largest magnitude is below 2^-120 counts as zero, so its whole product is lost. With one column, an
+  input of 2^-121 and a weight of 127, the error is 127 times the sum above.
+- The product of the two scales can be too small for 32 bits. With one column and 2^-70 on both sides the output is 0,
+  although 2^-140 could be stored.
 
 ## Memory
 

@@ -71,7 +71,8 @@ by +0.00443 (+0.00115 to +0.00801), and Recall@10 from 0.54234 by +0.00526 (-0.0
 
 ## Outcome
 
-One run looked like a narrow pass. The mean of five is a miss. The model stays in 32 bits (D6).
+One run looked like a narrow pass. The mean of five is a miss. An interval for that mean is not available, because the
+values for each question were not kept. The model stays in 32 bits (D6).
 
 The third form had to be better by 0.0015 to be built. It was worse by 0.0015.
 
@@ -81,7 +82,8 @@ See [appendix 02](02-close-scores-make-small-errors-count.md).
 
 The one run of the copied way, with -0.0025 where the kernels gave -0.0049, looked like a fault in the copy. The copy
 agrees with the kernels to 0.0000072 of the largest number of a row, and its mean over four seeds is 0.0006 from theirs.
-It was chance. The table of the parts is therefore one run of each, and it cannot put the parts in an order.
+So the single run does not show a fault. Runs with moved inputs differ by as much as that, and why this one came out
+where it did was not looked for. The table of the parts has one run of each, so it cannot put the parts in an order.
 
 ## Not measured
 

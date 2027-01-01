@@ -15,7 +15,9 @@ successor.
   tests and issues cite the id, never a path.
 - **Decisions** says what holds now. **Evidence** names the test, bench or appendix that would show each
   decision broken. **Open** lists what is not settled.
-- An appendix of kind `evidence` is never edited after it lands. A newer measurement is a new file.
+- An appendix of kind `evidence` is never edited after it lands. A newer measurement is a new file. An appendix
+  of kind `specification` holds the exact form of something, such as a file or a response. It says what holds
+  now and changes together with the code.
 - An experiment page answers the same questions each time: what was asked, what changed, on which machine,
   the numbers, the outcome, the cause if it was measured, what was not measured, and when it is worth
   trying again.

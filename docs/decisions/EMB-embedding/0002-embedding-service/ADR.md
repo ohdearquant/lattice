@@ -129,9 +129,9 @@ The cache knows no callers and admits everyone who reaches it. An application th
 every request before the cache, whether the vector is there or not. A service that checks its callers itself does not go
 behind this cache, because a text that is found never reaches it.
 
-The promise covers a vector that is in the cache when the request arrives. A text whose entry was dropped is computed
-again. Two requests that miss the same text at the same time both compute it, and joining them is the work of the
-application.
+The promise covers a vector that is in the cache when the cache looks for it. A text whose entry was dropped before that
+moment is computed again. Two requests that miss the same text at the same time both compute it, and joining them is the
+work of the application.
 
 Violated when: a text that was found is computed again, or a request that was answered in part returns in another order.
 
@@ -211,12 +211,11 @@ Paths are relative to `crates/embed/src`.
 
 ## Open
 
-- D3: no test loads a model with files missing and then asks the same service again. `lattice-embed`.
-- D4: no test holds the sentence about the thread of the encoding. It was read in `NativeEmbeddingService::encode_prepared`.
-  `lattice-embed`.
-- D6: the time of computing a key. Appendix 01 starts with the key already there. `lattice-embed`.
-- D6: a direct call of `EmbeddingCache::get_many` on a cache that is off still returns a list of empty places.
-  `lattice-embed`.
+- D3: no test loads a model with files missing and then asks the same service again. Issue 4129.
+- D4: no test holds the sentence about the thread of the encoding. It was read in
+  `NativeEmbeddingService::encode_prepared`. Issue 4129.
+- D6: the time of computing a key. Appendix 01 starts with the key already there. Issue 4129.
+- D6: a direct call of `EmbeddingCache::get_many` on a cache that is off still returns a list of empty places. Issue 4129.
 
 ## References
 

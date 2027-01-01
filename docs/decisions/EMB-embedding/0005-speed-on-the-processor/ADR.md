@@ -63,14 +63,17 @@ parts, in the same order. A single text that needs more by itself is refused.
 
 What comes on top is bounded where texts enter, before they are turned into tokens or before the model runs:
 
-| entry                      | limit for one call or request             | above it                             |
-| -------------------------- | ----------------------------------------- | ------------------------------------ |
-| `lattice-embed`            | 1,000 texts, each of at most 32,768 bytes | an error, and nothing is computed    |
-| `/v1/embeddings` over HTTP | 32,768 tokens in all texts together       | an error, and the model does not run |
+| entry                              | limit for one call or request             | above it                             |
+| ---------------------------------- | ----------------------------------------- | ------------------------------------ |
+| `lattice-embed`, native and cached | 1,000 texts, each of at most 32,768 bytes | an error, and nothing is computed    |
+| `/v1/embeddings` over HTTP         | 1 MiB for the whole request               | an error, and no text is looked at   |
+| `/v1/embeddings` over HTTP         | 32,768 tokens in all texts together       | an error, and the model does not run |
 
-A server works on at most four such requests at a time and answers a further one with `server_busy`. Calls inside one
-program are not counted together: an application that makes several at once adds their memory itself. `BertModel` and
-its `encode_batch` take any number of texts, so a caller that goes past `lattice-embed` sets the limit.
+Each server works on at most four encoding jobs at once. A request that finds all four places taken is answered with
+`server_busy`. `lattice_serve` counts the tokens of a request before it asks for a place, and the command
+`lattice serve` counts them after. Calls inside one program are not counted together: an application that makes several
+at once adds their memory itself. `BertModel` and its `encode_batch` take any number of texts, so a caller that goes
+past `lattice-embed` sets the limit.
 
 Violated when: a short text costs more because a long one is in the same batch, a vector depends on the other texts by
 more than these limits, or an entry in the table computes a request above its limit.
@@ -97,11 +100,12 @@ platform that shows a gain.
 Two cargo features send every product with more than one row to the crate `gemm`: `x86-gemm` and `aarch64-gemm`. The
 product then runs on the calling thread alone.
 
-These numbers are for `x86-gemm`, from one x86-64 machine (Zen 4). On one core it takes 0.29 to 0.65 of the time, and
-the shorter the text, the smaller the gain. On eight cores with 32 or more texts at once it takes 1.27 to 1.93 times as
-long, because the ordinary product uses all eight and this one does not. So the feature is right there for a program
-that embeds one text at a time or has one core, and wrong for filling a store on a large machine. For `aarch64-gemm`
-there is no such measurement (D4).
+These numbers are for `x86-gemm`, from one x86-64 machine (Zen 4) in October 2026. In November our own product for AVX2
+became about twice as fast ([#2896](https://github.com/ohdearquant/lattice/pull/2896)), and the comparison has not been
+made again. On one core it took 0.29 to 0.65 of the time, and the shorter the text, the smaller the gain. On eight
+cores with 32 or more texts at once it took 1.27 to 1.93 times as long, because the ordinary product uses all eight and
+this one does not. So the feature is right there for a program that embeds one text at a time or has one core, and wrong
+for filling a store on a large machine. For `aarch64-gemm` there is no such measurement (D4).
 
 It does not become the default before it can share out its work. `gemm` has threads of its own, but each of them
 allocates memory in every call, which the inner loop of a model must not do. The version is pinned to 0.18.2, and a test
@@ -208,10 +212,13 @@ weights. Without them they are skipped.
 - D1 test `bert/tests.rs::packed_encode_checks_working_set_before_allocating_forward_buffers`
 - D1 test `crates/embed/src/service/tests.rs::test_native_service_ascii_text_too_long_reports_bytes`, for the length of
   one text
+- D1 tests `crates/embed/src/service/tests.rs::native_batch_limit_precedes_loading` and
+  `crates/embed/src/service/cached/tests.rs::cached_batch_limit_precedes_lookup`, for the number of texts
 - D1 test `check_embeddings_total_tokens_rejects_over_limit` in
   `crates/serve/src/serving_provider/providers/qwen/embedding/route_tests.rs`
-- D1 test `try_acquire_embedding_slot_rejects_once_cap_reached` in
-  `crates/serve/src/bin/lattice_serve/imp/tests.rs`
+- D1 test `pooled_route_body_failures_keep_their_full_error_envelopes` in
+  `crates/serve/src/bin/lattice/serve/tests/embeddings_characterization.rs`, for the size of a request
+- D1 test `try_acquire_embedding_slot_rejects_once_cap_reached` in `crates/serve/src/bin/lattice_serve/imp/tests.rs`
 - D2 appendix 01
 - D2 test `crates/compute/src/forward/cpu/matmul.rs::threaded_matches_serial_bit_for_bit`
 - D2 test `cross_encoder/tests.rs::parallel_scores_match_serial_bits_in_document_order`
@@ -225,9 +232,10 @@ weights. Without them they are skipped.
 
 ## Open
 
-- D1: no test passes 1,001 texts to `lattice-embed`. The check is in the code. Issue 4146.
 - D2: attention takes a quarter of the time of a large batch on eight cores of an x86-64 machine. Whether it gains from
   several cores there is not measured. Issue 4123.
+- D3: the ratios against `gemm` are from before our own product became twice as fast. The gain on one core is probably
+  smaller now, and nobody measured by how much. Issue 4151.
 - D3: `gemm` that shares out its work without allocating in each thread. Until then there is no default for Linux that
   is best for both kinds of work. Issue 4122.
 - D4: neither the splits nor `gemm` were measured on Linux on arm64. Three limits were written down for it before any
