@@ -59,10 +59,21 @@ of at least 0.99999.
 
 The buffers of one pass through the model may take at most 4 GiB, by an estimate made before it starts. The tokens and
 the finished vectors of the whole batch come on top. A batch that needs more is cut between two texts and computed in
-parts, in the same order. Only a single text that needs more by itself is refused.
+parts, in the same order. A single text that needs more by itself is refused.
 
-Violated when: a short text costs more because a long one is in the same batch, or a vector depends on the other texts
-by more than these limits.
+What comes on top is bounded where texts enter, before they are turned into tokens or before the model runs:
+
+| entry                      | limit for one call or request             | above it                             |
+| -------------------------- | ----------------------------------------- | ------------------------------------ |
+| `lattice-embed`            | 1,000 texts, each of at most 32,768 bytes | an error, and nothing is computed    |
+| `/v1/embeddings` over HTTP | 32,768 tokens in all texts together       | an error, and the model does not run |
+
+A server works on at most four such requests at a time and answers a further one with `server_busy`. Calls inside one
+program are not counted together: an application that makes several at once adds their memory itself. `BertModel` and
+its `encode_batch` take any number of texts, so a caller that goes past `lattice-embed` sets the limit.
+
+Violated when: a short text costs more because a long one is in the same batch, a vector depends on the other texts by
+more than these limits, or an entry in the table computes a request above its limit.
 
 ### D2: Only one level uses several cores
 
@@ -195,6 +206,12 @@ weights. Without them they are skipped.
 - D1 test `bert/tests.rs::test_encode_batch_boundary_max_and_min_length` *
 - D1 test `bert/tests.rs::encode_batch_packed_matches_padded` *
 - D1 test `bert/tests.rs::packed_encode_checks_working_set_before_allocating_forward_buffers`
+- D1 test `crates/embed/src/service/tests.rs::test_native_service_ascii_text_too_long_reports_bytes`, for the length of
+  one text
+- D1 test `check_embeddings_total_tokens_rejects_over_limit` in
+  `crates/serve/src/serving_provider/providers/qwen/embedding/route_tests.rs`
+- D1 test `try_acquire_embedding_slot_rejects_once_cap_reached` in
+  `crates/serve/src/bin/lattice_serve/imp/tests.rs`
 - D2 appendix 01
 - D2 test `crates/compute/src/forward/cpu/matmul.rs::threaded_matches_serial_bit_for_bit`
 - D2 test `cross_encoder/tests.rs::parallel_scores_match_serial_bits_in_document_order`
@@ -208,6 +225,7 @@ weights. Without them they are skipped.
 
 ## Open
 
+- D1: no test passes 1,001 texts to `lattice-embed`. The check is in the code. Issue 4146.
 - D2: attention takes a quarter of the time of a large batch on eight cores of an x86-64 machine. Whether it gains from
   several cores there is not measured. Issue 4123.
 - D3: `gemm` that shares out its work without allocating in each thread. Until then there is no default for Linux that
