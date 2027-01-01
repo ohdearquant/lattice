@@ -77,7 +77,8 @@ so.
 
 Each catches something that the others let through, and for each there is a test with a ranking made for it.
 
-- With only the mean, ten questions could lose everything while six stay perfect.
+- With only the mean, the answers to ten questions could be in an order that has nothing to do with the vectors, while
+  six stay perfect.
 - With only the limit for one question, all questions could become a little worse at once. 16 questions that lose 81
   pairs each are within that limit and lose 1,296 together, more than the 1,282 that are allowed.
 - With only the sum, one question could use up everything that all 16 may lose.
