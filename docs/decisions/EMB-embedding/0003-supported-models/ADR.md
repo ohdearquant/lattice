@@ -17,7 +17,8 @@ was: [ADR-016]
 ## Instruction
 
 Let an application choose an embedding model by its name alone. Everything else that the model needs comes with the
-name. A text gets the same vector here as from the published model.
+name. The aim is the vector that the published model gives. D2 says how close each model has to come, and Open names the
+models and inputs for which that is not shown yet.
 
 ## Context
 
