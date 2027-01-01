@@ -7,9 +7,21 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir scripts
-for tool in lint-rust-fmt-coverage.sh lint-docs.sh check-encoder-fma.sh; do
+for tool in lint-rust-fmt-coverage.sh lint-docs.sh check-embed-minimal.sh; do
     printf '#!/bin/sh\nexit 0\n' >"scripts/$tool"
 done
+cat >scripts/uname <<'EOF'
+#!/bin/sh
+case "$1" in
+    -sm) if [ "$CASE" = arm ]; then echo Darwin arm64; else echo Linux x86_64; fi ;;
+    *) echo Linux ;;
+esac
+EOF
+cat >scripts/check-encoder-fma.sh <<'EOF'
+#!/bin/sh
+printf '|%s' "$@" >>seen
+[ "$CASE" != fma ] || exit 21
+EOF
 cat >scripts/python3 <<'EOF'
 #!/bin/sh
 case "$2" in
@@ -48,7 +60,7 @@ check() {
 
 check '-p lattice-tune' normal 1 pass ct
 check '-p lattice-backward -p lattice-tune' normal 9 pass ct
-check '--workspace' normal 108 pass ct
+check '--workspace' normal 108 pass 'ct|lattice-encoder-e5-small|lattice-encoder-embeddinggemma2'
 check '-p lattice-tune' zero 0 fail ct
 grep -Fq 'Pretraining gate: no passing pretrain:: tests' result
 check '-p lattice-tune' cargo 108 fail ct
@@ -56,3 +68,8 @@ check '-p lattice-tune' clippy 108 fail c
 check '-p lattice-tune-extra' unrelated 0 pass ''
 check NONE unrelated 0 pass ''
 check STUDIO unrelated 0 pass ''
+check '-p lattice-encoder-e5-small' normal 0 pass '|lattice-encoder-e5-small'
+check '-p lattice-encoder-embeddinggemma2' normal 0 pass '|lattice-encoder-embeddinggemma2'
+check '-p lattice-encoder-embeddinggemma2' fma 0 fail '|lattice-encoder-embeddinggemma2'
+check '-p lattice-encoder-embeddinggemma2' arm 0 pass ''
+check '-p lattice-encoder-embeddinggemma2-extra' normal 0 pass ''
