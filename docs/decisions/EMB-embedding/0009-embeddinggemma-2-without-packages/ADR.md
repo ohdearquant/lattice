@@ -82,7 +82,13 @@ in 64 bits. The largest difference between the two, times four and rounded up to
 this crate rounds in its own order and can be as far from the exact value as the reference is. And twice again, because
 64 texts do not show the worst of 2,048. If the limit comes out above 1e-5, the reference is looked at first.
 
-The number is written here before the comparison runs, and the 64 texts are not among the 2,048 of the comparison.
+The limit is 2e-6 for each of the 512 numbers of a vector of length one, as an absolute difference. The largest
+difference between the two runs was 2.51e-7 ([appendix 02](appendix/02-limit-against-the-reference.md)). It holds for
+every way to compute the vector, on the processor and on the graphics processor.
+
+The number is written here before the comparison runs, and the 64 texts are not among the 2,048 of the comparison. A
+difference above the limit is reported as it is. Neither the limit, the reference nor the code changes to fit it before
+its cause is known.
 
 Equal bits on every processor hold as in [EMB0001/D3](../0001-encoder-without-packages/ADR.md).
 For a matrix test that supplies nonfinite operands, a NaN must occur in the same places on both sides.
@@ -216,11 +222,12 @@ Violated when: a version is published without the comparison, or the README does
 ## Evidence
 
 - D3 tests `crates/encoder/src/tests.rs::bf16::verify_edges`, `verify_pairs` and `verify_direct`
+- D3 appendix 02
 - D6 appendix 01
 
 ## Open
 
-- D3: the limit, from the two runs of the reference.
+- D3: the comparison of 2,048 texts with the reference.
 - D5: all four limits. The first thing that is built is a test of a short question with made-up weights of the real
   shapes. If it misses 40 ms on a processor without a matrix unit, this record changes before the rest is built.
 - D5: whether the graphics processor helps with the first limit, and whether a crate without packages can use it.
