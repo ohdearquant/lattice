@@ -132,7 +132,9 @@ The manifest declares no features.
 
 ### Architecture decisions
 
-No ADR under `docs/adr/` or `docs/decisions/` names `lattice-simd` or `crates/simd/`.
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-simd` or `crates/simd/`:
+
+- [KRN0001: Which kernel runs on which processor](../../docs/decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)
 
 <!-- generated:adrs:end -->
 
