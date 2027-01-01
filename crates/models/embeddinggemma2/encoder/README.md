@@ -40,7 +40,7 @@ can cover at most 93 bytes. The prefix uses some of that space. All calls, inclu
 Within this bound `count` gives the full piece count even when it exceeds 2,048. The other calls refuse such a text
 with `RequestError::TooLong` and that count. Split longer texts in the application. No call truncates input.
 
-The [reference attention layer](https://github.com/huggingface/transformers/blob/main/src/transformers/models/embedding_gemma2/modeling_embedding_gemma2.py#L298)
+The [reference attention layer](https://github.com/huggingface/transformers/blob/bca8e2bce57fcb10b418a54c37b8585d35449c16/src/transformers/models/embedding_gemma2/modeling_embedding_gemma2.py#L327)
 sets the score scale to 1.0 for both head widths. The converter keeps the original query and key weights.
 
 `embed` takes the mean in f32, keeps the first 512 components and divides by their length, computed in order in f64.
