@@ -23,8 +23,8 @@ A virtual machine with Linux 6.18 on arm64, 8 processors, on a computer with an 
 `multilingual-e5-small`, with twelve layers of width 384. The program is `crates/models/bert/examples/encoder_cost.rs`.
 For each single text it encodes once without timing and gives the median of 21 repeats of the same text. For the batches
 it does the same with 5 repeats. A batch is two documents, 16 times each. Its time includes the start and the end of the
-threads. The table has that time divided by 32, so it shows how many texts pass in a second and not how long one text
-waits.
+threads. The table has that time divided by 32. That is the time for each text when many come at once, and not how long
+one text waits.
 
 One process at a time: four for each 32-bit product and two for 8 bits, mixed. The load of the machine at each start was
 between 1.15 and 1.65, left by the process before. It was written down before the run that the 8-bit rows decide
