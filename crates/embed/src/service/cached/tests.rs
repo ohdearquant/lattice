@@ -1,7 +1,8 @@
 use super::*;
 use crate::error::EmbedError;
 use crate::service::{
-    MAX_TEXT_BYTES, NativeEmbeddingService, reset_validate_texts_calls, validate_texts_calls,
+    DEFAULT_MAX_BATCH_SIZE, MAX_TEXT_BYTES, NativeEmbeddingService, reset_validate_texts_calls,
+    validate_texts_calls,
 };
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -687,6 +688,34 @@ async fn all_hit_validates_once_without_delegating() {
     assert_eq!(validate_texts_calls(), 1);
     assert_eq!(inner.calls(), calls_before);
     assert_eq!(result, vec![vec![6.0]]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cached_batch_limit_precedes_lookup() {
+    let inner = Arc::new(ProbeService::default());
+    let service = CachedEmbeddingService::new(inner.clone(), 128);
+    let texts = vec!["x".to_owned(); DEFAULT_MAX_BATCH_SIZE + 1];
+    let model = EmbeddingModel::AllMiniLmL6V2;
+    let reject = async || {
+        let before = service.cache_stats();
+        assert!(matches!(
+            service.embed(&texts, model).await,
+            Err(EmbedError::InvalidInput(_))
+        ));
+        let after = service.cache_stats();
+        assert_eq!((before.hits, before.misses), (after.hits, after.misses));
+    };
+
+    reject().await;
+    service.embed(&texts[..1], model).await.unwrap();
+    let rows = service
+        .embed(&texts[..DEFAULT_MAX_BATCH_SIZE], model)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), DEFAULT_MAX_BATCH_SIZE);
+    assert!(service.cache_stats().hits > 0);
+    reject().await;
+    assert_eq!(inner.calls(), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
