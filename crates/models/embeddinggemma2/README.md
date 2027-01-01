@@ -63,6 +63,8 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 Targets declared by the manifest, including the ones Cargo discovers by directory:
 
 - lib (1): `lattice_model_embeddinggemma2`
+- example (1): `convert_embeddinggemma2_encoder`
+- test (1): `eg2_encoder_file`
 
 <!-- generated:layout:end -->
 
@@ -72,17 +74,19 @@ Targets declared by the manifest, including the ones Cargo discovers by director
 
 Rust lines by kind (code, comment, blank; doc comments count as comment), test functions (`#[test]` and `#[<runtime>::test]` attributes), items declared `pub` (not `pub(crate)`; reachability through private modules is not resolved) and occurrences of the `unsafe` keyword outside comments and strings.
 
-| Area   | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
-| ------ | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 22    | 11175 | 867     | 734   | 157   | 73          | 9        |
-| total  | 22    | 11175 | 867     | 734   | 157   | 73          | 9        |
+| Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
+| ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
+| `src/`      | 22    | 11175 | 867     | 734   | 157   | 73          | 9        |
+| `tests/`    | 1     | 250   | 3       | 9     | 4     | 0           | 0        |
+| `examples/` | 1     | 67    | 1       | 4     | 0     | 0           | 0        |
+| total       | 24    | 11492 | 871     | 747   | 161   | 73          | 9        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size     |
 | --------- | ----- | -------- |
 | `.metal`  | 4     | 16.3 KiB |
-| `.toml`   | 1     | 1.4 KiB  |
+| `.toml`   | 1     | 1.6 KiB  |
 
 <!-- generated:stats:end -->
 
@@ -111,6 +115,7 @@ Default set: `parallel`. Each description is the first sentence of the comment a
 ### Workspace dependencies
 
 - Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-model-io` (no default features), `lattice-tokenizer` (no default features), `lattice-weights`
+- Dev-depends on: `lattice-encoder-embeddinggemma2` (features `write`)
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional)
 
 <!-- generated:dependencies:end -->
