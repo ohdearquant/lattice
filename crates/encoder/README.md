@@ -47,7 +47,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 
 - `file.rs`: Reading a model file.
 - `kernels.rs`: The arithmetic that encoders share.
-- `lanes.rs`: Four `f32` lanes, and all unsafe code of this crate.
+- `lanes.rs`: Four `f32` lanes, with NEON, AVX2 and the matrix unit of Apple processors.
 - `lib.rs`: What the sentence encoders without outside packages share.
 - `strict.rs`: A blocking encoder for callers that compare vectors across requests.
 - `tests.rs`
@@ -66,8 +66,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 6     | 1907 | 238     | 121   | 12    | 56          | 33       |
-| total  | 6     | 1907 | 238     | 121   | 12    | 56          | 33       |
+| `src/` | 6     | 2797 | 288     | 154   | 18    | 58          | 32       |
+| total  | 6     | 2797 | 288     | 154   | 18    | 58          | 32       |
 
 Other tracked files (the README excluded):
 
@@ -98,7 +98,7 @@ The manifest declares no features.
 ### Workspace dependencies
 
 - Depends on: no other crate in this workspace
-- Used by: `lattice-encoder-e5-small`
+- Used by: `lattice-encoder-e5-small`, `lattice-encoder-embeddinggemma2`
 
 <!-- generated:dependencies:end -->
 
