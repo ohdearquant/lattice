@@ -230,12 +230,24 @@ caller and give the sum of the output rows in up to 768 columns, or the rows the
 layers on the processor, with one set of bits and one copy of the weights. Rows are no text. The pin, the role and the
 limits of a text are then the work of the caller.
 
+On the graphics processor of an Apple machine `lattice-model-embeddinggemma2` runs the same layers with programs of its
+own. They read the matrices of `TextLayers` where they lie, in 16 bits, so there is no second copy of them. `lattice embed`
+with one short sentence took at most 352 MB there on an Apple M6, where version 0.24 took 1,115 MB. Every sum is
+added in the order of the processor, and the tests compare the two bit by bit, each text alone and in a batch. D3 promises
+no more than its limit between the two, because another graphics processor can round differently. There is no request to
+stop on this path. Up to 2,048 rows are two commands, the first of them one layer. Above that each layer is a command of
+its own, so that the screen is still drawn.
+
+Two tests need the published weights and run on no hosted machine. `docs/RELEASE.md` names them under "Published weights",
+to be run on a Mac with Apple silicon before every release. The last run was on an Apple M6 on 2027-01-01.
+
 Comes from: one entry for text is a choice of this record, so that no second way exists that cuts. The words before a text
 are those of the model card. The layers are public because the limit on the memory in D5 is meant for the library too, and
-a second copy of the layers with its own weights would miss it.
+a second copy of the layers with its own weights would miss it. That holds for the graphics processor too.
 
-Violated when: a text is encoded by this crate without a role, a request to stop waits for more than one layer, or the two
-crates give different bits for the same pieces on one backend.
+Violated when: a text is encoded by this crate without a role, a request to stop waits for more than one layer on the
+processor, the two crates give different bits for the same pieces on one backend, or the graphics processor gets a copy of
+the matrices.
 
 ### D9: The README names the license, and a comparison is made
 
@@ -280,12 +292,16 @@ Violated when: the README does not name both.
 - D7 test `crates/encoder/src/strict.rs::only_the_start_of_a_long_passage_is_read_where_the_caller_asks`
 - D8 test
   `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::the_published_checkpoint_gives_the_bits_of_the_converted_file`
+- D8 test
+  `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::the_gpu_gives_the_bits_of_the_processor_with_the_published_weights`
+- D8 tests `crates/models/embeddinggemma2/src/metal/text/tests.rs`, with made-up weights, from 1 to 2,100 rows
 - D7 test
   `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::byte_budget_covers_literal_space_markers_and_added_tokens`
 
 ## Open
 
-- D1 and D5: the feature for the graphics processor. The crate does not have it yet.
+- D1 and D5: the feature for the graphics processor. The crate does not have it yet. Its layers run there through
+  `lattice-model-embeddinggemma2` (D8).
 - D2, D3 and D9: both comparisons.
 - D5: the three limits in one build, with the numbers written here.
 - D5: the proposed 40 ms on a processor without a matrix unit.

@@ -145,7 +145,7 @@ fn vision_rope_matches_the_cpu_axial_rope_on_several_grids_and_head_counts() {
         let pb = kit.buffer(&position_values(&positions), "positions");
         let fb = kit.buffer(&inv_freq, "inv_freq");
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines.vision_rope(
                     enc,
                     &xb,
@@ -193,7 +193,7 @@ fn vision_attention_at_head_width_64_matches_the_cpu_kernel() {
         );
         let out = kit.empty(seq * heads * head_dim, "out");
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines.attention(
                     enc,
                     64,
@@ -204,7 +204,6 @@ fn vision_attention_at_head_width_64_matches_the_cpu_kernel() {
                     seq as u32,
                     heads as u32,
                     kv_heads as u32,
-                    None,
                 )
             })
             .expect("attention runs");

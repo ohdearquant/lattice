@@ -1,4 +1,5 @@
-//! The text layers on the CPU, run by `lattice-encoder-embeddinggemma2`.
+//! The text layers of `lattice-encoder-embeddinggemma2` with the weights of a checkpoint. The CPU
+//! runs them here, and the GPU reads the same matrices.
 
 use crate::checkpoint::{detect_prefix, load_bf16_tensor};
 use crate::config::{EmbeddingGemma2Config, EmbeddingGemma2LayerKind, EmbeddingGemma2LayerShape};
@@ -7,7 +8,7 @@ use lattice_inference_core::InferenceError;
 use lattice_weights::f32_weights::SafetensorsFile;
 
 /// Input rows are `[tokens, hidden]`, the scaled token embeddings or the image rows between them.
-pub(super) enum TextPass {
+pub(crate) enum TextPass {
     Encoder(TextLayers),
     /// The scalar reference of the tests, for a checkpoint of another shape than the published one.
     #[cfg(test)]
@@ -15,7 +16,7 @@ pub(super) enum TextPass {
 }
 
 impl TextPass {
-    pub(super) fn load(
+    pub(crate) fn load(
         file: &mut SafetensorsFile,
         cfg: &EmbeddingGemma2Config,
     ) -> Result<Self, InferenceError> {
@@ -25,16 +26,31 @@ impl TextPass {
         }
         check_shape(cfg)?;
         let prefix = detect_prefix(file, cfg)?;
-        TextLayers::read(|name, shape| {
-            load_bf16_tensor(file, &format!("{prefix}{name}"), shape).map_err(ReadError)
+        #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+        let memory = crate::storage::Pages::new()?;
+        #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+        let memory = vec![0u16; TextLayers::MATRIX_VALUES];
+        TextLayers::read_into(memory, |name, shape, out| {
+            load_bf16_tensor(file, &format!("{prefix}{name}"), shape, out).map_err(ReadError)
         })
         .map(Self::Encoder)
         .map_err(|ReadError(error)| error)
     }
 
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn layers(&self) -> Result<&TextLayers, InferenceError> {
+        match self {
+            Self::Encoder(layers) => Ok(layers),
+            #[cfg(test)]
+            Self::Reference(_) => Err(InferenceError::UnsupportedModel(
+                "the GPU runs the published EmbeddingGemma 2 shape only".to_string(),
+            )),
+        }
+    }
+
     /// The sum of the output rows in their first `width` columns. `should_cancel` is polled once
     /// at the start and before every layer.
-    pub(super) fn sums(
+    pub(crate) fn sums(
         &self,
         rows: &[f32],
         width: usize,
@@ -49,7 +65,7 @@ impl TextPass {
 
     /// Every output row, `[tokens, embedding_dim]`. Polls as [`TextPass::sums`] does, and the
     /// rows add up to the same bits.
-    pub(super) fn states(
+    pub(crate) fn states(
         &self,
         rows: &[f32],
         should_cancel: &mut dyn FnMut() -> bool,
@@ -136,7 +152,7 @@ fn check_shape(cfg: &EmbeddingGemma2Config) -> Result<(), InferenceError> {
         return Ok(());
     }
     Err(InferenceError::UnsupportedModel(format!(
-        "the CPU text encoder runs the published EmbeddingGemma 2 shape only, got {cfg:?}"
+        "the text encoder runs the published EmbeddingGemma 2 shape only, got {cfg:?}"
     )))
 }
 

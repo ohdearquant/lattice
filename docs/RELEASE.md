@@ -123,6 +123,21 @@ outside the repository. Some tests of `lattice-inference`, `lattice-embed`, `lat
 `lattice-model-qwen35` and `lattice-model-ernie45` open another crate's files or the repository's own files
 when they run, and need the checkout.
 
+### Published weights
+
+The hosted checks have no published weights. These tests need them and are ignored by default. They compare
+EmbeddingGemma 2 from the published checkpoint with the converted file of the encoder, and its vectors on the GPU
+with those on the processor. Run them on a Mac with Apple silicon before every release, from the release commit:
+
+```sh
+cargo run --release -p lattice-model-embeddinggemma2 --example convert_embeddinggemma2_encoder \
+  -- {MODEL_DIR} {CONVERTED}
+EG2_MODEL_DIR={MODEL_DIR} EG2_TOKENIZER={MODEL_DIR}/tokenizer.json EG2_CONVERTED={CONVERTED} \
+  EG2_SHA256=$(shasum -a 256 {CONVERTED} | cut -c1-64) \
+  cargo test --release -p lattice-model-embeddinggemma2 --features metal-gpu \
+  --test eg2_encoder_file -- --include-ignored
+```
+
 ## Normal Publish
 
 ```sh

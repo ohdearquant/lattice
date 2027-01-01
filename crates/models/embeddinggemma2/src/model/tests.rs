@@ -3,9 +3,8 @@
 //! The checkpoints here are far smaller than the published one, whose shape is built into the
 //! CPU text encoder. A plain f64 implementation, written in this file from the reference model's
 //! definition, runs their text layers, so these tests check what surrounds the layers: loading,
-//! word and image rows, pooling, widths, batches and cancellation. The Metal tests compare the
-//! GPU layers with the same f64 implementation. The CPU layers have their own tests in
-//! `lattice-encoder-embeddinggemma2`.
+//! word and image rows, pooling, widths, batches and cancellation. The CPU layers have their own
+//! tests in `lattice-encoder-embeddinggemma2`, and the Metal tests compare the GPU with them.
 
 use super::*;
 use crate::checkpoint::{detect_prefix, load_bf16_tensor};
@@ -243,7 +242,7 @@ fn tiny_cfg() -> EmbeddingGemma2Config {
 }
 
 /// The text layers in f64, with the tensors of one checkpoint by their name without a prefix.
-pub(super) struct Reference {
+pub(crate) struct Reference {
     cfg: EmbeddingGemma2Config,
     tensors: HashMap<String, Vec<f32>>,
 }
@@ -257,7 +256,8 @@ impl Reference {
         let tensors = synth_tensors(cfg, "", 0)
             .into_iter()
             .map(|(name, shape, _)| {
-                let bits = load_bf16_tensor(file, &format!("{prefix}{name}"), &shape)?;
+                let mut bits = vec![0; shape.iter().product()];
+                load_bf16_tensor(file, &format!("{prefix}{name}"), &shape, &mut bits)?;
                 Ok((name, bits.into_iter().map(bf16_bits_to_f32).collect()))
             })
             .collect::<Result<_, InferenceError>>()?;
@@ -293,7 +293,7 @@ impl Reference {
 struct Fixture {
     reference: Reference,
     model: EmbeddingGemma2Model,
-    /// Metal builds read the CPU text layers from here on first use.
+    /// The model reads word rows from here.
     _directory: tempfile::TempDir,
 }
 
@@ -780,17 +780,17 @@ fn gemma_preserves_its_original_f64_kernel_and_orders_only_the_prefix() {
     let model = fixture().model;
     let mut row = vec![0.0; model.cfg.embedding_dim];
     row[..3].copy_from_slice(&[1.0, 3.0, 0.0]);
-    let native = model.pool_widths(&row, 1, &[3]).unwrap();
+    let native = model.finish(&row, 1, &[3]).unwrap();
     assert_eq!(native[0][1].to_bits(), 0x3f72dce9);
     row[0] = f32::MAX;
     row[1] = 0.0;
-    assert_eq!(model.pool_widths(&row, 1, &[2]).unwrap()[0], [1.0, 0.0]);
+    assert_eq!(model.finish(&row, 1, &[2]).unwrap()[0], [1.0, 0.0]);
 
     let model = model.with_ordered_l2();
     row[..3].copy_from_slice(&[1.0, 3.0, f32::NAN]);
-    let prefix = model.pool_widths(&row, 1, &[2]).unwrap();
+    let prefix = model.finish(&row, 1, &[2]).unwrap();
     assert_eq!(prefix[0], native[0][..2]);
-    let error = model.pool_widths(&row, 1, &[3]).unwrap_err();
+    let error = model.finish(&row, 1, &[3]).unwrap_err();
     assert!(error.to_string().contains("index 2"));
 }
 
@@ -855,7 +855,7 @@ fn load_tower(tensors: &[NamedTensor], f32_names: &[&str]) -> Result<(), Inferen
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("model.safetensors");
     std::fs::write(&path, safetensors_bytes(tensors, f32_names)).expect("writes");
-    model_from_path(&path, &tiny_cfg())?.text_pass().map(|_| ())
+    model_from_path(&path, &tiny_cfg()).map(|_| ())
 }
 
 #[test]
@@ -1511,13 +1511,7 @@ fn encoder_adapter_embeds_the_ids_it_counts_in_input_order() {
 
     const WIDTH: usize = 4;
     const LIMIT: usize = 4;
-    let limited = |fx: Fixture| {
-        let model = fx.model.with_max_tokens(Some(LIMIT)).unwrap();
-        model
-            .text_pass()
-            .expect("reads the layers from the fixture's file");
-        model
-    };
+    let limited = |fx: Fixture| fx.model.with_max_tokens(Some(LIMIT)).unwrap();
     let model = Arc::new(limited(fixture_with_tokenizer()));
     let reference = limited(fixture_with_tokenizer());
     let encoder = EmbeddingGemma2Encoder::new(Arc::clone(&model), Some(WIDTH)).unwrap();

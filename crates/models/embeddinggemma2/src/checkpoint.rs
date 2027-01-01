@@ -2,7 +2,7 @@
 
 use crate::config::EmbeddingGemma2Config;
 use lattice_inference_core::InferenceError;
-use lattice_weights::__internal::safetensors_from_open_file;
+use lattice_weights::__internal::{safetensors_bf16_payload, safetensors_from_open_file};
 use lattice_weights::f32_weights::{SafetensorsFile, TensorSource};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -87,32 +87,30 @@ pub(crate) fn check_declared<T: TensorSource + ?Sized>(
     Ok(())
 }
 
-/// The values of a BF16 tensor of the shape `expected`.
-pub(crate) fn load_bf16_tensor<T: TensorSource + ?Sized>(
-    source: &mut T,
+/// Fills `out` with the values of a BF16 tensor of the shape `expected`.
+pub(crate) fn load_bf16_tensor(
+    source: &mut SafetensorsFile,
     name: &str,
     expected: &[usize],
-) -> Result<Vec<u16>, InferenceError> {
+    out: &mut [u16],
+) -> Result<(), InferenceError> {
     check_declared(source, name, expected)?;
-    let Some((bits, shape)) = source.get_bf16_bits_owned(name)? else {
-        return Err(InferenceError::Inference(format!(
-            "embeddinggemma2 loading: tensor {name} is not readable as BF16 bits"
-        )));
+    let (pairs, []) = safetensors_bf16_payload(source, name)?.as_chunks::<2>() else {
+        return Err(wrong_length(name, expected));
     };
-    if shape != expected {
-        return Err(InferenceError::ShapeMismatch {
-            name: name.to_string(),
-            expected: expected.to_vec(),
-            actual: shape,
-        });
+    if pairs.len() != out.len() {
+        return Err(wrong_length(name, expected));
     }
-    if expected.iter().product::<usize>() != bits.len() {
-        return Err(InferenceError::InvalidSafetensors(format!(
-            "BF16 tensor {name} has {} words for shape {expected:?}",
-            bits.len()
-        )));
+    for (value, pair) in out.iter_mut().zip(pairs) {
+        *value = u16::from_le_bytes(*pair);
     }
-    Ok(bits)
+    Ok(())
+}
+
+fn wrong_length(name: &str, expected: &[usize]) -> InferenceError {
+    InferenceError::InvalidSafetensors(format!(
+        "BF16 tensor {name} has another length than its shape {expected:?}"
+    ))
 }
 
 /// The tensor-name prefix under which `embed_tokens.weight` has the text tower's shape.

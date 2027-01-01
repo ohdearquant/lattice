@@ -249,7 +249,7 @@ fn local_and_global_edges() {
 fn refuses_invalid_shapes_and_checks_stop() {
     assert!(matches!(Tower::new(Vec::new(), &[]), Err(Error::Shape)));
     let tiny = Tower {
-        matrices: Vec::new(),
+        matrices: Box::new(Vec::new()),
         gains: vec![1.; W],
         positions: Positions {
             sliding: Vec::new(),
@@ -285,7 +285,8 @@ fn every_width_adds_up_the_same_output_rows() {
         let mixed = i.wrapping_mul(0x9e37_79b9) >> 7;
         (mixed & 0x8000) as u16 | (0x3c00 + (mixed & 0x01ff) as u16)
     };
-    let tower = Tower::new((0..MATRICES).map(weight).collect(), &[0x3f80; GAINS]).unwrap();
+    let matrices: Vec<u16> = (0..MATRICES).map(weight).collect();
+    let tower = Tower::new(matrices, &[0x3f80; GAINS]).unwrap();
     let rows: Vec<f32> = (0..5 * W)
         .map(|i| ((i * 37) % 101) as f32 / 50. - 1.)
         .collect();
