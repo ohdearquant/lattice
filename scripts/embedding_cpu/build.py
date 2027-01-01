@@ -120,22 +120,25 @@ def replace_once(path, needle, replacement):
     path.write_text(source.replace(needle, replacement))
 
 
-def stage(source, root, clients, legacy):
+def snapshot(source, root):
+    """Copy INPUTS to a new directory and return their tree_id. Refuse a copy with other bytes."""
+    before = tree_id(source, INPUTS)
     root.mkdir()
-    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
-        shutil.copyfile(source / name, root / name)
-    if (source / ".cargo").is_dir():
-        (root / ".cargo").symlink_to(source / ".cargo", target_is_directory=True)
-    for directory in ("crates", "crates/models"):
-        (root / directory).mkdir()
-        for path in (source / directory).iterdir():
-            rel = path.relative_to(source)
-            if str(rel) == "crates/models":
-                continue
-            if str(rel) in {"crates/encoder", "crates/embed", "crates/models/bert"}:
-                shutil.copytree(path, root / rel, ignore=shutil.ignore_patterns("target"))
-            else:
-                (root / rel).symlink_to(path)
+    for name in sorted(INPUTS):
+        path = source / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.copytree(path, root / name, symlinks=True)
+        elif path.exists():
+            shutil.copy2(path, root / name, follow_symlinks=False)
+    for path in root.rglob("*"):
+        if path.is_symlink() and not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"{path.relative_to(root)} leads out of the copy")
+    if not before == tree_id(root, INPUTS) == tree_id(source, INPUTS):
+        raise ValueError("the source files changed while they were copied")
+    return before
+
+
+def stage(root, clients, legacy):
     for client in clients:
         dest = root / "crates" / client / "src/bin" / ("measure_" + client)
         dest.mkdir(parents=True)
@@ -175,20 +178,25 @@ def main():
     p.add_argument("--gemm", action="store_true", help="enable the native CPU GEMM feature for embed")
     args = p.parse_args()
     out = args.out.resolve()
-    if out.is_relative_to(args.source.resolve() / "crates"):
+    source = args.source.resolve()
+    if out.is_relative_to(source / "crates"):
         p.error("place output outside crates/")
+    # Cargo also reads .cargo in every directory above the one it runs in.
+    if out.is_relative_to(source) and (source / ".cargo").exists():
+        p.error("place output outside a source tree that has .cargo")
     out.mkdir(parents=True)
-    workspace = tomllib.loads((args.source / "Cargo.toml").read_text())["workspace"]
-    manifest = tomllib.loads((args.source / "crates/embed/Cargo.toml").read_text())
+    root = out / "workspace"
+    source = snapshot(source, root)
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    manifest = tomllib.loads((root / "crates/embed/Cargo.toml").read_text())
     legacy = "parallel" not in manifest["features"]
     clients = {"encoder": []}
     if not args.encoder_only:
         clients["embed"] = ["native"] if legacy else ["native", "parallel"]
         if args.gemm:
             clients["embed"].append("x86-gemm" if platform.machine() == "x86_64" else "aarch64-gemm")
-    root = out / "workspace"
-    source = tree_id(args.source, INPUTS)
-    stage(args.source.resolve(), root, clients, legacy)
+    stage(root, clients, legacy)
+    staged = tree_id(root, INPUTS)
     build = {"revision": args.revision, "source": source,
              "lock": digest(root / "Cargo.lock"),
              "version": workspace["package"]["version"], "features": clients,
@@ -202,9 +210,8 @@ def main():
         subprocess.run(cmd, cwd=root, check=True)
         shutil.copy2(out / "target/release" / binary, out / client)
         build["binaries"][client] = digest(out / client)
-    # Most crates are links into the source tree, so Cargo reads them while it builds.
-    if tree_id(args.source, INPUTS) != source:
-        raise SystemExit("the source files changed during the build")
+    if tree_id(root, INPUTS) != staged:
+        raise SystemExit("the copied files changed during the build")
     (out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
 
 

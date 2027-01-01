@@ -5,8 +5,9 @@ import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
-from .build import RELEASES, release_error, tree_id
+from .build import RELEASES, release_error, shutil, snapshot, tree_id
 from .records import Different, Incomplete, covered, medians, outside_forward, paired, rotation, verdict
 from .runner import ONNX, OPTIMIZER, Runner, attention, environment, optimizer_record
 
@@ -98,6 +99,42 @@ def releases(root):
     require(tree_id(root, {"crates"}) != source)
 
 
+def copies(root, out):
+    """A build reads a copy, and the copy has the bytes that its id names."""
+    def refused(name):
+        try:
+            snapshot(root, out / name)
+        except ValueError:
+            return True
+        return False
+
+    out.mkdir()
+    file = root / "crates/a/lib.rs"
+    text = file.read_text()
+    source = snapshot(root, out / "same")
+    require(source == tree_id(root, {"crates"}) == tree_id(out / "same"))
+    file.write_text("fn main() { changed() }\n")
+    require((out / "same/crates/a/lib.rs").read_text() == text)
+
+    copytree = shutil.copytree
+    for restore in (True, False):
+        file.write_text(text)
+
+        def racing(*args, **kwargs):
+            file.write_text("fn main() { changed() }\n")
+            copytree(*args, **kwargs)
+            if restore:
+                file.write_text(text)
+
+        with mock.patch.object(shutil, "copytree", racing):
+            require(refused(f"race-{restore}"))
+    file.write_text(text)
+    (root / "crates/out").symlink_to(root / "notes.txt")
+    require(refused("link"))
+    (root / "crates/out").unlink()
+    require(not refused("again"))
+
+
 def run(experiment, thread_counts):
     arms = list(range(17))
     for i in range(0, 8, 2):
@@ -122,6 +159,7 @@ def run(experiment, thread_counts):
     require(outside_forward({0: [100]}, {0: [94]})[2] == 1)
     with tempfile.TemporaryDirectory() as tmp:
         releases(Path(tmp) / "source")
+        copies(Path(tmp) / "source", Path(tmp) / "copies")
         env = environment(Path(tmp), 1, "openvino")
         require(env["OPENVINO_TELEMETRY_OPTOUT"] == env["HF_HUB_OFFLINE"] == "1")
 

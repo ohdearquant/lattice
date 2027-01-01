@@ -85,8 +85,9 @@ run=("${guard[@]}" -- "$PY" -IB scripts/bench_embedding_cpu.py --model "$MODEL"
 "${run[@]}" --out "$work/run" --choices "$work/sweep/choices.json"
 ```
 
-Use fresh output directories. The build stages private adapters to the existing token
-boundaries and records binary hashes. It leaves Cargo manifests untouched. Enable the
+Use fresh output directories. The build copies the files that Cargo reads, checks the copy
+against the source and compiles only the copy. It stages private adapters there to the
+existing token boundaries and records binary hashes. It leaves Cargo manifests untouched. Enable the
 optional GEMM feature with `build.py --gemm`. Use `--ort-python`, `--torch-python` or
 `--openvino-python` for a separate interpreter and `--onnx` or `--openvino-xml` for another
 path to the same graph. For OpenVINO stage openvino/openvino_model.xml and its matching
