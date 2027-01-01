@@ -245,7 +245,10 @@ fn hash_led_merges_change_the_identity_and_other_merges_files_keep_theirs() {
         .unwrap();
         std::fs::write(dir.path().join("merges.txt"), merges).unwrap();
         let model = BertModel::from_directory_with_report(dir.path()).unwrap();
-        let id = actual_id(&descriptor(&model, IdentityMode::Full).unwrap());
+        let mut recorded = descriptor(&model, IdentityMode::Full).unwrap();
+        // The digests were recorded under this output revision.
+        recorded.output_revision = "bert-native-output-v2".into();
+        let id = actual_id(&recorded);
         let before = format!("lattice-embedding-space:v1:full:sha256:{before}");
         assert_eq!(id != before, changed, "{merges:?}: {id}");
     }

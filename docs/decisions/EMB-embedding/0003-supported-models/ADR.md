@@ -74,6 +74,10 @@ The published configuration decides, not what the other models of the family do.
 published model gave, and a test compares. The 32-bit models have to reach a cosine of 0.99999, and no single number may
 differ by more than 0.005. For Qwen3-Embedding the cosine is 0.995.
 
+The bar does not find everything. The BERT models name `gelu` in their configuration, and up to 0.24 they got its tanh
+form. Every comparison passed. Now they get the function that they name, and a BERT model that names another one is
+refused.
+
 A new model brings its fixture. It holds a question, a passage and a text that is longer than the limit, because each of
 them has hidden a wrong setting before. Not every model on the list has all three yet, see Open.
 
@@ -161,6 +165,8 @@ Paths are relative to `crates/embed`, other crates are named.
 - D2 test `tests/embed_parity_vs_hf.rs`, one test for each model that has a fixture
 - D2 test `tests/embed_parity_vs_hf.rs::parity_observation_rejects_nonfinite_values_and_keeps_aggregate_invalid`
 - D2 test `crates/arch/src/bert_config/tests.rs::roberta_family_numbers_positions_after_the_padding_row`
+- D2 test `crates/arch/src/bert_config/tests.rs::hidden_activation_must_match_the_gelu_kernel`
+- D2 test `crates/models/bert/tests/encoder_file.rs::real_encoder_matches_published`
 - D2 appendix 01, 02, 03 and 05
 - D3 test `tests/token_report.rs::bert_family_counts_are_exact_at_the_limit`
 - D3 test `tests/token_report.rs::qwen3_counts_are_exact_at_the_limit`
@@ -182,8 +188,6 @@ Paths are relative to `crates/embed`, other crates are named.
 - D2: `bge-base-en-v1.5`, `bge-large-en-v1.5` and `qwen3-embedding-4b` have no fixture. Issue 4120.
 - D2: only EmbeddingGemma 2 has a question in its fixture. E5 has passages, and BGE and Qwen3-Embedding have plain
   texts. Issue 4120.
-- D2: BERT models that declare the exact GELU function get an approximation of it. The cosine stays above the bar, and a
-  vector of `multilingual-e5-small` lies about a thousandth away from the exact one. Issue 4114.
 - D4: the instruction of Qwen3-Embedding ends with a space that the published one does not have. What it does to a
   search was not measured. Issue 4117.
 - D5: the time and the quality of shorter vectors are not in this repository. Issue 4127.

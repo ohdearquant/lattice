@@ -380,7 +380,7 @@ fn real_encoder_matches_published() {
         sha(&dir.join("tokenizer.json")),
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
     );
-    // EMB0001 D2 compares the published GELU. The older BERT uses the tanh approximation.
+    // EMB0001 D2: both crates have to give the published vectors.
     let mut rows = published_rows(
         "../../embed/tests/fixtures/embed_parity_v1/multilingual_e5_small.json",
         "6a039c1fcd14f6621dd45f85ed13934b1ffd9c9e7a1e3df06108f6f42f9f8c97",
@@ -393,6 +393,18 @@ fn real_encoder_matches_published() {
         "a146ee26ebf04758f196ca43d6570318a8e61ff84dd85902fc34fca20057b24f",
         "query: ",
     ));
+    let mut bert = BertModel::from_directory(dir).unwrap();
+    bert.set_pooling(BertPooling::Mean);
+    for row in &rows {
+        let prompt = format!("{}{}", row.prompt_prefix, row.input);
+        let got = bert.encode(&prompt).unwrap();
+        assert_eq!(got.len(), row.embedding.len());
+        for (x, y) in got.iter().zip(&row.embedding) {
+            assert!((x - y).abs() <= 1e-6, "BERT_VECTOR {prompt:?}: {x} vs {y}");
+        }
+    }
+    drop(bert);
+
     let (bytes, sha256) = compare(dir, "614241f6", 384, rows);
     assert_eq!(bytes, 246_827_263);
     assert_eq!(

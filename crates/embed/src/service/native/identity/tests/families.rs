@@ -800,13 +800,15 @@ fn e5_and_minilm_role_policy_requires_both_keys() {
 }
 
 #[test]
-fn bert_output_revision_distinguishes_the_earlier_recipe() {
+fn bert_output_revision_distinguishes_the_earlier_recipes() {
     let dir = tempfile::tempdir().unwrap();
     Inputs::new(false, 0).write(dir.path());
     let model = BertModel::from_directory_with_report(dir.path()).unwrap();
     let current = descriptor(&model, IdentityMode::Full).unwrap();
-    assert_eq!(current.output_revision, "bert-native-output-v2");
-    let mut previous = current.clone();
-    previous.output_revision = "bert-native-output-v1".into();
-    assert_ne!(actual_id(&current), actual_id(&previous));
+    assert_eq!(current.output_revision, "bert-native-output-v3");
+    for earlier in ["bert-native-output-v1", "bert-native-output-v2"] {
+        let mut previous = current.clone();
+        previous.output_revision = earlier.into();
+        assert_ne!(actual_id(&current), actual_id(&previous), "{earlier}");
+    }
 }

@@ -5,6 +5,9 @@
 
 use super::simd::simd_config;
 
+mod gelu_erf;
+pub use gelu_erf::add_bias_gelu_erf;
+
 // Coefficients of the single-precision tanh rational used by Eigen
 // (`generic_fast_tanh_float` in Eigen/src/Core/MathFunctionsImpl.h, MPL-2.0): a
 // degree-13 odd numerator over a degree-6 even denominator, accurate to a couple

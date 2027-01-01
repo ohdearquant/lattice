@@ -1,12 +1,17 @@
 use super::*;
 use approx::assert_relative_eq;
-use lattice_compute::forward::cpu::gelu;
+use lattice_compute::forward::cpu::add_bias_gelu_erf;
 use lattice_compute::pool::{cls_pool, l2_normalize, mean_pool};
 use std::sync::Mutex;
 
 #[path = "../../tests/support/bert_checkpoint.rs"]
 mod checkpoint_support;
 mod packed_scratch_dump;
+
+fn gelu(x: &mut [f32]) {
+    let dim = x.len();
+    add_bias_gelu_erf(x, &vec![0.0; dim], dim);
+}
 
 #[test]
 fn encode_working_set_guard_refuses_long_input_and_accepts_bge_presets() {
@@ -600,14 +605,14 @@ fn encode_batch_packed_matches_padded() {
 //
 // `forward_with_hook` calls `apply_ffn_intermediate_lora_and_activation`,
 // which runs `lora.apply("ffn_intermediate", ...)` before the fused
-// `add_bias_gelu` kernel, on the argument that the bias-add and the
+// `add_bias_gelu_erf` kernel, on the argument that the bias-add and the
 // adapter delta are both additions into the same buffer ahead of a single
 // GELU, so their relative order does not matter as long as both land
 // before GELU (see that function's and `forward_with_hook`'s doc comments
 // for the accepted-reassociation argument).
 //
 // Two tests cover this, both of which must fail if the ordering regresses
-// to add_bias_gelu-then-adapter (delta landing after GELU instead of
+// to add_bias_gelu_erf-then-adapter (delta landing after GELU instead of
 // before):
 //   - `test_ffn_intermediate_stage_lora_delta_lands_before_gelu` runs by
 //     default (no `#[ignore]`): it calls
@@ -695,7 +700,7 @@ fn test_ffn_intermediate_stage_lora_delta_lands_before_gelu() {
     for v in reference.iter_mut() {
         *v += delta;
     }
-    gelu(&mut reference); // separate, unfused gelu -- independent of add_bias_gelu
+    gelu(&mut reference); // separate, unfused gelu -- independent of the fused bias
 
     let max_abs_diff_vs_reference = produced
         .iter()
@@ -826,7 +831,7 @@ fn test_ffn_intermediate_lora_delta_lands_before_gelu() {
     for v in raw.iter_mut() {
         *v += delta;
     }
-    gelu(&mut raw); // separate, unfused gelu -- independent of add_bias_gelu
+    gelu(&mut raw); // separate, unfused gelu -- independent of the fused bias
 
     let mut reference = vec![0.0f32; used_hidden];
     matmul_bt(
