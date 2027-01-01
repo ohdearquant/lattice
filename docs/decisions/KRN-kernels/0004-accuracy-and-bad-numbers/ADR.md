@@ -32,7 +32,8 @@ lost when a kernel looks for the largest value, compares, or rounds to a whole n
 clean-looking output ([appendix 05](appendix/05-rows-that-hid-a-bad-number.md)).
 
 ADR-080 settled the second part for attention in July 2026, and ADR-084 the errors of two functions. Both had grown out
-of single repairs. This record puts them together with the rules for accuracy, which were never written down.
+of single repairs. This record puts them together with the rules for accuracy, which were never written down. For a row
+of attention this record holds from now on, and no longer ADR-080, which stays in force for its other subjects.
 
 ## Assumptions
 
@@ -113,6 +114,11 @@ The same holds where a vector is scaled to length one inside the gated recurrenc
 follow the rule too. How each kernel finds the NaN is its own affair, because the maximum of NEON shows it and the one
 of AVX2 does not.
 
+This rule keeps a bad number from spreading. It does not report it: if everything after the row is finite, D6 has
+nothing to refuse. ADR-066 accepted that in July 2026. A kernel has no way to tell its caller, a row in which no
+position is allowed is normal and looks the same, and a wrong kernel is found by comparing whole models with a
+reference. Such a comparison does not see a file that is damaged later. Whether a call should report such a row is open.
+
 Violated when: a NaN in one score leaves another weight of the same row different from 0, or a switched-off position
 gets a weight.
 
@@ -169,7 +175,8 @@ Violated when: a request or a file can stop the process, or a check is missing i
 - The exact enough functions cost time. On x86-64 the softmax of an encoder took 1.6 times as long as with the coarse
   exponential, and that was 2 to 5 percent of a whole pass with 512 tokens. The sum in 64 bits made a layer norm 10 to
   13 percent slower on arm64 and 21 to 31 percent on x86-64, and in a whole encoding nothing of it could be seen.
-- A damaged weight leads to zeros in attention. If nothing else breaks, the answer is bad and nobody is told.
+- A damaged weight leads to zeros in attention. If nothing else breaks, the answer is bad and nobody is told. ADR-066
+  accepted this, and issue 4169 asks for more.
 - Results on two processors still differ in their last bits (KRN0001 D2).
 
 ## Evidence
@@ -210,6 +217,7 @@ Paths are relative to `crates/compute/src`, if nothing else is said.
   and the coarse one should go. Issue 4160.
 - D4: the block form of reading a prompt with Gemma 4 builds its tables without the shared function. Issue 4162.
 - D4: the shared function costs a quarter to a third more for a small table. Issue 2523.
+- D5: whether a call should report that a row became zeros because of a bad number. Issue 4169.
 - D6: the product with the older 8-bit form of weights turns a NaN into a finite number. Issue 4156.
 - D6: the embedding service of the library and the HTTP servers give out a vector with a NaN without an error. Issue
   4159.
