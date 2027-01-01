@@ -38,8 +38,8 @@ by more than 0.00001. With two steps the largest difference to the plain form wa
 
 Two steps are used. The gain is small, and it was seen for one length out of four.
 
-A review then found a case that the tests had left out. For a vector so small that the square of its length is below the
-smallest normal number, the estimate is infinite. The kernel now looks for that and takes the plain root.
+A review then found a case that the tests had left out. If the square of the length is a tiny positive number, the two
+steps can end in a result that is not finite. The kernel now looks at the result and takes the plain root in that case.
 
 ## Cause
 

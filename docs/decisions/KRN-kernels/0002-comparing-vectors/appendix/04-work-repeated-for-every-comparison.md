@@ -39,7 +39,7 @@ compared with itself.
 | 1, one comparison with eight bits                                         | 29 times as fast                                                                           |
 | 2, a search with eight bits                                               | 1,444 to 2,246 ns for each stored vector before, then 1.0 to 1.1 times the bare comparison |
 | 2, a search with four bits                                                | 55 to 67 times as fast                                                                     |
-| 3, a search with four bits that still compresses each time, 1,000 vectors | 1,652 µs before, 757 µs after                                                              |
+| 3, a search with four bits that still compresses each time, 1,000 vectors | 1,623 µs before, 765 µs after                                                              |
 
 The same program compared with itself differed by 0.59 percent in the row of the third change. In other rows it differed
 by up to 14 percent.

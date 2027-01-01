@@ -158,7 +158,9 @@ questions it was measured with.
 ## Consequences
 
 - A million vectors of 384 numbers take about 1,536, 384, 192 or 48 megabytes, without the scale and length of each.
-- A number moves by at most 1/254 of the largest number of its vector with eight bits, and by at most 1/15 with four.
+- If the largest number of a vector is above 0.0000000001, each number moves by at most 1/254 of it with eight bits and by
+  at most 1/15 with four, apart from rounding in 32 bits. A vector with only smaller numbers is not scaled, and its stored
+  form says almost nothing about them.
 - Going from a smaller form to a larger one does not bring anything back.
 - Results of full vectors can differ in the last bits between processors (KRN0001 D2). Two candidates that are almost
   equally near may change places.
