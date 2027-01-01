@@ -187,8 +187,9 @@ def main():
         if args.gemm:
             clients["embed"].append("x86-gemm" if platform.machine() == "x86_64" else "aarch64-gemm")
     root = out / "workspace"
+    source = tree_id(args.source, INPUTS)
     stage(args.source.resolve(), root, clients, legacy)
-    build = {"revision": args.revision, "source": tree_id(args.source, INPUTS),
+    build = {"revision": args.revision, "source": source,
              "lock": digest(root / "Cargo.lock"),
              "version": workspace["package"]["version"], "features": clients,
              "adapter": digest(Path(__file__)), "binaries": {}}
@@ -201,7 +202,10 @@ def main():
         subprocess.run(cmd, cwd=root, check=True)
         shutil.copy2(out / "target/release" / binary, out / client)
         build["binaries"][client] = digest(out / client)
-        (out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
+    # Most crates are links into the source tree, so Cargo reads them while it builds.
+    if tree_id(args.source, INPUTS) != source:
+        raise SystemExit("the source files changed during the build")
+    (out / "build.json").write_text(json.dumps(build, indent=2) + "\n")
 
 
 if __name__ == "__main__":
