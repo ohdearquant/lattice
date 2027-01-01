@@ -43,6 +43,10 @@ fn blocks(m: usize) -> usize {
     (2 * F / GROUP).min((1 << 20) / (m * GROUP))
 }
 
+fn shared_words(m: usize, slots: usize) -> (usize, usize) {
+    (m.next_multiple_of(PANEL) * F, m * GROUP * slots)
+}
+
 /// Additional array sizes for a single wrapped text at the requested width.
 /// For a batch take the maximum across its texts. Invalid lengths or zero width return None.
 pub fn extra_workspace(tokens: usize, width: usize) -> Option<Extra> {
@@ -50,13 +54,13 @@ pub fn extra_workspace(tokens: usize, width: usize) -> Option<Extra> {
         return None;
     }
     let helpers = (width - 1).min(MAX_HELPERS);
-    let words = tokens.next_multiple_of(PANEL) * F + tokens * GROUP * blocks(tokens);
+    let (input, output) = shared_words(tokens, blocks(tokens));
     Some(Extra {
         helpers,
         shared: if helpers == 0 {
             0
         } else {
-            words * size_of::<f32>()
+            (input + output) * size_of::<f32>()
         },
         each: if helpers == 0 {
             0
@@ -105,7 +109,8 @@ impl Drop for Close<'_> {
     }
 }
 
-struct Job<'a> {
+struct Job<'a, 'buf> {
+    output: Vec<Mutex<&'buf mut [f32]>>,
     input: Vec<f32>,
     matrix: bool,
     weights: &'a [u16],
@@ -114,8 +119,7 @@ struct Job<'a> {
 
 pub(super) struct Team<'a, 'buf> {
     host: &'a dyn Workers,
-    job: RwLock<Job<'a>>,
-    output: Vec<Mutex<&'buf mut [f32]>>,
+    job: RwLock<Job<'a, 'buf>>,
     next: AtomicUsize,
     stopped: AtomicBool,
     bell: Bell,
@@ -143,7 +147,7 @@ impl<'a> Team<'a, '_> {
                 self.stopped.store(true, Ordering::Release);
                 return;
             }
-            let mut dst = self.output[idx]
+            let mut dst = job.output[idx]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             chunk::<L>(
@@ -177,7 +181,7 @@ impl<'a> Team<'a, '_> {
         }
         let mut target = 0;
         let mut offset = 0;
-        for wave in weights.chunks(step * self.output.len()) {
+        for wave in weights.chunks(step * job.output.len()) {
             job.weights = wave;
             self.next.store(0, Ordering::Relaxed);
             drop(job);
@@ -189,7 +193,7 @@ impl<'a> Team<'a, '_> {
             if self.stopped.load(Ordering::Acquire) {
                 return Err(Error::Stopped);
             }
-            for block in &self.output[..wave.len() / step] {
+            for block in &job.output[..wave.len() / step] {
                 let dst = &mut *outputs[target];
                 let stride = dst.len() / m;
                 let src = block.lock().unwrap_or_else(PoisonError::into_inner);
@@ -237,23 +241,24 @@ impl Tower {
         if extra.helpers == 0 {
             return self.encode(scaled, work, stop, None);
         }
-        let mut output = vec![0.; blocks(m) * m * GROUP];
-        Team::new(workers, m, &mut output)
-            .lend(extra.helpers, |team| self.encode(scaled, work, stop, team))
+        let mut output = Vec::new();
+        Team::new(workers).lend(extra.helpers, m, blocks(m), &mut output, |team| {
+            self.encode(scaled, work, stop, team)
+        })
     }
 }
 
 impl<'a, 'b> Team<'a, 'b> {
-    fn new(workers: &'a dyn Workers, m: usize, output: &'b mut [f32]) -> Self {
+    fn new(workers: &'a dyn Workers) -> Self {
         Self {
             host: workers,
             job: RwLock::new(Job {
-                input: vec![0.; m.next_multiple_of(PANEL) * F],
+                input: Vec::new(),
+                output: Vec::new(),
                 matrix: false,
                 weights: &[],
                 inner: 1,
             }),
-            output: output.chunks_exact_mut(m * GROUP).map(Mutex::new).collect(),
             next: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             bell: Bell::default(),
@@ -262,6 +267,9 @@ impl<'a, 'b> Team<'a, 'b> {
     fn lend<T>(
         &self,
         helpers: usize,
+        m: usize,
+        slots: usize,
+        output: &'b mut Vec<f32>,
         run: impl FnOnce(Option<&Self>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let mut actions = (0..helpers)
@@ -273,15 +281,27 @@ impl<'a, 'b> Team<'a, 'b> {
                 }
             })
             .collect::<Vec<_>>();
-        thread::scope(|scope| {
+        let actions = &mut actions;
+        thread::scope(move |scope| {
             let mut handles = Vec::with_capacity(helpers);
             let close = Close(&self.bell);
-            for action in &mut actions {
+            for action in actions {
                 if let Ok(h) = self.host.start(scope, action) {
                     handles.push(h)
                 }
             }
-            let value = run((!handles.is_empty()).then_some(self));
+            if handles.is_empty() {
+                return run(None);
+            }
+            // Helpers wait for the first wave. A host that refuses every start needs no staging.
+            {
+                let (input, total) = shared_words(m, slots);
+                let mut job = self.job.write().unwrap_or_else(PoisonError::into_inner);
+                job.input = vec![0.; input];
+                *output = vec![0.; total];
+                job.output = output.chunks_exact_mut(m * GROUP).map(Mutex::new).collect();
+            }
+            let value = run(Some(self));
             drop(close);
             for handle in handles {
                 if let Err(payload) = handle.join() {
@@ -385,9 +405,9 @@ mod tests {
             team: None,
         })?;
         // Two slots for three groups force a wave boundary and repeated input publication.
-        let mut buf = vec![0.; m * GROUP * 2];
-        let team = Team::new(host, m, &mut buf);
-        let parallel = team.lend(host.width() - 1, |team| {
+        let mut buf = Vec::new();
+        let team = Team::new(host);
+        let parallel = team.lend(host.width() - 1, m, 2, &mut buf, |team| {
             assert_eq!(team.is_none(), host.refuse >= 3);
             dispatch(Run {
                 input: &input,
@@ -395,6 +415,21 @@ mod tests {
                 team,
             })
         })?;
+        let job = team.job.into_inner().unwrap();
+        if host.refuse >= 3 {
+            assert_eq!(job.input.capacity(), 0);
+            assert_eq!(job.output.capacity(), 0);
+            drop(job);
+            assert_eq!(buf.capacity(), 0);
+        } else {
+            assert_eq!(job.input.len(), m.next_multiple_of(PANEL) * F);
+            assert_eq!(job.output.len(), 2);
+            assert!(
+                job.output
+                    .iter()
+                    .all(|block| block.lock().unwrap().len() == m * GROUP)
+            );
+        }
         assert_eq!(ordinary, parallel);
         assert_eq!(host.starts.load(Ordering::Relaxed), 3);
         if host.refuse < 3 {
