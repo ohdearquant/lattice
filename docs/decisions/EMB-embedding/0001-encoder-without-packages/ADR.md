@@ -15,15 +15,24 @@ superseded_by: []
 
 ## Instruction
 
-Give an application that accepts no outside packages one small crate that turns a text into the vector of
-multilingual-e5-small. The crate builds with the standard library alone, and one person can read all of its source
-before they take it. Its vectors are the ones the published model gives, up to rounding.
+Give an application that accepts no outside packages a small encoder that turns a text into the vector of
+multilingual-e5-small. It builds with the standard library alone, and one person can read all of its source before they
+take it. Its vectors are the ones the published model gives, up to rounding.
+
+The encoder is published, so that such an application can take it from crates.io (D11). A crate that serves one model
+lives in the folder of that model (D1). The default model of khive OS is another one, EmbeddingGemma 2,
+in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md). What two models share stays in `crates/encoder`, outside
+the folders of the models. That is more than was asked, and the owner can overrule it.
+
+This record was changed on 2027-01-01. D1 was written again: until then one crate held the model and the shared parts,
+and now a second model needs the shared parts. D11 is new: the encoder was left out of 0.23.0 and 0.24.0, and no record
+gave a reason.
 
 ## Context
 
-`lattice-model-bert` runs this model today. It brings 55 outside packages with everything below it: hashing, a
-thread pool, regular expressions, Unicode tables, JSON, base64, half floats, memory mapping and logging. They serve
-several families of models and their published files. This application runs one model from one file.
+`lattice-model-bert` runs this model today. It brings 55 outside packages with everything below it: hashing, a thread
+pool, regular expressions, Unicode tables, JSON, base64, half floats, memory mapping and logging. They serve several
+families of models and their published files. This application runs one model from one file.
 
 The model has 12 layers of width 384. Its published weights take 470,641,600 bytes in full precision. Of these,
 384,056,832 are the word table, with one row for each of 250,037 word pieces, and 85,174,272 are the layers. A question
@@ -40,15 +49,26 @@ of 17 pieces reads 17 rows of the table.
 
 ## Decisions
 
-### D1: One crate for one kind of model
+### D1: Each model in its own folder, and one crate for what they share
 
-The crate `lattice-encoder` lives in `crates/encoder`, and its list of dependencies is empty. It runs encoders built
-like multilingual-e5-small: Unigram word pieces, learned positions, a normalization after the attention and after the
+The model crate is `lattice-encoder-e5-small` in `crates/models/bert/encoder`. It runs encoders built like
+multilingual-e5-small: Unigram word pieces, learned positions, a normalization after the attention and after the
 feed-forward matrices of each layer, GELU as its definition says and not in the tanh form, and the mean over all pieces.
-The sizes may differ within the limits of D5. A model that is built in another way needs another record. The crate
-builds on Unix systems, because it reads its file at given positions.
+The sizes may differ within the limits of D5. It holds the word pieces, the order of the layers, the sizes of its file
+and the writer for it. A model that is built in another way gets a crate in its own folder and a record of its own.
 
-Violated when: the manifest names a dependency, or the crate has a setting that no supported model uses.
+`lattice-encoder` in `crates/encoder` holds what two models use: the arithmetic on the lanes and on the matrix unit,
+reading, checking and writing the tables of a file, and the strict entry point. It names no model and its list of
+dependencies is empty. A part goes there when a second model uses it, and not before.
+
+A model crate depends on `lattice-encoder` and on nothing else. Below, "the crate" means the two together, as an
+application takes them. They build on Unix systems, because they read their file at given positions.
+
+The split changes no bit of a vector of multilingual-e5-small, no byte of its file and no name of its vector space. The
+names, arguments and errors that a caller uses stay too, so a caller changes the name of the crate and nothing else.
+
+Violated when: a manifest names a dependency other than `lattice-encoder`, `lattice-encoder` names a model or has a part
+that only one model uses, or a crate has a setting that no supported model uses.
 
 ### D2: The vectors are those of the published model, up to rounding
 
@@ -83,8 +103,8 @@ Everything else runs on the lanes. The crate asks for the unit at each text. It 
 the vectors of the unit do not hold 16 values, or when the calling thread has work of its own in the unit. The memory of
 a call grows by the rows that the unit reads as columns, about 0.8 MB for 512 pieces.
 
-The exponential and the GELU are computed in the crate, because the mathematical library of a system may
-round in its own way. The name of the vector space (D9) therefore names no processor.
+The exponential and the GELU are computed in the crate, because the mathematical library of a system may round in its
+own way. The name of the vector space (D9) therefore names no processor.
 
 The promise is about numbers, not about the bits inside a NaN, and it does not cover a process that has changed how its
 processor rounds.
@@ -93,15 +113,15 @@ Violated when: a processor gives other bits for the texts whose bits the tests h
 
 ### D4: One model file, with the same bytes from every run
 
-The crate reads one file of its own format and no published file. A writer behind the feature `write` makes it from
-the tables of the tokenizer and the weights. The file starts with a magic and the version of the format. Then come
-its sizes and, in a fixed order and without gaps, all numbers in little-endian: the name of the vector space, the
-SHA-256 of both source files, the prefixes, the tables of the tokenizer, the positions, the weights and the word rows.
-The same two source files give the same bytes on every run and every machine, so an application can pin one digest.
+The crate reads one file of its own format and no published file. A writer behind the feature `write` makes it from the
+tables of the tokenizer and the weights. The file starts with a magic and the version of the format. Then come its sizes
+and, in a fixed order and without gaps, all numbers in little-endian: the name of the vector space, the SHA-256 of both
+source files, the prefixes, the tables of the tokenizer, the positions, the weights and the word rows. The same two
+source files give the same bytes on every run and every machine, so an application can pin one digest.
 
-The weights and the word rows are in half precision. That nearly halves the file and changes no vector, because it
-holds each published value exactly. The writer refuses a value that half precision would change, and it refuses parts
-that the reader would refuse.
+The weights and the word rows are in half precision. That nearly halves the file and changes no vector, because it holds
+each published value exactly. The writer refuses a value that half precision would change, and it refuses parts that the
+reader would refuse.
 
 The tokenizer keeps some characters together before it looks them up. Which ones is data in the file, as ranges of
 characters with their classes. The crate holds no Unicode table.
@@ -111,8 +131,8 @@ Violated when: two runs of the writer give different bytes, or the crate reads a
 ### D5: A damaged file cannot ask for memory
 
 The reader compares the sizes in the header with the length of the file before it reserves memory for them. The parts
-follow each other without gaps, so one wrong size of a table never fits the length. Whatever fits still has limits:
-1 GiB before the word rows, 1,024 added tokens, 24 layers, a width of 1,024 and a feed-forward width of 4,096. The crate
+follow each other without gaps, so one wrong size of a table never fits the length. Whatever fits still has limits: 1
+GiB before the word rows, 1,024 added tokens, 24 layers, a width of 1,024 and a feed-forward width of 4,096. The crate
 is meant for systems with 64 bits. A process with 32 bits may not get 1 GiB, and then the allocation ends it.
 
 The tables of the tokenizer are checked once more, so that no text can make a lookup run without an end or grow without
@@ -171,47 +191,69 @@ Violated when: a text can be encoded without a role, or a call returns a vector 
 ### D10: Unsafe code in one file
 
 `lanes.rs` holds the NEON instructions, the AVX2 kernels, the call of the AVX2 build, the assembly for the matrix unit
-with the system call that asks for it, and all unsafe code of the crate. The compiler refuses unsafe code in every other file.
+with the system call that asks for it, and all unsafe code of the crate. The compiler refuses unsafe code in every other
+file.
 
-Violated when: another file of the crate allows unsafe code.
+It belongs to `lattice-encoder`. A model crate has no unsafe code at all.
+
+Violated when: another file of one of the crates allows unsafe code.
+
+### D11: Published, after a comparison wider than ten texts
+
+Both crates are published on crates.io with every version of lattice. Before the first time, and again after a change to
+the arithmetic or to the word pieces, 2,048 texts are encoded with the crate and with `transformers` in 32 bits. They
+reach from one piece to 512, in both roles, in English, Chinese and other languages, with program code and with texts of
+rare characters. The limit is the one of D2, 1e-6 for each number. It was set before the comparison and is not changed
+by it.
+
+When a version of lattice leaves a crate out, its release note says why in the same line.
+
+Violated when: a version is published without the comparison, or a release note leaves a crate out without a reason.
 
 ## The strict entry point
 
-D6 through D9 describe `Encoder`. A host that stores and searches vectors can instead call
-[`StrictEncoder`](../../../../crates/encoder/src/strict.rs) in the same crate. It reads the same converted file.
-The following rules apply to that entry point.
+D6 through D9 describe `Encoder`. A host that stores and searches vectors can instead
+call [`StrictEncoder`](../../../../crates/encoder/src/strict.rs). It reads the same converted file. It is written once,
+in `lattice-encoder`, and takes the model as a parameter. Each model crate gives it out under the same name with its own
+model filled in. The trait behind that parameter is for the model crates of lattice and may change in any version.
 
-The host opens the file and supplies a trusted `Pin` obtained separately and a fresh SHA-256 state of its own.
-`open` reads from byte zero on that handle. It checks the length and digest of the entire file, the two source
-digests recorded by the converter, the label, the width and both literal prefixes. Verify both source files at
-conversion time. The host needs only the converted file and its pin at run time.
+The following rules apply to that entry point. The numbers are those of multilingual-e5-small.
+
+The host opens the file and supplies a trusted `Pin` obtained separately and a fresh SHA-256 state of its own. `open`
+reads from byte zero on that handle. It checks the length and digest of the entire file, the two source digests recorded
+by the converter, the label, the width and both literal prefixes. Verify both source files at conversion time. The host
+needs only the converted file and its pin at run time.
 
 The host chooses how to keep the [word rows](../../../../crates/encoder/src/file.rs) at open time.
 
-- Normally choose `PrivateFile`. After verification the encoder keeps the handle and reads rows as needed.
-  The host must prevent writes and truncation from before opening through the last use. A read-only handle alone
-  cannot ensure this.
-- If the host cannot keep the file immutable, choose `Snapshot`. The encoder keeps the very bytes it hashed and
-  releases the handle. For multilingual-e5-small the extra word table occupies 250,037 × 384 × 2 = 192,028,416
-  bytes in the application. The change in resident memory depends on the host.
+- Normally choose `PrivateFile`. After verification the encoder keeps the handle and reads rows as needed. The host must
+  prevent writes and truncation from before opening through the last use. A read-only handle alone cannot ensure this.
+- If the host cannot keep the file immutable, choose `Snapshot`. The encoder keeps the very bytes it hashed and releases
+  the handle. For multilingual-e5-small the extra word table occupies 250,037 × 384 × 2 = 192,028,416 bytes in the
+  application. The change in resident memory depends on the host.
 
 The caller supplies raw texts and one role per batch. `count` includes the prefix and both marks even above 512.
-`tokenize` and `embed` reject an input above 512 with its index, full count and limit. The host bounds input bytes
-and concurrency. `embed` checks every input before reading any word row. It runs on the calling thread, starts no
-threads and returns the rows in order. An empty batch, a blank text, a stop request observed by the encoder or
-any other error yields no rows. The batch alternative below would have started threads.
+`tokenize` and `embed` reject an input above 512 with its index, full count and limit. The host bounds input bytes and
+concurrency. `embed` checks every input before reading any word row. It runs on the calling thread, starts no threads
+and returns the rows in order. Beside it a model crate may offer a form that gives its work in parts to the application,
+which runs them on threads of its own. That form gives the same bits. An empty batch, a blank text, a stop request
+observed by the encoder or any other error yields no rows. The batch alternative below would have started threads.
 
-Both roles and both storage choices share one `Identity`. The encoder takes the mean in `f32`, then normalizes
-once in order in `f64`. Its name includes this rule and the file digest. Store the full identity alongside the
-vectors and require equality before comparing them. Vectors labeled only with `Encoder::space()` belong to a
-different space. The host also keeps track of how it prepares documents and scores matches.
+Both roles and both storage choices share one `Identity`. The encoder takes the mean in `f32`, then normalizes once in
+order in `f64`. Its name includes this rule and the file digest. Store the full identity alongside the vectors and
+require equality before comparing them. Vectors labeled only with `Encoder::space()` belong to a different space. The
+host also keeps track of how it prepares documents and scores matches.
 
-The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both storage choices, the boundary at
-512, cancellation and both normalization rules.
+The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both storage choices, the boundary at 512,
+cancellation and both normalization rules.
 
 ## Alternatives
 
 - **`lattice-model-bert` with fewer packages.** Several could go, and some would stay. The instruction allows none.
+- **One crate with both models in it.** It saves two names on crates.io. An application that wants one model takes the
+  source of both.
+- **One crate for each model with a copy of the arithmetic.** An application reads one folder. The kernels and the
+  unsafe code then exist twice and have to be checked twice.
 - **Read the published files.** It saves the writer. It puts a JSON parser, base64 and Unicode tables into the crate,
   and every start parses 17 MB of JSON.
 - **Map the file into memory.** It saves the copy of the layers. It needs unsafe code, and a file that gets shorter
@@ -239,8 +281,9 @@ The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both 
 
 ## Evidence
 
-The published comparison covers five queries and five passages. The crate remains unpublished.
-CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manual release run on an M6 at
+The published comparison covers five queries and five passages. The crate was left out of 0.23.0 and 0.24.0, and nothing
+was written down that spoke against publishing it. The tests below are named as they stand before the split of D1. CI
+skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manual release run on an M6 at
 `f53bfa9d7fb2ad04466b343d1b63133f84b4151f` with `LATTICE_E5_DIR` set.
 
 - D1 test `crates/encoder/src/tests.rs::the_crate_has_no_dependency`
@@ -274,6 +317,8 @@ CI skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manua
 
 ## Open
 
+- D1: the split. Until it is done `lattice-encoder` holds both parts.
+- D11: the comparison over 2,048 texts.
 - D3: the time of one text against the existing encoder, on Linux on arm64. Issue 4132.
 - D3: the time of one text on an x86-64 processor without AVX2 and FMA. Issue 4132.
 - D3: a run of the recorded texts on Linux on arm64 itself. Issue 4132.
