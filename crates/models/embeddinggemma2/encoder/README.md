@@ -27,7 +27,7 @@ fn query(
 }
 ```
 
-Keep the model open and pass raw text to `embed`. Each call runs on its caller. The caller controls the number of
+Keep the model open and pass raw text to `embed`. The plain call runs on its caller. The caller controls the number of
 simultaneous requests, the bytes per request and the stop check. Share the same encoder across threads. A failed or
 stopped batch returns no rows. The stop check runs before every layer.
 
@@ -52,6 +52,24 @@ truncation from before opening until the last request finishes. If the host cann
 the checked word bytes in memory and closes the file. This costs another 268,435,456 bytes. Both forms retain the
 matrices in BF16, expand a few columns at a time and use f32 for the products. The two position tables together take
 6 MiB and are computed once per open model.
+
+## Borrow threads for one text
+
+`embed_parallel(role, texts, &workers)` and `means_parallel(role, texts, &workers)` apply the same checks and return the
+same bits as their plain forms. The application implements `Workers`. Its width includes the submitter. A width of one
+keeps all work on the caller. A width of zero stops the request. Up to seven additional threads can help.
+
+The host can use `std::thread::Builder::spawn_scoped` to start the borrowed action. Start it on a separate thread and
+return the handle immediately. A refused start leaves work to the caller. A worker claims output columns, keeping
+each sum in order. The threads finish before the next text starts. A panic on a worker is resumed on the submitter.
+
+`running()` must be quick and safe to call concurrently. A false result before a layer or a group of columns stops the
+whole batch. For a deadline shared by several requests, each host can check the same stop flag.
+
+Call `extra_workspace(count, width)` with a wrapped token count. The additional arrays need at most
+`shared + helpers * each` bytes. For 12 tokens the shared arrays need 327,680 bytes and each helper needs 524,288 bytes.
+They are absent at width one. Account separately for the host's thread stacks, scheduling records and allocator
+overhead. Different simultaneous requests have their own working storage and share the one verified model.
 
 ## Convert the model
 

@@ -1,7 +1,7 @@
 //! What the sentence encoders without outside packages share.
 //!
 //! An application takes the crate of its model and not this one. That crate passes on the types that
-//! it needs from here. The modules, [`Model`] and its two types are for those crates alone and can
+//! it needs from here. The modules, [`Model`] and [`Parallel`] are for those crates alone and can
 //! change in any version.
 //!
 //! All unsafe code of the encoders is in `lanes.rs`.
@@ -16,7 +16,7 @@ pub mod kernels;
 pub mod lanes;
 mod strict;
 #[doc(hidden)]
-pub use strict::{About, Model, Pieces};
+pub use strict::{About, Model, Parallel, Pieces};
 pub use strict::{
     Batch, Embedding, Identity, Mean, MeanBatch, Pin, RequestError, Sha256, StrictEncoder,
     WordStorage,

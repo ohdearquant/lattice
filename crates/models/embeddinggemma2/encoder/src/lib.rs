@@ -20,6 +20,7 @@ pub use lattice_encoder::{
     Batch, Embedding, Error, Identity, Mean, MeanBatch, Pin, RequestError, Role, Sha256,
     WordStorage,
 };
+pub use layers::team::{Extra, Workers, extra_workspace};
 use layers::{Tower, W, Workspace};
 use tokenizer::Tables;
 
@@ -109,11 +110,32 @@ impl Model for Text {
 
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error> {
         let scaled = scaled_rows(&self.words, ids)?;
-        match self.tower.sum(&scaled, &mut Workspace::default(), stop) {
-            Ok(sum) => Ok(Some(sum)),
-            Err(layers::Error::Stopped) => Ok(None),
-            Err(_) => Err(Error::File("invalid text layer input or result")),
-        }
+        model_result(self.tower.sum(&scaled, &mut Workspace::default(), stop))
+    }
+}
+
+impl lattice_encoder::Parallel for Text {
+    type Workers<'a> = dyn Workers + 'a;
+
+    fn running(workers: &Self::Workers<'_>) -> bool {
+        workers.running()
+    }
+
+    fn sums_parallel(
+        &self,
+        ids: &[u32],
+        workers: &Self::Workers<'_>,
+    ) -> Result<Option<Vec<f32>>, Error> {
+        let scaled = scaled_rows(&self.words, ids)?;
+        model_result(self.tower.sum_parallel(&scaled, workers))
+    }
+}
+
+fn model_result(value: Result<Vec<f32>, layers::Error>) -> Result<Option<Vec<f32>>, Error> {
+    match value {
+        Ok(sum) => Ok(Some(sum)),
+        Err(layers::Error::Stopped) => Ok(None),
+        Err(_) => Err(Error::File("invalid text layer input or result")),
     }
 }
 

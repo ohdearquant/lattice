@@ -121,14 +121,16 @@ fn matrix<L: Lanes>() {
         weights: &b,
         rows: m,
         panel: &mut panel,
+        team: None,
     };
     let mut out = vec![f32::NAN; m * n];
-    w.project::<L>(&a, &mut out, &mut buf);
+    w.project::<L>(&a, &mut out, &mut buf).unwrap();
     assert!(w.weights.is_empty());
     w.weights = &b;
     let mut left = vec![f32::NAN; m * GROUP];
     let mut right = left.clone();
-    w.columns::<L>(&a, &mut [&mut left, &mut right], &mut buf);
+    w.columns::<L>(&a, &mut [&mut left, &mut right], &mut buf)
+        .unwrap();
     for i in 0..m {
         for j in 0..n {
             let expected = (0..k).fold(0f32, |sum, x| {

@@ -1,6 +1,7 @@
 //! Tests of the optional converted file from outside the standalone crate.
 use lattice_encoder_embeddinggemma2::{
-    Error, MAX_INPUT_BYTES, MAX_PIECES, RequestError, Role, Sha256, StrictEncoder, WordStorage, pin,
+    Error, MAX_INPUT_BYTES, MAX_PIECES, RequestError, Role, Sha256, StrictEncoder, WordStorage,
+    Workers, pin,
 };
 use sha2::Digest;
 use std::fs::File;
@@ -83,22 +84,26 @@ fn refuses_another_encoder_and_wrong_extents_before_reading_tables() {
     }
 }
 
-#[test]
-#[ignore = "requires the pinned converted file and its independent SHA-256"]
-fn real_file_checks_roles_count_mean_and_retry() {
+fn open() -> StrictEncoder {
     let path = std::env::var_os("EG2_CONVERTED").unwrap();
     let hex = std::env::var("EG2_SHA256").unwrap();
     assert_eq!(hex.len(), 64);
     let expected = std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap());
     let file = File::open(path).unwrap();
     let size = file.metadata().unwrap().len();
-    let model = StrictEncoder::open(
+    StrictEncoder::open(
         file,
         pin(size, expected),
         WordStorage::PrivateFile,
         Hash::default(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires the pinned converted file and its independent SHA-256"]
+fn real_file_checks_roles_count_mean_and_retry() {
+    let model = open();
     assert_eq!(model.identity().dimension, 512);
     let text = "team dinner Friday";
     let ids = model.tokenize(Role::Query, text).unwrap();
@@ -153,6 +158,17 @@ fn real_file_checks_roles_count_mean_and_retry() {
         too_many(model.tokenize(role, &over).unwrap_err(), 0);
         too_many(model.embed(role, &[text, &over], || false).unwrap_err(), 1);
         too_many(model.means(role, &[&over], || false).unwrap_err(), 0);
+        let host = Loan {
+            width: 2,
+            refuse: false,
+        };
+        too_many(model.embed_parallel(role, &[&over], &host).unwrap_err(), 0);
+        too_many(
+            model
+                .means_parallel(role, &[text, &over], &host)
+                .unwrap_err(),
+            1,
+        );
     }
     let mut polls = 0;
     let before = model.embed(Role::Query, &[text], || false).unwrap();
@@ -181,4 +197,66 @@ fn real_file_checks_roles_count_mean_and_retry() {
         assert_eq!(bits, before.rows[0].vector[i].to_bits());
         assert_eq!(bits, after.rows[0].vector[i].to_bits());
     }
+}
+
+struct Loan {
+    width: usize,
+    refuse: bool,
+}
+
+impl Workers for Loan {
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn running(&self) -> bool {
+        true
+    }
+    fn start<'s, 'e: 's>(
+        &self,
+        scope: &'s std::thread::Scope<'s, 'e>,
+        action: &'s mut (dyn FnMut() + Send),
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'s, ()>> {
+        assert!(self.width > 1);
+        if self.refuse {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        std::thread::Builder::new().spawn_scoped(scope, action)
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned converted file and its independent SHA-256"]
+fn real_file_same_means_and_vectors_with_lent_or_refused_threads() {
+    let model = open();
+    let texts = [
+        "team dinner Friday",
+        "What did Anna say about moving the release to next week?",
+        "换行\n和标记<eos> 🐈",
+    ];
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for role in [Role::Query, Role::Passage] {
+        let ordinary = model.embed(role, &texts, || false).unwrap();
+        let means = model.means(role, &texts, || false).unwrap();
+        for (width, refuse) in [(1, false), (2, false), (4, false), (3, true)] {
+            let host = Loan { width, refuse };
+            let batch = model.embed_parallel(role, &texts, &host).unwrap();
+            let raw = model.means_parallel(role, &texts, &host).unwrap();
+            assert_eq!(batch.identity, ordinary.identity);
+            assert_eq!(raw.identity, means.identity);
+            for i in 0..texts.len() {
+                assert_eq!(batch.rows[i].tokens, ordinary.rows[i].tokens);
+                assert_eq!(raw.rows[i].tokens, means.rows[i].tokens);
+                assert_eq!(bits(&batch.rows[i].vector), bits(&ordinary.rows[i].vector));
+                assert_eq!(bits(&raw.rows[i].values), bits(&means.rows[i].values));
+            }
+        }
+    }
+    let empty = Loan {
+        width: 0,
+        refuse: false,
+    };
+    assert!(matches!(
+        model.embed_parallel(Role::Query, &texts, &empty),
+        Err(RequestError::Stopped)
+    ));
 }
