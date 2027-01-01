@@ -45,15 +45,15 @@ EMB0005 decides how an encoder uses these products: which level spreads its work
 
 ### D1: The system and the shape decide which product runs
 
-| where                                                | which products                                                                                                         | what runs                                                           |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| macOS                                                | 2 to 8 rows against more than 64 weight rows, if the weight matrix has at least 524,288 numbers for each of the 2 to 8 | dot products, shared out over the pool                              |
-| macOS                                                | all others                                                                                                             | Accelerate                                                          |
-| other systems on x86-64 with AVX2 and FMA            | full groups of four rows, in a product of at least 1,048,576 multiplications and 128 numbers in a row                  | the tile for AVX2                                                   |
-| other systems on x86-64 with AVX2 and FMA            | the other rows                                                                                                         | a direct kernel, for AVX-512 if the processor has it, else for AVX2 |
-| other systems on arm64                               | products as large as for the tile above                                                                                | the tile for NEON                                                   |
-| other systems on arm64                               | the others                                                                                                             | a direct kernel for NEON                                            |
-| any other processor, and x86-64 without AVX2 and FMA | all                                                                                                                    | plain Rust                                                          |
+| where                                                  | which products                                                                                                         | what runs                                                           |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| macOS                                                  | 2 to 8 rows against more than 64 weight rows, if the weight matrix has at least 524,288 numbers for each of the 2 to 8 | dot products, shared out over the pool                              |
+| macOS                                                  | all others                                                                                                             | Accelerate                                                          |
+| other systems on x86-64 with AVX2 and FMA              | full groups of four rows, in a product of at least 1,048,576 multiplications and 128 numbers in a row                  | the tile for AVX2                                                   |
+| other systems on x86-64 with AVX2 and FMA              | the other rows                                                                                                         | a direct kernel, for AVX-512 if the processor has it, else for AVX2 |
+| other systems on arm64                                 | products as large as for the tile above                                                                                | the tile for NEON                                                   |
+| other systems on arm64                                 | the others                                                                                                             | a direct kernel for NEON                                            |
+| any other processor, and x86-64 that lacks AVX2 or FMA | all                                                                                                                    | plain Rust                                                          |
 
 The first line of the table does not apply inside a task of the pool or in a pool of one thread. With the feature for
 `gemm`, EMB0005 D3 says what changes.
