@@ -167,9 +167,6 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-weights` or `crates/weights/`:
 
-<details>
-<summary>13 ADRs</summary>
-
 - [ADR-003: SafeTensors Weight Loading](../../docs/adr/ADR-003-safetensors-loading.md)
 - [ADR-044: QuaRot — Hadamard-Rotated 4-bit Quantization](../../docs/adr/ADR-044-quarot-rotated-quantization.md)
 - [ADR-072: Weight Quantization Priority (Metal)](../../docs/adr/ADR-072-weight-quantization-priority.md)
@@ -177,14 +174,11 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-weights` or `cra
 - [ADR-100: Loading foreign quantized checkpoints without a foreign runtime](../../docs/adr/ADR-100-foreign-quantized-checkpoints.md)
 - [ADR-101: Time-series forecasting models in lattice-inference](../../docs/adr/ADR-101-time-series-forecasting.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
-- [ADR-104: Embedding Vector-Space Identity](../../docs/adr/ADR-104-embedding-vector-space-identity.md)
 - [ADR-106: Running Inkling 2 Mini, a Looped Mixture-of-Experts Text Model, on the CPU](../../docs/adr/ADR-106-inkling2-loop-model.md)
 - [ADR-109: Versioned token shards and a checked memory-mapped reader](../../docs/adr/ADR-109-token-shards.md)
 - [ADR-124: Shared Metal parts for five model families](../../docs/adr/ADR-124-shared-metal-parts.md)
 - [ADR-127: 8-bit projections for BERT encoders on aarch64](../../docs/adr/ADR-127-q8-projections-for-bert-encoders.md)
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
-
-</details>
 
 <!-- generated:adrs:end -->
 
