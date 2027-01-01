@@ -1,17 +1,21 @@
 """Launch one worker per engine and thread count, never including startup in a sample."""
 import json
+import math
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from . import host
 from .build import digest
-from .records import Different, Incomplete, check, parse
+from .records import Different, Incomplete, Unfinished, check, parse
 
 HERE = Path(__file__).resolve().parent
 GRAPHS = ("ort", "ort-opt", "torch", "openvino")
+POLL_S = 0.05
 WEIGHTS = "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477"
 TOKENIZER = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
 ONNX = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
@@ -103,6 +107,7 @@ class Runner:
         self.isolated_rss = {}
         self.open_ns = {}
         self.forwards = {}
+        self.unfinished = {}
 
     def configure(self, engine):
         a = self.args
@@ -192,8 +197,19 @@ class Runner:
             inp.seek(0)
             with subprocess.Popen(cmd, stdin=inp, stdout=out, stderr=err, cwd=self.out,
                                   env=environment(self.out, intra, engine)) as proc:
+                expired = False
+                polls = math.ceil(self.args.step_limit / POLL_S)
                 # wait4 attributes the high-water mark to this child, not the largest previous child.
-                _, status, usage = os.wait4(proc.pid, 0)
+                # The kill is sent only while wait4 has not reaped the child, so the pid is still its own.
+                while True:
+                    done, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                    if done:
+                        break
+                    if not expired and polls <= 0:
+                        expired = True
+                        os.kill(proc.pid, signal.SIGKILL)
+                    polls -= 1
+                    time.sleep(POLL_S)
                 proc.returncode = os.waitstatus_to_exitcode(status)
             err.flush()
             rss = usage.ru_maxrss * (1 if host.MAC else 1024)
@@ -218,7 +234,12 @@ class Runner:
             if engine == "llama":
                 event.setdefault("settings", {})["attention"] = attention(lines)
             event["isa"] = isa
+            stopped = expired and proc.returncode == -signal.SIGKILL
+            if stopped:
+                event["reason"] = f"did not finish in {self.args.step_limit} s"
             append(self.out / "processes.jsonl", event)
+            if stopped:
+                raise Unfinished(event["reason"])
             if proc.returncode == 77:
                 raise Unavailable("not installed")
             if proc.returncode:
@@ -267,9 +288,27 @@ class Runner:
         keys = list(reversed(spec)) if reverse else spec
         result = {}
         for parallel in ((True, False) if reverse else (False, True)):
-            group = {k: spec[k] for k in keys if (":split" in k) == parallel}
+            known = self.unfinished.get(arm, {})
+            group = {k: spec[k] for k in keys if (":split" in k) == parallel and k not in known}
             if group:
-                result.update(self.subset(arm, phase, group, samples, warm, parallel))
+                result.update(self.attempt(arm, phase, group, samples, warm, parallel))
+        return result
+
+    def attempt(self, arm, phase, group, samples, warm, split):
+        """After a stopped worker each of its cases gets one run alone. A sweep drops what stops again."""
+        try:
+            return self.subset(arm, phase, group, samples, warm, split)
+        except Unfinished:
+            if arm[0] == "encoder":
+                raise
+        result = {}
+        for key, n in group.items():
+            try:
+                result.update(self.subset(arm, phase, {key: n}, samples, warm, split))
+            except Unfinished as exc:
+                if self.args.choices:
+                    raise
+                self.unfinished.setdefault(arm, {})[key] = str(exc)
         return result
 
     def subset(self, arm, phase, spec, samples, warm, split):

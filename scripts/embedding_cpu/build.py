@@ -186,7 +186,7 @@ def main():
         p.error("place output outside a source tree that has .cargo")
     out.mkdir(parents=True)
     root = out / "workspace"
-    source = snapshot(source, root)
+    source_id = snapshot(source, root)
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
     manifest = tomllib.loads((root / "crates/embed/Cargo.toml").read_text())
     legacy = "parallel" not in manifest["features"]
@@ -197,7 +197,7 @@ def main():
             clients["embed"].append("x86-gemm" if platform.machine() == "x86_64" else "aarch64-gemm")
     stage(root, clients, legacy)
     staged = tree_id(root, INPUTS)
-    build = {"revision": args.revision, "source": source,
+    build = {"revision": args.revision, "source": source_id,
              "lock": digest(root / "Cargo.lock"),
              "version": workspace["package"]["version"], "features": clients,
              "adapter": digest(Path(__file__)), "binaries": {}}

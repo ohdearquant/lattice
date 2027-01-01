@@ -97,6 +97,18 @@ and Linux `--cpus`. A small run can use `--lengths 12 26 --batches 8 --rounds 2`
 Check the available memory estimate before increasing batch size. `--min-free-mib`
 is a pre-load floor, not a cap on allocations.
 
+A worker process that runs longer than `--step-limit` seconds (600 by default) is stopped. The
+runner checks for the end of the process every 0.05 s, counts the checks against the limit, and
+stops the process only before it has collected the exit status, so the signal cannot reach
+another process that took over the same number. The
+limit is the same for every engine. Each case of the stopped process then gets one run of its
+own. In the sweep a case that is stopped again is left out with its thread count, and the
+engine's other settings stay candidates. The report names what was left out. An engine without
+a finished one-thread setting is excluded. A measurement that is stopped twice fails, and so
+does any run in which the encoder is stopped. Set a limit well above the longest normal process
+of the host, and the same one in both invocations. `processes.jsonl` records every stopped
+process with its reason.
+
 To compare a graph made by ONNX Runtime's own optimizer, add
 `--ort-optimized /path/to/e5.optimized.onnx` alongside ORT in both invocations. The
 original export is still required and keeps its own row. Stage a self-contained file

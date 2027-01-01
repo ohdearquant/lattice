@@ -53,6 +53,7 @@ def arguments():
     p.add_argument("--threads", type=int, nargs="+")
     p.add_argument("--cpus", help="Linux affinity list, e.g. 0-3,8")
     p.add_argument("--min-free-mib", type=int, default=1024)
+    p.add_argument("--step-limit", type=int, default=600, help="seconds until a worker process is stopped")
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--samples", type=int, default=8)
@@ -71,8 +72,8 @@ def arguments():
         if "ort" not in a.engines:
             p.error("--ort-optimized requires the plain ort row")
         a.engines.insert(a.engines.index("ort") + 1, "ort-opt")
-    if min(a.rounds, a.samples, a.warmup, a.min_free_mib) < 1:
-        p.error("rounds, samples, warmup and minimum free memory must be positive")
+    if min(a.rounds, a.samples, a.warmup, a.min_free_mib, a.step_limit) < 1:
+        p.error("rounds, samples, warmup, minimum free memory and step limit must be positive")
     if not a.batch_lengths:
         a.batch_lengths = [n for n in (26, 100) if n in a.lengths] or a.lengths[:1]
     if a.mixed_size is None:
@@ -192,9 +193,10 @@ def table(args, spec, failures, times, runner, best, forwards, samples, status, 
                     settings = [("sweep", choice) for choice in options(engine, key, n, args.threads)]
                 for setting, (t, variant) in settings:
                     row = (engine, t, variant)
-                    if engine in failures:
-                        writer.writerow([label, key, setting, "", t] + [""] * (len(fields) - 6)
-                                        + [failures[engine]])
+                    reason = failures.get(engine) or runner.unfinished.get((engine, t), {}).get(variant)
+                    if reason:
+                        writer.writerow([label, key, setting, "" if engine in failures else variant, t]
+                                        + [""] * (len(fields) - 6) + [reason])
                         continue
                     ns = times[row]
                     inner = forwards.get(row)
@@ -256,7 +258,7 @@ def proposal(spec, counts, engine, frozen):
 def select(spec, engine, threads, times):
     result = {}
     for key, n in spec.items():
-        result[key] = {name: min(options(engine, key, n, counts),
+        result[key] = {name: min((v for v in options(engine, key, n, counts) if (engine, *v) in times),
                                  key=lambda v: times[engine, v[0], v[1]])
                        for name, counts in (("one", [1]), ("best", threads))}
     return result
@@ -276,7 +278,8 @@ def experiment(a, runner, info, meta):
     contract = dict(metric="whole-normalized-v3", order="mirrored-pairs", cpu=info, role=a.role, lengths=a.lengths,
                     batches=a.batches, threads=a.threads,
                     engines=a.engines, min_free_mib=a.min_free_mib, batch_lengths=a.batch_lengths,
-                    mixed_size=a.mixed_size, llama_tokens=a.llama_tokens if "llama" in a.engines else None)
+                    mixed_size=a.mixed_size, step_limit=a.step_limit,
+                    llama_tokens=a.llama_tokens if "llama" in a.engines else None)
     failures, best, schedule, samples, times, forwards = {}, {}, {}, {}, {}, {}
     status = 0
     try:
@@ -287,6 +290,7 @@ def experiment(a, runner, info, meta):
                 raise Incomplete("sweep settings or machine differ")
             meta["sweep_rounds"] = frozen["rounds"]
             meta["ort_choices"] = frozen.get("ort_choices", {})
+            meta["unfinished"] = frozen["unfinished"]
             best = frozen["best"]
             if set(best) | set(frozen["excluded"]) != set(a.engines) or set(best) & set(frozen["excluded"]):
                 raise Incomplete("incomplete sweep engine list")
@@ -344,10 +348,18 @@ def experiment(a, runner, info, meta):
                         raise Incomplete(f"{arm[0]} reference failed: {exc}") from exc
                     failures[arm[0]] = str(exc)
                     status = 1
-        schedule = {arm: v for arm, v in schedule.items() if arm[0] not in failures}
-        times = medians({k: v for k, v in samples.items() if k[0] not in failures}, schedule, a.rounds)
+
+        def kept(row):
+            return row[0] not in failures and row[2] not in runner.unfinished.get(row[:2], {})
+
+        for engine in a.engines:
+            for key, n in spec.items():
+                if engine not in failures and not any(kept((engine, *v)) for v in options(engine, key, n, [1])):
+                    failures[engine] = f"did not finish {key} with one thread"
+        schedule = {arm: {k: n for k, n in v.items() if kept((*arm, k))} for arm, v in schedule.items()}
+        times = medians({k: v for k, v in samples.items() if kept(k)}, schedule, a.rounds)
         graphs = {arm: v for arm, v in schedule.items() if arm[0] in GRAPHS}
-        forwards = medians({k: v for k, v in runner.forwards.items() if k[0] not in failures},
+        forwards = medians({k: v for k, v in runner.forwards.items() if kept(k)},
                            graphs, a.rounds)
         if frozen and not status and "ids:L512" in spec:
             for engine in a.engines:
@@ -358,13 +370,18 @@ def experiment(a, runner, info, meta):
                 except (Unavailable, Different, Incomplete) as exc:
                     meta.setdefault("memory_errors", {})[engine] = str(exc)
                     status = 1
+        if not frozen:
+            meta["unfinished"] = [dict(engine=engine, threads=t, case=key, reason=reason)
+                                  for (engine, t), cases in sorted(runner.unfinished.items())
+                                  for key, reason in sorted(cases.items())]
         if not frozen and not status:
             for engine in a.engines:
                 if engine not in failures:
                     best[engine] = select(spec, engine, a.threads, times)
             meta["ort_choices"] = ort_choices(spec, best, times)
             save(a.out / "choices.json", dict(contract=contract, rounds=a.rounds, artifacts=runner.hashes, best=best,
-                 versions=runner.versions, excluded=failures, corpus_sha256=meta["corpus_sha256"],
+                 versions=runner.versions, excluded=failures, unfinished=meta["unfinished"],
+                 corpus_sha256=meta["corpus_sha256"],
                  ort_choices=meta["ort_choices"]))
     except (ValueError, KeyError, OSError, Unavailable) as exc:
         status = 1

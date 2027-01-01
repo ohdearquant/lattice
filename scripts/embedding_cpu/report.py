@@ -19,6 +19,8 @@ def exclusion(reason):
         return "unavailable"
     if "cosine " in text or "vector" in text:
         return "vector check"
+    if "did not finish" in text:
+        return "did not finish"
     if "token mismatch" in text:
         return "token check"
     return "excluded"
@@ -128,6 +130,12 @@ def render(out, meta, labels, status):
         lines.extend(["Draft only. Verify release, workload, control and run status.", ""])
     lines.append(f'One untimed call, {meta["warmup"]} warmups, {meta["samples"]} samples per round, '
                  f'{meta["rounds"]} rounds.')
+    stopped = {}
+    for row in meta.get("unfinished", []):
+        stopped.setdefault((row["engine"], row["threads"], row["reason"]), []).append(row["case"])
+    for (name, threads, reason), found in stopped.items():
+        lines.append(f'In the sweep {labels[name]} {reason} with {threads} threads, in two attempts, for '
+                     + ", ".join(found) + ". These settings were left out. Its other settings were candidates.")
     write_cases(out, meta, labels, data, len(rows), lines)
     if "llama" in config["engines"] and "llama" not in meta["excluded"]:
         mode = meta["versions"].get("llama", {}).get("attention", "unknown")
