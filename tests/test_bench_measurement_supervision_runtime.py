@@ -159,7 +159,8 @@ raise SystemExit(2 if failure is not None else 0)
             finally:
                 os.close(probe)
 
-    def _run_refresh_fixture(self, *, held: bool, fail_index: int = -1):
+    def _run_refresh_fixture(self, *, held: bool, fail_index: int = -1, age_hours: int = 96):
+        refused = fail_index >= 0 and age_hours > 24
         with _SupervisorSandbox() as sb:
             paths = (sb.bench_lock, sb.gpu_lock)
             sentinels = (b"bench-window sentinel\n", b"metal-gpu sentinel\n")
@@ -183,7 +184,7 @@ raise SystemExit(2 if failure is not None else 0)
                     inherited.append(fd)
                     if held:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                old = time.time_ns() - 4 * 24 * 60 * 60 * 1_000_000_000
+                old = time.time_ns() - age_hours * 60 * 60 * 1_000_000_000
                 identities = []
                 for fd in inherited:
                     # ctime cannot be backdated; this fixture ages only atime/mtime.
@@ -208,7 +209,7 @@ raise SystemExit(2 if failure is not None else 0)
                 )
                 finished = time.time_ns()
                 self.assertEqual(
-                    result.returncode, 2 if fail_index >= 0 else 0,
+                    result.returncode, 2 if refused else 0,
                     result.stderr + result.stdout,
                 )
                 payload = json.loads(result.stdout)
@@ -225,9 +226,9 @@ raise SystemExit(2 if failure is not None else 0)
                                 self.assertLessEqual(stamp, finished + 2_000_000_000)
                 self.assertEqual(
                     payload["calls"],
-                    inherited[:fail_index + 1] if fail_index >= 0 else inherited,
+                    inherited[:fail_index + 1] if refused else inherited,
                 )
-                if fail_index >= 0:
+                if refused:
                     self.assertFalse(marker.exists())
                     self.assertIsNone(payload["verified"])
                     self.assertEqual(payload["failure"]["cause_type"], "PermissionError")
@@ -259,6 +260,11 @@ raise SystemExit(2 if failure is not None else 0)
 
     def test_second_refresh_error_preserves_borrowed_descriptors(self):
         self._run_refresh_fixture(held=True, fail_index=1)
+
+    def test_refused_refresh_of_a_recent_file_is_admitted(self):
+        for fail_index in (0, 1):
+            with self.subTest(fail_index=fail_index):
+                self._run_refresh_fixture(held=True, fail_index=fail_index, age_hours=12)
 
 
 def _run_bench_ci_fixture(*, fail_first: bool) -> tuple[subprocess.CompletedProcess[str], list[str]]:
