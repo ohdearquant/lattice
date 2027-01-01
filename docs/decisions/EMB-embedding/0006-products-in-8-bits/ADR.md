@@ -94,11 +94,14 @@ store that changes over computes all its vectors again. The name of the vector s
 too. The names of 32-bit spaces do not change.
 
 Until the code writes that name, a converted model has none: the report of the load, which holds the name, is dropped.
+Vectors without a name are for tests and measurements. They are not stored and not given to an application. So
+`lattice-embed`, the servers and the command line do not convert a model before the name exists.
 
 The tests also compared questions in 8 bits with passages in 32 bits. That decided nothing. A later decision may allow
 it.
 
-Violated when: a converted model gives the name of the 32-bit space.
+Violated when: a converted model gives the name of the 32-bit space, or a part of this project that stores vectors or
+gives them to an application converts a model that then has no name.
 
 ### D5: A model is accepted by a test of retrieval, one model at a time
 
@@ -167,7 +170,8 @@ Violated when: the call succeeds on a processor for which there is no kernel.
 
 ## Consequences
 
-- A caller gets a faster path, loses a little quality that was measured, and builds the store again.
+- A caller loses a little quality that was measured and builds the store again. In return the products are faster. For
+  a whole model this was shown only with `multilingual-e5-small`, and not yet with the models that passed (Open).
 - There are two families of products to keep up. The plain loop says what the second one means.
 - The gain in memory is not shown. In the run on Linux the 8-bit model held 9 MB more at the end than the 32-bit one.
 - Every new model needs the test of quality, and the data for it may not be passed on. They are downloaded for the test.
@@ -181,6 +185,8 @@ Paths are relative to `crates/`. The kernels that the processor of the machine h
 - D2 test `compute/src/forward/cpu/q8_projection/tests.rs::the_loss_stays_within_half_a_step_of_both_sides`
 - D3 test `models/bert/src/bert/q8_feed_forward_tests.rs::both_paths_round_exactly_the_feed_forward_products`
 - D4 test `models/bert/src/bert/q8_feed_forward_tests.rs::the_load_report_does_not_survive_the_conversion`
+- D4 by reading: outside the tests, only the programs `models/bert/examples/encoder_cost.rs` and
+  `models/bert/examples/retrieval_quality.rs` convert a model
 - D5 appendix 03, with the program `models/bert/examples/retrieval_quality.rs`
 - D5 test `models/bert/src/cross_encoder/tests.rs::q8_feed_forward_products_move_the_scores_a_little`
 - D6 appendices 01 and 02
