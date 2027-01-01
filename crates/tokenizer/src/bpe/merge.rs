@@ -1,15 +1,66 @@
+use crate::piece_table::{RowIndex, hash_of};
+use lattice_inference_core::InferenceError;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-pub(crate) type Ranks = HashMap<String, HashMap<String, usize>>;
+/// Merge pairs in rank order, both halves of every pair back to back in one string.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MergeRows {
+    text: String,
+    /// Where each pair starts in `text`, and how long its left half is.
+    rows: Vec<(u32, u32)>,
+}
 
-pub(crate) fn build_ranks(merges: Vec<(String, String)>) -> Ranks {
-    let mut ranks = Ranks::new();
-    for (rank, (left, right)) in merges.into_iter().enumerate() {
-        // A duplicate pair must keep its first (highest-priority) rank.
-        ranks.entry(left).or_default().entry(right).or_insert(rank);
+impl MergeRows {
+    /// `None` when the pairs no longer fit `u32` positions.
+    pub(crate) fn push(&mut self, left: &str, right: &str) -> Option<()> {
+        let start = u32::try_from(self.text.len()).ok()?;
+        self.rows.push((start, u32::try_from(left.len()).ok()?));
+        self.text.push_str(left);
+        self.text.push_str(right);
+        (u32::try_from(self.text.len()).is_ok() && self.rows.len() < u32::MAX as usize)
+            .then_some(())
     }
-    ranks
+
+    pub(crate) fn into_ranks(mut self) -> Ranks {
+        self.text.shrink_to_fit();
+        self.rows.shrink_to_fit();
+        let mut index = RowIndex::for_rows(self.rows.len());
+        for rank in 0..self.rows.len() {
+            let pair = self.pair(rank);
+            // A duplicate pair must keep its first (highest-priority) rank.
+            index.insert(hash_of(pair), rank as u32, |row| {
+                self.pair(row as usize) == pair
+            });
+        }
+        Ranks { rows: self, index }
+    }
+
+    /// The merged token, and where its right half starts.
+    fn pair(&self, rank: usize) -> (&str, usize) {
+        let (start, split) = self.rows[rank];
+        let end = self
+            .rows
+            .get(rank + 1)
+            .map_or(self.text.len(), |&(next, _)| next as usize);
+        (&self.text[start as usize..end], split as usize)
+    }
+}
+
+/// The rank of every merge pair.
+#[derive(Debug, Clone)]
+pub(crate) struct Ranks {
+    rows: MergeRows,
+    index: RowIndex,
+}
+
+pub(crate) fn build_ranks(merges: &[(String, String)]) -> Result<Ranks, InferenceError> {
+    let mut rows = MergeRows::default();
+    for (left, right) in merges {
+        rows.push(left, right)
+            .ok_or_else(|| InferenceError::Tokenizer("merges exceed u32 range".into()))?;
+    }
+    Ok(rows.into_ranks())
 }
 
 struct Node {
@@ -29,8 +80,12 @@ impl Node {
 }
 
 fn pair_rank(ranks: &Ranks, combined: &str, split: usize) -> Option<usize> {
-    let (left, right) = combined.split_at(split);
-    ranks.get(left)?.get(right).copied()
+    let pair = (combined, split);
+    let is_pair = |row| ranks.rows.pair(row as usize) == pair;
+    ranks
+        .index
+        .get(hash_of(pair), is_pair)
+        .map(|rank| rank as usize)
 }
 
 pub(crate) fn apply(ranks: &Ranks, symbols: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -116,6 +171,14 @@ fn merge_nodes(
 mod tests {
     use super::*;
 
+    fn ranks_of(pairs: &[(&str, &str)]) -> Ranks {
+        let mut rows = MergeRows::default();
+        for (left, right) in pairs {
+            rows.push(left, right).unwrap();
+        }
+        rows.into_ranks()
+    }
+
     #[test]
     fn merge_matches_repeated_minimum_across_overlapping_candidates() {
         let pairs = [
@@ -127,7 +190,7 @@ mod tests {
             ("a", "bb"),
             ("a", "a"),
         ];
-        let ranks = build_ranks(pairs.iter().map(|&(a, b)| (a.into(), b.into())).collect());
+        let ranks = ranks_of(&pairs);
         let vocab: HashMap<_, _> = ["bba", "aa", "bb", "ab", "aab", "abb"]
             .into_iter()
             .enumerate()
@@ -166,13 +229,10 @@ mod tests {
     #[test]
     fn merge_keeps_leftmost_ties_and_rechecks_only_changed_neighbors() {
         let run = |symbols: &str, pairs: &[(&str, &str)]| {
-            let ranks = build_ranks(
-                pairs
-                    .iter()
-                    .map(|&(a, b)| (a.to_owned(), b.to_owned()))
-                    .collect(),
-            );
-            apply(&ranks, symbols.split_ascii_whitespace().map(str::to_owned))
+            apply(
+                &ranks_of(pairs),
+                symbols.split_ascii_whitespace().map(str::to_owned),
+            )
         };
         assert_eq!(run("a a a", &[("a", "a")]), ["aa", "a"]);
         assert_eq!(run("a a b b", &[("a", "a"), ("b", "b")]), ["aa", "bb"]);

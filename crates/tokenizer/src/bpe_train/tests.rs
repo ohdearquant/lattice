@@ -173,11 +173,10 @@ fn sennrich_fixture_learns_merges_in_the_specified_order() {
 #[test]
 fn sennrich_figure_one_ranks_replay_to_the_published_segmentation() {
     let ranks = merge::build_ranks(
-        [("r", "#"), ("l", "o"), ("lo", "w"), ("e", "r#")]
-            .into_iter()
-            .map(|(left, right)| (left.to_owned(), right.to_owned()))
-            .collect(),
-    );
+        &[("r", "#"), ("l", "o"), ("lo", "w"), ("e", "r#")]
+            .map(|(left, right)| (left.to_owned(), right.to_owned())),
+    )
+    .unwrap();
     let symbols = ["l", "o", "w", "e", "r", "#"].map(str::to_owned);
     assert_eq!(merge::apply(&ranks, symbols), ["low", "er#"]);
 }
