@@ -86,24 +86,6 @@ impl<F: FnMut(&[u8])> Reader<F> {
         self.values(count, u32::from_le_bytes)
     }
 
-    pub fn visit_numbers(
-        &mut self,
-        count: usize,
-        mut put: impl FnMut(usize, u32) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        for base in (0..count).step_by(BLOCK) {
-            let block = self.bytes(4 * (count - base).min(BLOCK))?;
-            for (i, bytes) in block.as_chunks().0.iter().enumerate() {
-                put(base + i, u32::from_le_bytes(*bytes))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn floats(&mut self, count: usize) -> Result<Vec<f32>, Error> {
-        self.values(count, f32::from_le_bytes)
-    }
-
     /// The word rows, which are the rest of the file up to `end`. Kept here or left in the file, as
     /// `storage` says. Without one they are not read, and so not observed either.
     pub fn words(mut self, end: u64, storage: Option<WordStorage>) -> Result<Words, Error> {

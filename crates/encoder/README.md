@@ -5,13 +5,14 @@ alone, and it names no model.
 
 An application takes the crate of its model. That crate passes on every type a caller needs:
 
-| Model                 | Crate                                                          |
-| --------------------- | -------------------------------------------------------------- |
-| multilingual-e5-small | [`lattice-encoder-e5-small`](../models/bert/encoder/README.md) |
+| Model                 | Crate                                                                            |
+| --------------------- | -------------------------------------------------------------------------------- |
+| EmbeddingGemma 2      | [`lattice-encoder-embeddinggemma2`](../models/embeddinggemma2/encoder/README.md) |
+| multilingual-e5-small | [`lattice-encoder-e5-small`](../models/bert/encoder/README.md)                   |
 
 This crate has:
 
-- **The arithmetic**, with the same bits on every processor. All unsafe code of the encoders is in `lanes.rs`.
+- **The arithmetic**, on the vector instructions of the processor and on the matrix unit of Apple processors.
 - **Reading a model file** and its word rows, with checks of every size before it is used.
 - **The strict entry point** for stored vectors. It opens only the file that a pin names, refuses a text that is too
   long, and returns the identity of the model with every batch.

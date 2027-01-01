@@ -163,7 +163,7 @@ pub(crate) fn score_max<L: Lanes>(blocks: &[[f32; 4]], last: &[f32; 4]) -> [f32;
 ///
 /// No score is above `max`, which is a NaN if one of them is. So `exp` gets no number above 0.
 #[inline(always)]
-fn weight<L: Lanes>(x: &[f32; 4], max: L, scale: L) -> L {
+pub fn weight<L: Lanes>(x: &[f32; 4], max: L, scale: L) -> L {
     exp(L::load(x).sub(max).mul(scale))
 }
 
@@ -192,90 +192,4 @@ pub fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
         sum += e;
     }
     sum
-}
-
-/// [`weigh`] for up to [`PANEL`] rows at once, from [`Layout::Turned`]: value `r` of each block
-/// belongs to row `r`. The sums see their values in the same order, so every number has the same bits.
-/// The bits inside a NaN can differ.
-#[inline(always)]
-pub fn weigh_turned<L: Lanes>(group: &mut [f32], rows: usize, scale: f32, sums: &mut [f32; PANEL]) {
-    let (columns, sums) = (blocks_mut(group), &mut blocks_mut(sums)[0]);
-    match rows.div_ceil(4) {
-        1 => weigh_fours::<L, 1>(columns, scale, sums),
-        2 => weigh_fours::<L, 2>(columns, scale, sums),
-        3 => weigh_fours::<L, 3>(columns, scale, sums),
-        _ => weigh_fours::<L, 4>(columns, scale, sums),
-    }
-}
-
-/// The first `N` times 4 rows of [`weigh_turned`].
-#[inline(always)]
-fn weigh_fours<L: Lanes, const N: usize>(columns: &mut [Block], scale: f32, sums: &mut Block) {
-    let mut peaks = [[L::splat(f32::NEG_INFINITY); N]; 4];
-    let (fours, tail) = columns.as_chunks::<4>();
-    for four in fours {
-        for (peak, x) in peaks.iter_mut().zip(four) {
-            for r in 0..N {
-                peak[r] = peak[r].max(L::load(&x[r]));
-            }
-        }
-    }
-    for x in tail {
-        for r in 0..N {
-            peaks[0][r] = peaks[0][r].max(L::load(&x[r]));
-        }
-    }
-    let [a, b, c, d] = peaks;
-    let max: [L; N] = std::array::from_fn(|r| a[r].max(b[r]).max(c[r].max(d[r])));
-    let scale = L::splat(scale);
-    for x in columns.iter_mut() {
-        for r in 0..N {
-            weight(&x[r], max[r], scale).store(&mut x[r]);
-        }
-    }
-    let mut lanes = [[L::splat(0.0); N]; 4];
-    let (fours, tail) = columns.as_chunks::<4>();
-    for four in fours {
-        for (lane, x) in lanes.iter_mut().zip(four) {
-            for r in 0..N {
-                lane[r] = lane[r].add(L::load(&x[r]));
-            }
-        }
-    }
-    let [a, b, c, d] = lanes;
-    for r in 0..N {
-        let sum = a[r].add(b[r]).add(c[r].add(d[r]));
-        tail.iter()
-            .fold(sum, |sum, x| sum.add(L::load(&x[r])))
-            .store(&mut sums[r]);
-    }
-}
-
-/// A GELU activation, in the one form that fits them all: `max(x, 0) - a * above(a)` with `a = |x|`.
-///
-/// For the exact GELU `above(a)` is the chance that a standard normal value lies above `a`.
-#[derive(Clone, Copy)]
-pub struct Gate {
-    /// The eighth root of `above`, as a polynomial. The highest power stands first.
-    pub terms: [f32; 9],
-    /// Where `a` stops, because `a * above(a)` no longer counts.
-    pub end: f32,
-}
-
-/// Applies `gate` to each value.
-#[inline(always)]
-pub fn gelu<L: Lanes>(values: &mut [f32], gate: &Gate) {
-    let zero = L::splat(0.0);
-    for x in L::gelu_pairs(values.as_chunks_mut::<4>().0, gate) {
-        let v = L::load(x);
-        let a = v.max(zero.sub(v)).min(L::splat(gate.end));
-        let [start, terms @ ..] = gate.terms;
-        let root = terms
-            .into_iter()
-            .fold(L::splat(start), |p, c| L::splat(c).plus_product(p, a));
-        let square = root.mul(root);
-        let fourth = square.mul(square);
-        let above = fourth.mul(fourth);
-        v.max(zero).plus_product(a, zero.sub(above)).store(x);
-    }
 }

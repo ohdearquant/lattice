@@ -1,26 +1,8 @@
 //! The layers of the encoder, for one text.
 
-use lattice_encoder::kernels::{
-    Gate, PANEL, Rows, blocks, blocks_mut, gelu, product, weigh, weigh_turned,
-};
+use crate::gelu::gelu;
+use lattice_encoder::kernels::{Block, PANEL, Rows, blocks, blocks_mut, product, weigh, weight};
 use lattice_encoder::lanes::{Lanes, Layout, Pass, dispatch};
-
-/// The exact GELU: `x` times the chance that a standard normal value lies below `x`. From 5.5 on
-/// `a * above(a)` is at most 1.1e-7. The polynomial has the smallest error of that product.
-pub(crate) const GELU: Gate = Gate {
-    terms: [
-        -2.9588153e-07,
-        7.4795475e-06,
-        -6.0257604e-05,
-        3.4294928e-05,
-        1.5043626e-03,
-        -6.719559e-04,
-        -3.1928077e-02,
-        -9.145741e-02,
-        9.17004e-01,
-    ],
-    end: 5.5,
-};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {
@@ -286,7 +268,7 @@ fn layers<L: Lanes>(
                 inner,
                 &mut room,
             );
-            gelu::<L>(wide, &GELU);
+            gelu::<L>(wide);
             product::<L>(
                 rows(wide, inner),
                 down,
@@ -300,6 +282,68 @@ fn layers<L: Lanes>(
         }
     }
     Some(pool::<L>(&hidden, width, output))
+}
+
+/// [`weigh`] for up to [`PANEL`] rows at once, from [`Layout::Turned`]: value `r` of each block
+/// belongs to row `r`. The sums see their values in the same order, so every number has the same bits.
+/// The bits inside a NaN can differ.
+#[inline(always)]
+pub(crate) fn weigh_turned<L: Lanes>(
+    group: &mut [f32],
+    rows: usize,
+    scale: f32,
+    sums: &mut [f32; PANEL],
+) {
+    let (columns, sums) = (blocks_mut(group), &mut blocks_mut(sums)[0]);
+    match rows.div_ceil(4) {
+        1 => weigh_fours::<L, 1>(columns, scale, sums),
+        2 => weigh_fours::<L, 2>(columns, scale, sums),
+        3 => weigh_fours::<L, 3>(columns, scale, sums),
+        _ => weigh_fours::<L, 4>(columns, scale, sums),
+    }
+}
+
+/// The first `N` times 4 rows of [`weigh_turned`].
+#[inline(always)]
+fn weigh_fours<L: Lanes, const N: usize>(columns: &mut [Block], scale: f32, sums: &mut Block) {
+    let mut peaks = [[L::splat(f32::NEG_INFINITY); N]; 4];
+    let (fours, tail) = columns.as_chunks::<4>();
+    for four in fours {
+        for (peak, x) in peaks.iter_mut().zip(four) {
+            for r in 0..N {
+                peak[r] = peak[r].max(L::load(&x[r]));
+            }
+        }
+    }
+    for x in tail {
+        for r in 0..N {
+            peaks[0][r] = peaks[0][r].max(L::load(&x[r]));
+        }
+    }
+    let [a, b, c, d] = peaks;
+    let max: [L; N] = std::array::from_fn(|r| a[r].max(b[r]).max(c[r].max(d[r])));
+    let scale = L::splat(scale);
+    for x in columns.iter_mut() {
+        for r in 0..N {
+            weight(&x[r], max[r], scale).store(&mut x[r]);
+        }
+    }
+    let mut lanes = [[L::splat(0.0); N]; 4];
+    let (fours, tail) = columns.as_chunks::<4>();
+    for four in fours {
+        for (lane, x) in lanes.iter_mut().zip(four) {
+            for r in 0..N {
+                lane[r] = lane[r].add(L::load(&x[r]));
+            }
+        }
+    }
+    let [a, b, c, d] = lanes;
+    for r in 0..N {
+        let sum = a[r].add(b[r]).add(c[r].add(d[r]));
+        tail.iter()
+            .fold(sum, |sum, x| sum.add(L::load(&x[r])))
+            .store(&mut sums[r]);
+    }
 }
 
 #[inline(always)]

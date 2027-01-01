@@ -260,7 +260,8 @@ Modules of `lattice-encoder-embeddinggemma2`: `file` (the converted model file a
 `tokenizer` (the model's merges), `layers` (the layers), `write` (the writer, behind a feature). It is
 not published yet.
 
-Key design: one file and one text give the same vector on every processor. The decision record is
+Key design: one file and one text give the same bits on one backend, and agree within 2e-6 for each number
+between two. The decision record is
 [EMB0001](decisions/EMB-embedding/0001-encoder-without-packages/ADR.md).
 
 ### lattice-transport

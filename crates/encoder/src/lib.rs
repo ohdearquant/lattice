@@ -3,8 +3,6 @@
 //! An application takes the crate of its model and not this one. That crate passes on the types that
 //! it needs from here. The modules, [`Model`] and [`Parallel`] are for those crates alone and can
 //! change in any version.
-//!
-//! All unsafe code of the encoders is in `lanes.rs`.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
