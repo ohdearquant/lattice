@@ -37,17 +37,17 @@ successor below and in its old file.
 
 ## lattice-embed (ADR-012 to ADR-019, ADR-121)
 
-| ADR                                               | Title                                                                        |
-| ------------------------------------------------- | ---------------------------------------------------------------------------- |
-| [012](ADR-012-simd-strategy.md)                   | Runtime SIMD Detection Strategy                                              |
-| [013](ADR-013-simd-foundation.md)                 | SIMD Foundation Layer                                                        |
-| [014](ADR-014-embedding-service.md)               | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md) |
-| [015](ADR-015-embedding-cache.md)                 | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md) |
-| [016](ADR-016-model-variants.md)                  | Embedding Model Variants                                                     |
-| [017](ADR-017-native-embedding-service.md)        | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md) |
-| [018](ADR-018-quantized-vectors.md)               | Quantized Vector Tiers                                                       |
-| [019](ADR-019-backfill-pipeline.md)               | Backfill and Migration Pipeline                                              |
-| [121](ADR-121-ordered-embedding-normalization.md) | Ordered binary64 normalization                                               |
+| ADR                                               | Title                                                                              |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| [012](ADR-012-simd-strategy.md)                   | Runtime SIMD Detection Strategy                                                    |
+| [013](ADR-013-simd-foundation.md)                 | SIMD Foundation Layer                                                              |
+| [014](ADR-014-embedding-service.md)               | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)       |
+| [015](ADR-015-embedding-cache.md)                 | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)       |
+| [016](ADR-016-model-variants.md)                  | Moved to [EMB0003](../decisions/EMB-embedding/0003-supported-models/ADR.md)        |
+| [017](ADR-017-native-embedding-service.md)        | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)       |
+| [018](ADR-018-quantized-vectors.md)               | Quantized Vector Tiers                                                             |
+| [019](ADR-019-backfill-pipeline.md)               | Moved to [EMB0007](../decisions/EMB-embedding/0007-moving-to-another-model/ADR.md) |
+| [121](ADR-121-ordered-embedding-normalization.md) | Moved to [EMB0004](../decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)  |
 
 ## lattice-fann (ADR-020 to ADR-026)
 
@@ -110,7 +110,7 @@ successor below and in its old file.
 | [067](ADR-067-gpu-decode-perf-regression-gates.md)            | GPU/Decode Performance Regression Gate System (Self-Hosted M2 Max)                                           | Proposed              | ADR-058, 061, 064                                                              |
 | [068](ADR-068-grammar-wire-contract.md)                       | Pluggable Custom-Grammar Wire Contract for the OpenAI-Compatible Serving Surface                             | Proposed              | ADR-046, 063                                                                   |
 | [069](ADR-069-vision-encoder-qwen35-recalibration.md)         | Vision Encoder Recalibration for Qwen3.5-0.8B                                                                | Proposed              | none                                                                           |
-| [070](ADR-070-cpu-embedding-batched-encode.md)                | CPU Embedding Performance: Fused Batched Encode and the ONNX Parity Gate                                     | Proposed              | ADR-058                                                                        |
+| [070](ADR-070-cpu-embedding-batched-encode.md)                | Moved to [EMB0005](../decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)                            | Moved                 | Shipped without padding                                                        |
 | [071](ADR-071-gdn-state-object-priority.md)                   | GDN Recurrent State as a First-Class Serveable Object — Priority and Scope                                   | Proposed              | none                                                                           |
 | [072](ADR-072-weight-quantization-priority.md)                | Weight Quantization Priority (Metal)                                                                         | Accepted (2026-07-14) | ADR-044, 051                                                                   |
 | [073](ADR-073-kv-cache-quantization-priority.md)              | KV-Cache Quantization Priority (Metal)                                                                       | Proposed              | ADR-048, 062, 072                                                              |
@@ -128,7 +128,7 @@ successor below and in its old file.
 | [085](ADR-085-explicit-quantization-simd.md)                  | Explicit Quantization SIMD Dispatch                                                                          | Accepted              | ADR-058                                                                        |
 | [086](ADR-086-retire-legacy-qwen-decode-api.md)               | Retire the Legacy Generic Qwen Decode API                                                                    | Accepted              | ADR-080                                                                        |
 | [087](ADR-087-bench-compare-gate-calibration-and-coverage.md) | Bench-compare Gate Calibration, Coverage, and Admissible Structural Proof                                    | Accepted              | ADR-058, ADR-064                                                               |
-| [088](ADR-088-sealed-native-embedding-attestation.md)         | Sealed Native Embedding Preparation and Attestation                                                          | Withdrawn             | ADR-003, ADR-005, ADR-014–017, ADR-087                                         |
+| [088](ADR-088-sealed-native-embedding-attestation.md)         | Moved to [EMB0004](../decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)                            | Moved                 | Withdrawn on 2026-10-27, told in appendix 01                                   |
 | [089](ADR-089-paddleocr-vl-cpu-reference-gated-by-goldens.md) | PaddleOCR-VL: CPU reference forward per slice, each gated by HF goldens, before any accelerated path         | Proposed              |                                                                                |
 | [090](ADR-090-shared-decoder-generation.md)                   | Shared decoder generation with model-owned execution sessions                                                | Accepted              | Clarifies 009; inherits 080/082; legacy batch-verifier disposition             |
 | [091](ADR-091-learned-mixture-weights.md)                     | Learned mixture weights over a resident LoRA pool                                                            | Accepted (2026-09-17) | ADR-079                                                                        |
@@ -139,12 +139,12 @@ successor below and in its old file.
 | [096](ADR-096-producing-a-router-artifact.md)                 | Producing a router artifact — schema lineage, bootstrap, the learned action, and admission                   | Accepted (2026-09-21) | ADR-091 (proposes an amendment to decision 1), ADR-093, ADR-094, ADR-095       |
 | [097](ADR-097-option-letter-scoring.md)                       | Option-letter scoring: one prefill, logits read at the option letters                                        | Proposed (2026-10-05) | none                                                                           |
 | [098](ADR-098-decision-readout.md)                            | A multi-slot decision read-out and a `/v1/systemone` endpoint                                                | Accepted (2026-11-25) | Extends ADR-097                                                                |
-| [099](ADR-099-linux-cpu-embedding-gemm-threading-budget.md)   | Linux CPU Embedding GEMM, Parallel Execution, and Resource Budgets                                           | Proposed (2026-10-12) | ADR-070, ADR-081, ADR-087, ADR-088                                             |
+| [099](ADR-099-linux-cpu-embedding-gemm-threading-budget.md)   | Moved to [EMB0005](../decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)                            | Moved                 | Its budget for the whole process was never built                               |
 | [100](ADR-100-foreign-quantized-checkpoints.md)               | Loading foreign quantized checkpoints without a foreign runtime                                              | Proposed (2026-10-14) | ADR-072                                                                        |
 | [101](ADR-101-time-series-forecasting.md)                     | Time-series forecasting (historical inference module; now lattice-forecast)                                  | Proposed (2026-10-15) | ADR-003, ADR-096                                                               |
 | [102](ADR-102-metal-execution-reorganisation.md)              | Reorganising Metal execution around shared mechanisms and typed model sessions                               | Proposed (2026-10-16) | Extends ADR-090; ADR-074, ADR-087                                              |
 | [103](ADR-103-inference-crate-decomposition.md)               | Splitting lattice-inference into focused crates behind a facade                                              | Accepted (2026-10-19) | ADR-102                                                                        |
-| [104](ADR-104-embedding-vector-space-identity.md)             | Embedding Vector-Space Identity                                                                              | Accepted (2026-12-12) | ADR-003, ADR-005, ADR-014–017, ADR-103                                         |
+| [104](ADR-104-embedding-vector-space-identity.md)             | Moved to [EMB0004](../decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)                            | Moved                 | ADR-003, ADR-005, ADR-103                                                      |
 | [105](ADR-105-lattice-lora.md)                                | lattice-lora, One Home for Adapter Format and Execution Contracts                                            | Proposed              | ADR-008, ADR-031, ADR-045, ADR-057, ADR-091, ADR-102, ADR-103                  |
 | [106](ADR-106-inkling2-loop-model.md)                         | Running Inkling 2 Mini, a looped mixture-of-experts text model, on the CPU                                   | Proposed (2026-11-23) | ADR-092, ADR-100, ADR-103                                                      |
 | [107](ADR-107-cpu-bf16-weight-store.md)                       | An opt-in bf16 weight store for the Qwen3.5 CPU path                                                         | Proposed (2026-11-26) | ADR-098                                                                        |
@@ -154,7 +154,7 @@ successor below and in its old file.
 | [124](ADR-124-shared-metal-parts.md)                          | Shared Metal parts for five model families                                                                   | Proposed (2026-12-26) | ADR-052, ADR-053, ADR-081, ADR-102, ADR-103, ADR-106, ADR-123                  |
 | [125](ADR-125-nemotron-h-metal.md)                            | Running Nemotron-Labs-Cascade-3-30B-A3B on Metal                                                             | Proposed (2026-12-26) | ADR-052, ADR-103, ADR-118, ADR-124                                             |
 | [126](ADR-126-muse-glimmer-metal.md)                          | Running Muse-Glimmer-1.5-30B on Metal                                                                        | Proposed (2026-12-26) | ADR-081, ADR-103, ADR-124                                                      |
-| [127](ADR-127-q8-projections-for-bert-encoders.md)            | 8-bit projections for BERT encoders on aarch64                                                               | Proposed (2026-12-27) | ADR-099, ADR-104                                                               |
+| [127](ADR-127-q8-projections-for-bert-encoders.md)            | Moved to [EMB0006](../decisions/EMB-embedding/0006-products-in-8-bits/ADR.md)                                | Moved                 | Steps 1 and 2 are in the code, hidden until the speed is measured              |
 
 ### Model families on Metal
 

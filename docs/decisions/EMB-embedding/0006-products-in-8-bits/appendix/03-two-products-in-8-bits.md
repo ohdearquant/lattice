@@ -29,7 +29,7 @@ They have licenses of their own, so they are not in this repository.
 At first the program refused ArguAna, because five right answers are not in the published archive. Before any score of
 that set was known, the rule was fixed that such a question counts as not found in both forms.
 
-The limits of D5 were written down three days before the run.
+The limits of D5 were written down three days before the run. Its rule about repeated runs came later.
 
 ## Numbers
 
@@ -61,6 +61,9 @@ Questions in 8 bits against passages in 32 bits stayed inside the limits for bot
 ## Outcome
 
 Every mean is inside the limits, in the first runs and over all five. The step passed.
+
+The five values of a model show how far moved inputs move the result: the standard deviation for nDCG@10 is 0.0012 for
+both models. They are not repeats of the same run, and an interval for their mean is not available.
 
 The intervals are wider. In three of the eight repeated runs the lower end for nDCG@10 is past -0.005, at worst -0.0064.
 
