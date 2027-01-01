@@ -67,8 +67,7 @@ unless a record promises it, as EMB0001 does.
 
 A kernel that writes a stored format has to write the same bytes as the plain form. The format itself is not decided
 here: how a half is rounded, which value takes the place of one that is not finite, where numbers are cut off and which
-half of a byte comes first. For compressed vectors
-[ADR-085](../../../adr/ADR-085-explicit-quantization-simd.md) says it.
+half of a byte comes first. For compressed vectors [KRN0002](../0002-comparing-vectors/ADR.md) says it.
 
 Violated when: an operation cannot run on a processor without extensions, or a kernel exists that no test compares with
 the plain form.
