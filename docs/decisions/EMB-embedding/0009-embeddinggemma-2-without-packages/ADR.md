@@ -178,8 +178,9 @@ Violated when: a text is encoded without a role, or a request to stop waits for 
 
 ### D9: Published with its license and after a comparison
 
-The crate is published when the comparison of D2 has run, and 2,048 texts have met the limit of D3: from a word of
-one piece to a text that reaches 2,048 with prefix and marks, in both roles, in English, Chinese and other languages, program code, and texts of rare characters.
+The crate is published when the comparison of D2 has run, and 2,048 texts have met the limit of D3. They go from a word
+of one piece to a text that reaches 2,048 pieces with prefix and marks. They are in both roles, in English, Chinese and
+other languages, and among them are program code and texts of rare characters.
 
 Its README names the license of the weights, Apache 2.0, and the Gemma Prohibited Use Policy, which the model card asks
 a deployment to follow. The crate holds no weights.
@@ -221,6 +222,9 @@ No code is written yet.
 - D5: whether the graphics processor helps with the first limit, and whether a crate without packages can use it.
 - D5: a question beside a long passage on a second thread.
 - D2 and D9: both comparisons.
+- D6: what a similarity between two vectors of this space says to a reader. The owner asked on 2026-12-31 at 17:06 that
+  Lattice itself brings the scores of all embedding models to one range. EMB0008 will decide how. This model is not
+  offered to khive OS before its score is decided.
 
 ## References
 

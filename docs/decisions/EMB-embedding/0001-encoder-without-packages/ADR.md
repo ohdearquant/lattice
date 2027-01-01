@@ -22,12 +22,17 @@ take it. Its vectors are the ones the published model gives, up to rounding.
 The owner of the project on 2026-12-31, 23:49 to 23:51 Eastern time, after he had read in the notes of version 0.24.0
 that the encoder is not published:
 
-> Okay. I am not sure why you did not include it to begin with. Also, If this is only for one model, then why should not
-> this be inside that model folder? Additionally, that is not the embedding model I want to use for the new OS as
+> Okay. I'm not sure why you didn't include it to begin with. Also, If this is only for one model, then why shouldn't
+> this be inside that model's folder? Additionally, that is not the embedding model I want to use for the new OS as
 > default.
 
 So the encoder is published (D11), and each model has its own crate in its own folder (D1). The other model is
-EmbeddingGemma 2, in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md).
+EmbeddingGemma 2, in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md). What two models share stays in
+`crates/encoder`, outside the folders of the models. That is more than these words say, and the owner can overrule it.
+
+This record was changed on 2027-01-01. D1 was written again: until then one crate held the model and the shared parts,
+and now a second model needs the shared parts. D11 is new: the encoder was left out of 0.23.0 and 0.24.0, and no record
+gave a reason.
 
 ## Context
 
