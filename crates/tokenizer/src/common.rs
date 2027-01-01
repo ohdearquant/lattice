@@ -306,6 +306,15 @@ pub struct TokenizerLoadReport {
     pub settings: Vec<(String, TokenizerPolicyValue)>,
 }
 
+/// How a loaded tokenizer was built. The `_observed` loaders return it and keep no input bytes.
+#[derive(Clone, Debug)]
+pub struct TokenizerSelection {
+    /// Selected tokenizer construction path.
+    pub format: &'static str,
+    /// Effective settings from the constructed tokenizer, after defaults and caps.
+    pub settings: Vec<(String, TokenizerPolicyValue)>,
+}
+
 /// Neutral typed tokenizer settings without an architecture or hashing dependency.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenizerPolicyValue {
@@ -396,6 +405,33 @@ pub fn load_tokenizer_capped_by_config_with_report(
     load_with_report(model_dir, wordpiece_vocab_only, &CONFIG_LENGTH_FILE)
 }
 
+/// **Unstable**: [`load_tokenizer`] that shows `observe` the name and exact bytes of every
+/// consumed input, in read order.
+///
+/// The bytes are freed as soon as they are parsed. [`load_tokenizer_with_report`] copies them
+/// and keeps the copies, which for a multilingual `tokenizer.json` is many megabytes.
+pub fn load_tokenizer_observed(
+    model_dir: &Path,
+    observe: &mut dyn FnMut(&str, &[u8]),
+) -> Result<(Box<dyn Tokenizer>, TokenizerSelection), InferenceError> {
+    load_observed(model_dir, false, &LENGTH_FILES, observe)
+}
+
+/// **Unstable**: [`load_tokenizer_capped_by_config`] that shows `observe` its inputs as
+/// [`load_tokenizer_observed`] does.
+pub fn load_tokenizer_capped_by_config_observed(
+    model_dir: &Path,
+    wordpiece_vocab_only: bool,
+    observe: &mut dyn FnMut(&str, &[u8]),
+) -> Result<(Box<dyn Tokenizer>, TokenizerSelection), InferenceError> {
+    load_observed(
+        model_dir,
+        wordpiece_vocab_only,
+        &CONFIG_LENGTH_FILE,
+        observe,
+    )
+}
+
 enum TokenizerFormat {
     WordPieceVocab,
     WordPieceJson,
@@ -427,7 +463,7 @@ fn load_with_report(
     length_files: &[&str],
 ) -> Result<(Box<dyn Tokenizer>, TokenizerLoadReport), InferenceError> {
     let mut inputs = Vec::new();
-    let (tokenizer, format) = load_tokenizer_recording(
+    let (tokenizer, TokenizerSelection { format, settings }) = load_observed(
         model_dir,
         wordpiece_vocab_only,
         length_files,
@@ -438,17 +474,29 @@ fn load_with_report(
             });
         },
     )?;
-    let settings = tokenizer.embedding_settings().ok_or_else(|| {
-        InferenceError::Tokenizer("loaded tokenizer has no effective-setting declaration".into())
-    })?;
     Ok((
         tokenizer,
         TokenizerLoadReport {
             inputs,
-            format: format.name(),
+            format,
             settings,
         },
     ))
+}
+
+fn load_observed(
+    model_dir: &Path,
+    wordpiece_vocab_only: bool,
+    length_files: &[&str],
+    observe: &mut dyn FnMut(&str, &[u8]),
+) -> Result<(Box<dyn Tokenizer>, TokenizerSelection), InferenceError> {
+    let (tokenizer, format) =
+        load_tokenizer_recording(model_dir, wordpiece_vocab_only, length_files, observe)?;
+    let settings = tokenizer.embedding_settings().ok_or_else(|| {
+        InferenceError::Tokenizer("loaded tokenizer has no effective-setting declaration".into())
+    })?;
+    let format = format.name();
+    Ok((tokenizer, TokenizerSelection { format, settings }))
 }
 
 /// **Stable**: auto-detect and load a tokenizer from a model directory.
@@ -513,14 +561,20 @@ fn load_tokenizer_recording(
             Ok(text)
         };
     let tokenizer_json = model_dir.join("tokenizer.json");
+    let mut wordpiece_settings = Ok(());
     if !wordpiece_vocab_only && tokenizer_json.exists() {
-        let text = read_text("tokenizer.json", observe)?;
-        let root = parse_json(&text)?;
-        let model_type = tokenizer_type(&root);
+        // The text is freed here, before the tokenizer is built.
+        let json = parse_tokenizer_json(&read_text("tokenizer.json", observe)?)?;
+        let model_type = tokenizer_type(&json.root).to_string();
+        if model_type.is_empty() {
+            // Older BERT files omit model.type. Only enforce these settings if
+            // probing actually selects the WordPiece vocabulary.
+            wordpiece_settings = WordPieceTokenizer::check_settings(&json.root);
+        }
         let max_seq_len =
             infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
-        if let Some(loaded) = json_tokenizer(model_type, &root, max_seq_len)? {
+        if let Some(loaded) = json_tokenizer(&model_type, json, max_seq_len)? {
             return Ok(loaded);
         }
         if !model_type.is_empty() {
@@ -551,6 +605,7 @@ fn load_tokenizer_recording(
         }
     }
     if wordpiece_vocab_only || model_dir.join("vocab.txt").exists() {
+        wordpiece_settings?;
         let vocab = read_text("vocab.txt", observe)?;
         return Ok((
             Box::new(WordPieceTokenizer::from_str(&vocab)?.into_limited(max_seq_len)),
@@ -605,10 +660,10 @@ pub fn tokenizer_from_json_str_with_format(
     tokenizer_json: &str,
     max_seq_len: usize,
 ) -> Result<(Box<dyn Tokenizer>, &'static str), InferenceError> {
-    let root = parse_json(tokenizer_json)?;
-    let model_type = tokenizer_type(&root);
+    let json = parse_tokenizer_json(tokenizer_json)?;
+    let model_type = tokenizer_type(&json.root).to_string();
 
-    json_tokenizer(model_type, &root, max_seq_len)?
+    json_tokenizer(&model_type, json, max_seq_len)?
         .map(|(tokenizer, format)| (tokenizer, format.name()))
         .ok_or_else(|| {
             InferenceError::UnsupportedModel(format!(
@@ -623,34 +678,85 @@ fn tokenizer_type(root: &JsonValue) -> &str {
         .unwrap_or("")
 }
 
-pub(super) fn parse_typed_json(text: &str, expected: &str) -> Result<JsonValue, InferenceError> {
-    let root = parse_json(text)?;
-    let found = tokenizer_type(&root);
+pub(super) fn check_pretokenizer(
+    root: &JsonValue,
+    check: impl FnOnce(&JsonValue) -> Result<(), String>,
+) -> Result<(), InferenceError> {
+    if let Some(step) = root.get("pre_tokenizer")
+        && !matches!(step, JsonValue::Null)
+        && let Err(reason) = check(step)
+    {
+        return Err(InferenceError::Tokenizer(format!(
+            "tokenizer.json declares an unsupported {} pre_tokenizer ({reason})",
+            match tokenizer_type(root) {
+                "" => "WordPiece",
+                kind => kind,
+            }
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn describe_pretokenizer(pt: &JsonValue) -> String {
+    let pt_type = pt
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("<untyped>");
+    if pt_type == "ByteLevel" {
+        let use_regex = pt
+            .get("use_regex")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        return format!("ByteLevel{{use_regex:{use_regex}}}");
+    }
+    if pt_type == "Sequence" {
+        let children = pt
+            .get("pretokenizers")
+            .and_then(JsonValue::as_array)
+            .map(|children| {
+                children
+                    .iter()
+                    .map(describe_pretokenizer)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        return format!("Sequence[{children}]");
+    }
+    pt_type.to_string()
+}
+
+pub(super) fn parse_typed_json(
+    text: &str,
+    expected: &str,
+) -> Result<TokenizerJson, InferenceError> {
+    let json = parse_tokenizer_json(text)?;
+    let found = tokenizer_type(&json.root);
     let alias = expected == "Unigram" && found == "SentencePieceUnigram";
     if found != expected && !alias {
         return Err(InferenceError::Tokenizer(format!(
             "expected {expected} tokenizer.json model type, found {found:?}"
         )));
     }
-    Ok(root)
+    Ok(json)
 }
 
 fn json_tokenizer(
     model_type: &str,
-    root: &JsonValue,
+    json: TokenizerJson,
     max_seq_len: usize,
 ) -> Result<Option<LoadedTokenizer>, InferenceError> {
     let loaded: LoadedTokenizer = match model_type {
         "WordPiece" => (
-            Box::new(WordPieceTokenizer::from_json(root)?.into_limited(max_seq_len)),
+            Box::new(WordPieceTokenizer::from_json(&json.root)?.into_limited(max_seq_len)),
             TokenizerFormat::WordPieceJson,
         ),
         "BPE" => (
-            Box::new(BpeTokenizer::from_json(root)?.into_limited(max_seq_len)),
+            Box::new(BpeTokenizer::from_json(&json.root)?.into_limited(max_seq_len)),
             TokenizerFormat::BpeJson,
         ),
         "Unigram" | "SentencePieceUnigram" => (
-            Box::new(SentencePieceTokenizer::from_json(root)?.into_limited(max_seq_len)),
+            Box::new(SentencePieceTokenizer::from_json(json)?.into_limited(max_seq_len)),
             TokenizerFormat::SentencePieceJson,
         ),
         _ => return Ok(None),
@@ -671,6 +777,25 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
+    pub(super) fn setting_value(&self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::Bool(value) => value.to_string(),
+            Self::Number(value) => value.to_string(),
+            Self::String(s) if s.len() > 64 => "<long string>".into(),
+            Self::String(s) if matches!(s.as_str(), "true" | "false" | "null" | "") => {
+                format!("{s:?}")
+            }
+            Self::String(s) => s.escape_debug().to_string(),
+            Self::Array(_) => "<array>".into(),
+            Self::Object(_) => "<object>".into(),
+        }
+    }
+
+    pub(super) fn has_type(&self, name: &str) -> bool {
+        self.get("type").and_then(Self::as_str) == Some(name)
+    }
+
     /// **Unstable**: accessor for the internal JSON parser; subject to removal.
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -746,17 +871,38 @@ pub(crate) fn json_path<'a>(root: &'a JsonValue, path: &[&str]) -> Option<&'a Js
     Some(current)
 }
 
+/// The refusal of a declared regex that only the `declared-patterns` feature can run.
+#[cfg(not(feature = "declared-patterns"))]
+pub(crate) fn needs_declared_patterns(what: &str, pattern: &str) -> InferenceError {
+    InferenceError::Tokenizer(format!(
+        "tokenizer.json declares a {what} regex that this build cannot run; enable the \
+         `declared-patterns` feature of lattice-tokenizer or lattice-embed to load it: {pattern:?}"
+    ))
+}
+
 pub(crate) fn parse_json(text: &str) -> Result<JsonValue, InferenceError> {
+    JsonParser::new(text).parse_document()
+}
+
+/// A parsed `tokenizer.json`.
+#[derive(Debug)]
+pub(crate) struct TokenizerJson {
+    pub(crate) root: JsonValue,
+    /// `model.vocab` as `(piece, score)` entries when it is a list of such pairs, the Unigram
+    /// layout. `root` then holds an empty array in its place. As tree nodes, the quarter of a
+    /// million entries of a multilingual vocabulary take several times the memory of the pieces
+    /// kept from them.
+    pub(crate) scored_vocab: Option<Vec<(String, f64)>>,
+}
+
+pub(crate) fn parse_tokenizer_json(text: &str) -> Result<TokenizerJson, InferenceError> {
     let mut parser = JsonParser::new(text);
-    let value = parser.parse_value()?;
-    parser.skip_whitespace();
-    if !parser.is_eof() {
-        return Err(InferenceError::Tokenizer(format!(
-            "unexpected trailing JSON data at byte {}",
-            parser.pos
-        )));
-    }
-    Ok(value)
+    parser.lift_vocab = true;
+    let root = parser.parse_document()?;
+    Ok(TokenizerJson {
+        root,
+        scored_vocab: parser.scored_vocab,
+    })
 }
 
 /// Maximum number of nested JSON arrays and objects [`parse_json`] accepts.
@@ -772,6 +918,10 @@ struct JsonParser<'a> {
     pos: usize,
     /// Containers currently open, checked against [`MAX_JSON_DEPTH`] in [`Self::parse_nested`].
     depth: usize,
+    /// Read `model.vocab` into `scored_vocab` where [`Self::parse_member`] can.
+    lift_vocab: bool,
+    in_model: bool,
+    scored_vocab: Option<Vec<(String, f64)>>,
 }
 
 impl<'a> JsonParser<'a> {
@@ -780,7 +930,22 @@ impl<'a> JsonParser<'a> {
             bytes: text.as_bytes(),
             pos: 0,
             depth: 0,
+            lift_vocab: false,
+            in_model: false,
+            scored_vocab: None,
         }
+    }
+
+    fn parse_document(&mut self) -> Result<JsonValue, InferenceError> {
+        let value = self.parse_value()?;
+        self.skip_whitespace();
+        if !self.is_eof() {
+            return Err(InferenceError::Tokenizer(format!(
+                "unexpected trailing JSON data at byte {}",
+                self.pos
+            )));
+        }
+        Ok(value)
     }
 
     fn is_eof(&self) -> bool {
@@ -1054,6 +1219,67 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Parse the value of `key` in the object being read. A repeated key replaces the earlier
+    /// value in the tree, so it also replaces an earlier `scored_vocab`.
+    fn parse_member(&mut self, key: &str) -> Result<JsonValue, InferenceError> {
+        match (self.depth, key) {
+            (1, "model") if self.lift_vocab => {
+                self.scored_vocab = None;
+                self.in_model = true;
+                let value = self.parse_value();
+                self.in_model = false;
+                value
+            }
+            (2, "vocab") if self.in_model => {
+                let start = self.pos;
+                self.scored_vocab = self.parse_scored_vocab();
+                if self.scored_vocab.is_some() {
+                    return Ok(JsonValue::Array(Vec::new()));
+                }
+                self.pos = start;
+                self.parse_value()
+            }
+            _ => self.parse_value(),
+        }
+    }
+
+    /// Read an array of `[string, number]` pairs, or `None` at the first thing that is not one.
+    /// The caller then reads the array again as a tree, which reports any error in it.
+    fn parse_scored_vocab(&mut self) -> Option<Vec<(String, f64)>> {
+        self.skip_whitespace();
+        if self.next()? != b'[' {
+            return None;
+        }
+        let mut vocab = Vec::new();
+        loop {
+            self.skip_whitespace();
+            match self.next()? {
+                b']' => return Some(vocab),
+                b'[' => {}
+                _ => return None,
+            }
+            self.skip_whitespace();
+            let piece = self.parse_string().ok()?;
+            self.skip_whitespace();
+            if self.next()? != b',' {
+                return None;
+            }
+            self.skip_whitespace();
+            let score = self.parse_number().ok()?.as_f64()?;
+            self.skip_whitespace();
+            if self.next()? != b']' {
+                return None;
+            }
+            vocab.push((piece, score));
+            self.skip_whitespace();
+            match self.next()? {
+                b',' => {}
+                b']' => return Some(vocab),
+                _ => return None,
+            }
+        }
+    }
+
     fn parse_object(&mut self) -> Result<JsonValue, InferenceError> {
         if self.next() != Some(b'{') {
             return Err(InferenceError::Tokenizer(format!(
@@ -1077,7 +1303,7 @@ impl<'a> JsonParser<'a> {
                     self.pos
                 )));
             }
-            let value = self.parse_value()?;
+            let value = self.parse_member(&key)?;
             map.insert(key, value);
             self.skip_whitespace();
             match self.next() {

@@ -21,15 +21,13 @@ Results and methods are in [benchmarks.md](benchmarks.md).
 
 ## Next, one area at a time
 
-1. **Embedding speed and memory on the CPU.** Every embedding model already supported: time per
-   request, memory while loading and memory while running.
-2. **Decisions from any model.** Today one checkpoint answers multiple-choice questions in a single
+1. **Decisions from any model.** Today one checkpoint answers multiple-choice questions in a single
    pass (`/v1/systemone`). The aim is one conversion that gives other language models the same route.
-3. **Decision models on Metal.** The same read-out on the GPU for every converted model.
-4. **Several models in one server.** One process that holds and serves more than one model.
-5. **Looped models on Metal.** Speed for models that run the same layers several times per token,
+2. **Decision models on Metal.** The same read-out on the GPU for every converted model.
+3. **Several models in one server.** One process that holds and serves more than one model.
+4. **Looped models on Metal.** Speed for models that run the same layers several times per token,
    such as Inkling 2.
-6. **Mixture of experts on Metal.** First Qwen4, then the other small expert models listed in
+5. **Mixture of experts on Metal.** First Qwen4, then the other small expert models listed in
    [models.md](models.md).
 
 Newer small multilingual embedding models with longer context and audio input
@@ -38,6 +36,8 @@ order yet.
 
 ## Always in progress
 
+- **Embedding on the CPU.** Time per request, memory while loading and memory while running, for the
+  embedding models already supported.
 - **Correctness.** Greedy output is compared with Hugging Face Transformers in CI, and numeric
   kernels are tested against a reference.
 - **Server and Studio.** Strict request validation, reuse of earlier turns and correct streaming.

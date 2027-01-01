@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 /// Every (end, id) a reference scan over all pieces finds, last id winning for a repeated piece.
 fn reference_matches(entries: &[(&str, u32)], bytes: &[u8], start: usize) -> Vec<(usize, u32)> {
@@ -158,6 +159,72 @@ fn test_out_of_range_unk_id_rejected_from_json() {
         result.is_err(),
         "an out-of-range unk_id from tokenizer.json must be rejected at construction"
     );
+}
+
+/// The vocabulary read without a tree equals the one read from the tree, errors included.
+#[test]
+fn scored_vocab_read_without_a_tree_matches_the_tree() {
+    use crate::common::{parse_json, parse_tokenizer_json};
+    for (lifted, json) in [
+        (
+            true,
+            r#"{"model":{"vocab":[["a",-1.5],["\u00e9\"",0],["\ud83d\ude00",2e-3]]}}"#,
+        ),
+        // The tree parser accepts a trailing comma in an array.
+        (true, r#"{ "model" : { "vocab" : [ [ "a" , 1 ] , ] } }"#),
+        (false, r#"{"model":{"vocab":[["a",1,]]}}"#),
+        (true, r#"{"model":{"vocab":[]}}"#),
+        // A repeated key keeps its last value, whichever way each value was read.
+        (true, r#"{"model":{"vocab":[["a",1]],"vocab":[["b",2]]}}"#),
+        (true, r#"{"model":{"vocab":[["a",1,0]],"vocab":[["b",2]]}}"#),
+        (
+            false,
+            r#"{"model":{"vocab":[["a",1]],"vocab":[["b",2,0]]}}"#,
+        ),
+        (false, r#"{"model":{"vocab":[["a",1]],"vocab":{"b":2}}}"#),
+        (
+            true,
+            r#"{"model":{"vocab":[["a",1]]},"model":{"vocab":[["b",2]]}}"#,
+        ),
+        (
+            false,
+            r#"{"model":{"vocab":[["a",1]]},"model":{"type":"Unigram"}}"#,
+        ),
+        // Only `model.vocab` itself is the vocabulary.
+        (
+            false,
+            r#"{"vocab":[["a",1]],"model":{"x":{"vocab":[["b",2]]}}}"#,
+        ),
+        (false, r#"{"model":[{"vocab":[["a",1]]}]}"#),
+        // Accepted or refused by the tree alone.
+        (false, r#"{"model":{"vocab":[["a",1,"more"],["b",2]]}}"#),
+        (false, r#"{"model":{"vocab":[["a",1],["b"]]}}"#),
+        (false, r#"{"model":{"vocab":[["a",1],[2,"b"]]}}"#),
+        (false, r#"{"model":{"vocab":[["a","1"]]}}"#),
+        (false, r#"{"model":{"vocab":[["a",1],"b"]}}"#),
+        (false, r#"{"model":{"vocab":null}}"#),
+    ] {
+        let fast = parse_tokenizer_json(json).unwrap();
+        assert_eq!(fast.scored_vocab.is_some(), lifted, "{json}");
+        let fast = match fast.scored_vocab {
+            Some(vocab) => Ok(vocab),
+            None => scored_vocab_from_tree(&fast.root),
+        };
+        let tree = scored_vocab_from_tree(&parse_json(json).unwrap());
+        assert_eq!(format!("{fast:?}"), format!("{tree:?}"), "{json}");
+    }
+    for json in [
+        r#"{"model":{"vocab":[["a",1"#,
+        r#"{"model":{"vocab":[["a",1]"#,
+        r#"{"model":{"vocab":[["a",01]]}}"#,
+        r#"{"model":{"vocab":[["\ud800",1]]}}"#,
+        r#"{"model":{"vocab":[["a" 1]]}}"#,
+        r#"{"model":{"vocab":[["a",1] ["b",2]]}}"#,
+        r#"{"model":{"vocab":[["a",1]]}} x"#,
+    ] {
+        let fast = parse_tokenizer_json(json).unwrap_err().to_string();
+        assert_eq!(fast, parse_json(json).unwrap_err().to_string(), "{json}");
+    }
 }
 
 #[test]
@@ -636,6 +703,47 @@ fn sentencepiece_precompiled_applies_e5_regex_replace() {
 }
 
 #[test]
+fn space_runs_are_replaced_as_the_declared_regex_replaces_them() {
+    let map = test_precompiled_a_to_b();
+    let tokenizer = |content: &str| {
+        let normalizer = format!(
+            r#"{{"type":"Sequence","normalizers":[{{"type":"Precompiled","precompiled_charsmap":"{map}"}},{{"type":"Replace","pattern":{{"Regex":" {{2,}}"}},"content":"{content}"}}]}}"#
+        );
+        SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(&normalizer)).unwrap()
+    };
+    let regex = regex::Regex::new(" {2,}").unwrap();
+    let alphabet = [
+        ' ', ' ', ' ', ' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}', '\u{3000}', 'x', 'é', '界',
+        '$', '1',
+    ];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize
+    };
+    let mut runs = 0;
+    for content in [" ", "", "$1", "  "] {
+        let tokenizer = tokenizer(content);
+        let pipeline = tokenizer.inner.normalizer.as_ref().unwrap();
+        for _ in 0..20_000 {
+            let text: String = (0..next() % 12)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            let expected = regex.replace_all(&text, regex::NoExpand(content));
+            runs += usize::from(expected != text);
+            assert_eq!(
+                pipeline.normalize(&text),
+                expected,
+                "{text:?} with {content:?}"
+            );
+        }
+    }
+    assert!(runs > 10_000, "only {runs} texts held a run of spaces");
+}
+
+#[test]
 fn sentencepiece_precompiled_rejects_unsupported_regex_lookaround() {
     let map = test_precompiled_a_to_b();
     let normalizer = format!(
@@ -646,6 +754,7 @@ fn sentencepiece_precompiled_rejects_unsupported_regex_lookaround() {
     assert!(error.to_string().contains("(?=A)"), "{error}");
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn sentencepiece_precompiled_replacement_content_is_literal() {
     let map = test_precompiled_a_to_b();
@@ -669,11 +778,72 @@ fn sentencepiece_precompiled_rejects_unknown_sequence_step() {
 }
 
 #[test]
-fn sentencepiece_without_precompiled_step_keeps_legacy_normalization() {
-    let normalizer = r#"{"type":"Sequence","normalizers":[{"type":"UnknownNormalizer"}]}"#;
-    let tokenizer =
-        SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(normalizer)).unwrap();
-    assert_eq!(tokenizer.normalize("A"), "▁A");
+fn sentencepiece_checks_steps_even_without_a_precompiled_map() {
+    for (normalizer, reason) in [
+        (
+            r#"{"type":"Sequence","normalizers":[{"type":"UnknownNormalizer"}]}"#,
+            "UnknownNormalizer",
+        ),
+        (r#"{"type":"Lowercase"}"#, "Lowercase"),
+        (r#"{"type":"Sequence"}"#, "normalizers array"),
+        (
+            r#"{"type":"Precompiled","precompiled_charsmap":null}"#,
+            "base64 string",
+        ),
+        (
+            r#"{"type":"Replace","pattern":{"String":""},"content":"B"}"#,
+            "pattern must not be empty",
+        ),
+    ] {
+        let error =
+            SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(normalizer))
+                .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn sentencepiece_replace_alone_changes_ids_and_settings() {
+    use crate::common::TokenizerPolicyValue as V;
+    let load =
+        |n| SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(n)).unwrap();
+    let old = load("null");
+    let empty = load(r#"{"type":"Sequence","normalizers":[]}"#);
+    assert_eq!(old.embedding_settings(), empty.embedding_settings());
+    let literal = r#"{"type":"Replace","pattern":{"String":"A"},"content":"B"}"#;
+    let tokenizer = load(literal);
+    assert_eq!(tokenizer.tokenize_to_ids("A"), [5]);
+    assert_eq!(tokenizer.normalize("A\u{85}A"), "▁B\u{85}B");
+    assert_eq!(empty.normalize("A\u{85}A"), "▁A▁A");
+    let settings = tokenizer.embedding_settings().unwrap();
+    assert!(settings.contains(&(
+        "normalizer.kind".into(),
+        V::String("replace-sequence-v1".into())
+    )));
+    assert_ne!(settings, old.embedding_settings().unwrap());
+    let other = literal.replace('B', "A");
+    assert_ne!(settings, load(&other).embedding_settings().unwrap());
+    let sequence = nest_normalizer_sequences(literal.into(), 2);
+    assert_eq!(load(&sequence).embedding_settings().unwrap(), settings);
+    let chain = format!(
+        r#"{{"type":"Sequence","normalizers":[{literal},{{"type":"Replace","pattern":{{"Regex":" {{2,}}"}},"content":"A"}}]}}"#
+    );
+    assert_eq!(load(&chain).normalize("A  A"), "▁BAB");
+}
+
+#[test]
+fn sentencepiece_replace_alone_preserves_regex_gate() {
+    let normalizer = r#"{"type":"Replace","pattern":{"Regex":"A+"},"content":"B"}"#;
+    let loaded = SentencePieceTokenizer::from_tokenizer_json_str(&precompiled_fixture(normalizer));
+    #[cfg(feature = "declared-patterns")]
+    assert_eq!(loaded.unwrap().tokenize_to_ids("AAA"), [5]);
+    #[cfg(not(feature = "declared-patterns"))]
+    assert!(
+        loaded
+            .unwrap_err()
+            .to_string()
+            .contains("declared-patterns")
+    );
 }
 
 #[test]
@@ -708,10 +878,12 @@ fn sentencepiece_precompiled_identity_records_exact_map_and_survives_rebuild() {
 #[test]
 fn sentencepiece_precompiled_replace_with_empty_pattern_is_refused_at_load() {
     let map = test_charsmap(&test_a_to_b_units(256), b"\0");
-    for (kind, reason) in [
+    let cases = [
         ("String", "pattern must not be empty"),
+        #[cfg(feature = "declared-patterns")]
         ("Regex", "must not match the empty string"),
-    ] {
+    ];
+    for (kind, reason) in cases {
         let normalizer = format!(
             r#"{{"type":"Sequence","normalizers":[{{"type":"Precompiled","precompiled_charsmap":"{map}"}},{{"type":"Replace","pattern":{{"{kind}":""}},"content":"Z"}}]}}"#
         );
@@ -896,6 +1068,7 @@ fn sentencepiece_precompiled_rejects_empty_literal_pattern() {
     assert!(error.contains("pattern must not be empty"), "{error}");
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn sentencepiece_precompiled_rejects_regex_matching_empty_string() {
     for pattern in ["B*", "B|", "(B)?"] {
@@ -1053,10 +1226,12 @@ fn encoder_export_checks_the_normalizer_and_orders_specials() {
         m.added_tokens = HashMap::from([("c".into(), 1), ("a".into(), 3), ("b".into(), 1)]);
         t
     };
-    for (pattern, to, reason) in [
+    let cases = [
+        #[cfg(feature = "declared-patterns")]
         (" +", " ", "regex"),
         (" {2,}", "_", "single replacement space"),
-    ] {
+    ];
+    for (pattern, to, reason) in cases {
         let bad = fixture(pattern, to);
         assert!(
             bad.encoder_tables()
@@ -1077,7 +1252,15 @@ fn encoder_export_checks_the_normalizer_and_orders_specials() {
     );
     assert_eq!(tables.units, test_a_to_b_units(256));
     assert_eq!(tables.pool, "B\0");
-    assert_eq!(tables.classes.len(), 828);
+    // An encoder file stores these ranges, so one that changes writes other bytes for the same input.
+    let mut digest = Sha256::new();
+    for value in tables.classes.iter().flatten() {
+        digest.update(value.to_le_bytes());
+    }
+    assert_eq!(
+        lattice_inference_core::hex_lower(&digest.finalize()),
+        "1f868812e7eba5b5c08aa62bd4c8fa7cd0f24686efa4dcc673f284c96e06ca39"
+    );
     assert_eq!(tables.scores.len(), 6);
     let inner = Arc::make_mut(&mut t.inner);
     inner.byte_fallback_ids[0] = Some(1);

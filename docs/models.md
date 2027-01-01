@@ -130,6 +130,16 @@ Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
 - **Images.** EmbeddingGemma 2 embeds images and text in one space. `lattice serve` can also embed
   text and images through a Qwen3.5 vision-language embedding checkpoint, see
   [`/v1/embeddings`](serve-http-api.md#post-v1embeddings).
+- **Your own checkpoint.** A `tokenizer.json` can declare its own regular expression, in the `Split`
+  of a BPE tokenizer or in the `Replace` of a SentencePiece normalizer. Lattice runs the ones the
+  models above use. For any other, turn on the `declared-patterns` feature of `lattice-embed`, which
+  adds the `regex` crate. Without it the file is refused at load, with an error that names the feature.
+  `lattice-inference`, `lattice-serve` and the `lattice` command have it on. `lattice-embed` in the
+  same build then runs such a file too, because they share one `lattice-tokenizer`.
+- **WordPiece and Unigram.** A missing or null `pre_tokenizer` is allowed. WordPiece accepts
+  `BertPreTokenizer`. Unigram accepts `Metaspace` alone or after `WhitespaceSplit`. Both loaders
+  reject other steps, including `Split`, even with `declared-patterns` enabled. See the
+  [supported settings](../crates/tokenizer/README.md#pre-tokenizers).
 - `TextEmbedding3Small` is a placeholder for a remote model. The native service refuses it.
 
 `lattice-encoder` runs multilingual-e5-small on the CPU with only the standard library. It reads a
@@ -239,6 +249,11 @@ Gemma BPE. The loader decides from the files in the model directory, in this ord
 
 An unsupported type in `tokenizer.json` is an error. Qwen4 reads `tiktoken.model` through its own
 crate.
+
+When loading a WordPiece vocabulary as a fallback for a missing `model.type`, Lattice still
+checks the JSON normalization and pre-tokenization settings. Before reusing an index built with a
+Unigram file that declares `Replace` without `Precompiled`, read the
+[upgrade notes](../crates/tokenizer/README.md#normalizers-and-existing-embeddings).
 
 ## Adding a New Model
 

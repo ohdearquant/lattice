@@ -16,7 +16,7 @@ default = []
 metal-gpu = ["dep:metal", "dep:bytemuck", "dep:lattice-metal-runtime", "lattice-metal-runtime/metal-gpu"]
 
 [dependencies]
-lattice-compute.workspace = true
+lattice-compute = { workspace = true, features = ["parallel"] }
 lattice-inference-core.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
@@ -29,4 +29,5 @@ lattice-metal-runtime = { workspace = true, optional = true }
 metal = { workspace = true, optional = true }
 
 [dev-dependencies]
+lattice-tokenizer = { workspace = true, features = ["declared-patterns"] }
 tempfile.workspace = true

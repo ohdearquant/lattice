@@ -202,8 +202,8 @@ pub(super) fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
     (2..=DOT_MAX_M).contains(&m)
         && n > DOT_ROWS_PER_TASK
         && n.saturating_mul(k) >= m * DOT_MIN_WEIGHT_PER_ROW
-        && rayon::current_thread_index().is_none()
-        && rayon::current_num_threads() > 1
+        && lattice_inference_core::pool::current_thread_index().is_none()
+        && lattice_inference_core::pool::current_num_threads() > 1
 }
 
 #[cfg(target_os = "macos")]
@@ -228,7 +228,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// only on `k`, so the result does not depend on the thread count.
 #[cfg(target_os = "macos")]
 fn matmul_bt_dot(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
-    use rayon::prelude::*;
+    use lattice_inference_core::pool::prelude::*;
 
     let blocks: Vec<Vec<f32>> = b
         .par_chunks(DOT_ROWS_PER_TASK * k)
@@ -323,7 +323,7 @@ fn arm_split_threshold(m: usize) -> Option<u64> {
     } else {
         ARM_ROW_MIN_WORK
     };
-    threshold.filter(|_| rayon::current_thread_index().is_none())
+    threshold.filter(|_| lattice_inference_core::pool::current_thread_index().is_none())
 }
 
 /// `matmul_bt` through stock `gemm` 0.18.2 (ADR-099 F1). Inside the call it makes at most one packing
@@ -535,15 +535,15 @@ fn matmul_bt_split(
     n: usize,
     threshold: Option<u64>,
 ) -> Split {
-    use rayon::prelude::*;
+    use lattice_inference_core::pool::prelude::*;
 
     let tiled = tiled_applies(m, k, n);
     let Some(min_work) = threshold else {
         matmul_bt_rows(a, b, c, m, k, n, tiled);
         return Split::Serial;
     };
-    let threads = rayon::current_num_threads();
-    let in_worker = rayon::current_thread_index().is_some();
+    let threads = lattice_inference_core::pool::current_num_threads();
+    let in_worker = lattice_inference_core::pool::current_thread_index().is_some();
     if let Some(rows) = row_chunk_len(m, k, n, threads, min_work) {
         #[cfg(any(test, feature = "test-utils"))]
         ROW_SPLITS[usize::from(in_worker)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -580,7 +580,7 @@ fn matmul_bt_columns(
     cols: usize,
     tiled: bool,
 ) {
-    use rayon::prelude::*;
+    use lattice_inference_core::pool::prelude::*;
 
     c[..n]
         .par_chunks_mut(cols)

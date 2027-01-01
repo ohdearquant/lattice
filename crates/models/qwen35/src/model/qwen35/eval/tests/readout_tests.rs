@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::attention::gdn::require_qwen35_gdn_geometry;
+use crate::model::qwen35::HiddenPooling;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 fn readout_value_bits(values: &[f32]) -> Vec<u32> {
@@ -644,6 +645,10 @@ fn readout_hidden_sibling_does_not_access_untied_head() {
     let mut scratch = ForwardScratch::new();
     head_trap_model.forward_hidden_step(11, 0, &mut states, &mut cache, &mut scratch);
     readout_assert_exact(&scratch.hidden[..h], &expected, "hidden-only ignores head");
+    let embedded = head_trap_model
+        .embed_tokens(&[11], HiddenPooling::LastToken)
+        .unwrap();
+    readout_assert_exact(&embedded, &expected, "embedding ignores head");
 
     let mut states: Vec<GatedDeltaNetState> = (0..head_trap_model
         .config
@@ -661,4 +666,94 @@ fn readout_hidden_sibling_does_not_access_untied_head() {
         failure.is_err(),
         "malformed-head positive control must trap original projection"
     );
+}
+
+fn check_final_hidden(model: &Qwen35Model) -> Vec<f32> {
+    let prompt = [11, 42, 7, 7, 63, 5, 20];
+    FORWARD_STEPS.set(0);
+    let rows = model.final_hidden_states(&prompt).unwrap();
+    assert_eq!(rows.len(), prompt.len());
+    #[cfg(feature = "train-backward")]
+    let training = {
+        assert!(model.forward_final_hidden(&prompt[..1]).is_err());
+        let training = model.forward_final_hidden(&prompt).unwrap();
+        assert_eq!(training.len(), prompt.len());
+        training
+    };
+    assert_eq!(FORWARD_STEPS.get(), 0, "hidden capture projected logits");
+
+    let cfg = &model.config;
+    let geometry = require_qwen35_gdn_geometry(cfg);
+    let mut states: Vec<_> = (0..cfg.num_linear_attention_layers())
+        .map(|_| GatedDeltaNetState::from_geometry(&geometry))
+        .collect();
+    let mut cache = KvCache::new(cfg.num_full_attention_layers());
+    let mut scratch = ForwardScratch::new();
+    for (pos, &token) in prompt.iter().enumerate() {
+        model.forward_step(token, pos, &mut states, &mut cache, &mut scratch);
+        let expected = &scratch.hidden[..cfg.hidden_size];
+        readout_assert_exact(&rows[pos], expected, &format!("capture {pos}"));
+        #[cfg(feature = "train-backward")]
+        readout_assert_exact(&training[pos], expected, &format!("training {pos}"));
+        cache.seq_len += 1;
+    }
+    assert_eq!(FORWARD_STEPS.get(), prompt.len());
+    let last = model
+        .embed_tokens(&prompt, HiddenPooling::LastToken)
+        .unwrap();
+    readout_assert_exact(&last, rows.last().unwrap(), "last token");
+    let expected: Vec<_> = (0..cfg.hidden_size)
+        .map(|i| rows.iter().fold(0.0, |sum, row| sum + row[i]) / rows.len() as f32)
+        .collect();
+    let mean = model.embed_tokens(&prompt, HiddenPooling::Mean).unwrap();
+    readout_assert_exact(&mean, &expected, "mean across positions");
+    assert_ne!(last, mean);
+    assert_eq!(
+        FORWARD_STEPS.get(),
+        prompt.len(),
+        "pooling projected logits"
+    );
+    last
+}
+
+#[test]
+fn final_hidden_matches_full_steps_in_both_stores_with_and_without_lora() {
+    struct RankOne;
+
+    impl lattice_compute::lora_hook::LoraHook for RankOne {
+        fn apply(&self, _: usize, module: &str, input: &[f32], output: &mut [f32]) {
+            if module == "o_proj" {
+                output[0] += 8.0 * input[0];
+            }
+        }
+    }
+
+    let (f32_model, bf16_model) = super::bf16_store_tests::f32_and_bf16_models(0x0A71_0C01);
+    for mut model in [f32_model, bf16_model] {
+        let plain = check_final_hidden(&model);
+        model.set_lora(Box::new(RankOne)).unwrap();
+        assert_ne!(plain, check_final_hidden(&model));
+    }
+}
+
+#[test]
+fn pooled_hidden_checks_the_whole_prompt_before_any_step() {
+    let model = readout_refusal_model();
+    for (tokens, expected) in [
+        (&[][..], "final_hidden_states: need at least 1 token, got 0"),
+        (
+            &[300; 9],
+            "final_hidden_states: tokens.len() (9) exceeds RoPE capacity (8)",
+        ),
+        (
+            &[11, 300],
+            "final_hidden_states: tokens[1]=300 >= vocab_size 300",
+        ),
+    ] {
+        for pooling in [HiddenPooling::LastToken, HiddenPooling::Mean] {
+            assert!(
+                matches!(model.embed_tokens(tokens, pooling), Err(InferenceError::Inference(msg)) if msg == expected)
+            );
+        }
+    }
 }

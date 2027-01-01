@@ -1,10 +1,9 @@
 use super::{
     Artifact, ArtifactRole, EmbeddingModel, EmbeddingSpaceDescriptor, EmbeddingSpaceIdentity,
-    IdentityMode, PolicyEntry, PolicyValue, Sha256,
+    IdentityMode, PolicyEntry, PolicyValue,
 };
 use lattice_model_qwen3_embedding::QwenModel;
 use lattice_tokenizer::common::TokenizerPolicyValue;
-use sha2::Digest;
 
 pub(in crate::service::native) fn identify_qwen(
     model: &QwenModel,
@@ -39,15 +38,15 @@ fn qwen_descriptor(
             recipe_digest: config.digest(),
         });
     }
-    for (index, input) in report.tokenizer.inputs.iter().enumerate() {
+    for (index, (name, input)) in report.tokenizer_inputs.iter().enumerate() {
         artifacts.push(Artifact {
             role: ArtifactRole::Tokenizer,
-            logical_identifier: format!("{index}:{}", input.logical_identifier),
-            file_size: input.bytes.len() as u64,
-            recipe_digest: Sha256::digest(&input.bytes).into(),
+            logical_identifier: format!("{index}:{name}"),
+            file_size: input.size(),
+            recipe_digest: input.digest(),
         });
     }
-    if report.tokenizer.inputs.is_empty() {
+    if report.tokenizer_inputs.is_empty() {
         return Ok(None);
     }
     match (&report.single, &report.sharded) {

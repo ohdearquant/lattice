@@ -1,0 +1,213 @@
+[
+  {
+    "id": "BAAI/bge-small-en-v1.5",
+    "kind": "WordPiece",
+    "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+    "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    "normalizer": {
+      "type": "BertNormalizer",
+      "clean_text": true,
+      "handle_chinese_chars": true,
+      "strip_accents": null,
+      "lowercase": true
+    },
+    "pre_tokenizer": {
+      "type": "BertPreTokenizer"
+    }
+  },
+  {
+    "id": "BAAI/bge-base-en-v1.5",
+    "kind": "WordPiece",
+    "revision": "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a",
+    "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    "normalizer": {
+      "type": "BertNormalizer",
+      "clean_text": true,
+      "handle_chinese_chars": true,
+      "strip_accents": null,
+      "lowercase": true
+    },
+    "pre_tokenizer": {
+      "type": "BertPreTokenizer"
+    }
+  },
+  {
+    "id": "BAAI/bge-large-en-v1.5",
+    "kind": "WordPiece",
+    "revision": "d4aa6901d3a41ba39fb536a557fa166f842b0e09",
+    "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    "normalizer": {
+      "type": "BertNormalizer",
+      "clean_text": true,
+      "handle_chinese_chars": true,
+      "strip_accents": null,
+      "lowercase": true
+    },
+    "pre_tokenizer": {
+      "type": "BertPreTokenizer"
+    }
+  },
+  {
+    "id": "intfloat/multilingual-e5-small",
+    "kind": "Unigram",
+    "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+    "normalizer": {
+      "type": "Sequence",
+      "normalizers": [
+        {
+          "type": "Precompiled"
+        },
+        {
+          "type": "Replace",
+          "pattern": {
+            "Regex": " {2,}"
+          },
+          "content": " "
+        }
+      ]
+    },
+    "pre_tokenizer": {
+      "type": "Metaspace",
+      "replacement": "\u2581",
+      "add_prefix_space": true
+    }
+  },
+  {
+    "id": "intfloat/multilingual-e5-base",
+    "kind": "Unigram",
+    "revision": "d128750597153bb5987e10b1c3493a34e5a4502a",
+    "sha256": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626",
+    "normalizer": {
+      "type": "Precompiled"
+    },
+    "pre_tokenizer": {
+      "type": "Sequence",
+      "pretokenizers": [
+        {
+          "type": "WhitespaceSplit"
+        },
+        {
+          "type": "Metaspace",
+          "replacement": "\u2581",
+          "add_prefix_space": true
+        }
+      ]
+    }
+  },
+  {
+    "id": "sentence-transformers/all-MiniLM-L6-v2",
+    "kind": "WordPiece",
+    "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
+    "normalizer": {
+      "type": "BertNormalizer",
+      "clean_text": true,
+      "handle_chinese_chars": true,
+      "strip_accents": null,
+      "lowercase": true
+    },
+    "pre_tokenizer": {
+      "type": "BertPreTokenizer"
+    }
+  },
+  {
+    "id": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    "kind": "Unigram",
+    "revision": "e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
+    "sha256": "2c3387be76557bd40970cec13153b3bbf80407865484b209e655e5e4729076b8",
+    "normalizer": {
+      "type": "Precompiled"
+    },
+    "pre_tokenizer": {
+      "type": "Sequence",
+      "pretokenizers": [
+        {
+          "type": "WhitespaceSplit"
+        },
+        {
+          "type": "Metaspace",
+          "replacement": "\u2581",
+          "add_prefix_space": true
+        }
+      ]
+    }
+  },
+  {
+    "id": "Qwen/Qwen3-Embedding-0.6B",
+    "kind": "BPE",
+    "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "sha256": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+    "normalizer": {
+      "type": "NFC"
+    },
+    "pre_tokenizer": {
+      "type": "Sequence",
+      "pretokenizers": [
+        {
+          "type": "Split",
+          "pattern": {
+            "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+          },
+          "behavior": "Isolated",
+          "invert": false
+        },
+        {
+          "type": "ByteLevel",
+          "add_prefix_space": false,
+          "trim_offsets": false,
+          "use_regex": false
+        }
+      ]
+    }
+  },
+  {
+    "id": "Qwen/Qwen3-Embedding-4B",
+    "kind": "BPE",
+    "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
+    "sha256": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
+    "normalizer": {
+      "type": "NFC"
+    },
+    "pre_tokenizer": {
+      "type": "Sequence",
+      "pretokenizers": [
+        {
+          "type": "Split",
+          "pattern": {
+            "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+          },
+          "behavior": "Isolated",
+          "invert": false
+        },
+        {
+          "type": "ByteLevel",
+          "add_prefix_space": false,
+          "trim_offsets": false,
+          "use_regex": false
+        }
+      ]
+    }
+  },
+  {
+    "id": "google/embeddinggemma-2",
+    "kind": "GemmaBPE",
+    "revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+    "sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+    "normalizer": {
+      "type": "Replace",
+      "pattern": {
+        "String": " "
+      },
+      "content": "\u2581"
+    },
+    "pre_tokenizer": {
+      "type": "Split",
+      "pattern": {
+        "String": " "
+      },
+      "behavior": "MergedWithPrevious",
+      "invert": false
+    }
+  }
+]

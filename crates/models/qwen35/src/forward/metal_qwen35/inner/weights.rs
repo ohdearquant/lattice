@@ -731,7 +731,7 @@ impl MetalQwen35State {
     ) -> Result<Self, String> {
         let device = Device::system_default().ok_or_else(|| "No Metal device found".to_string())?;
 
-        tracing::info!(
+        lattice_inference_core::info!(
             name = device.name(),
             "Metal GPU initialized for Q4 direct-load forward pass"
         );
@@ -871,7 +871,7 @@ impl MetalQwen35State {
         // ----------------------------------------------------------------
         let t_a_io = std::time::Instant::now();
         let mut qkvz_merge_map: std::collections::HashMap<usize, Option<std::path::PathBuf>> = {
-            use rayon::prelude::*;
+            use lattice_inference_core::pool::prelude::*;
             let pairs: Vec<Result<(usize, Option<std::path::PathBuf>), String>> =
                 (0..cfg.num_hidden_layers)
                     .into_par_iter()
@@ -935,7 +935,7 @@ impl MetalQwen35State {
 
         for i in 0..cfg.num_hidden_layers {
             if !cfg.is_layer_active(i) {
-                tracing::debug!(layer = i, "skipping pruned layer weight loading");
+                lattice_inference_core::debug!(layer = i, "skipping pruned layer weight loading");
                 continue;
             }
             let prefix = format!("{tensor_prefix}layers.{i}");
@@ -1290,7 +1290,7 @@ impl MetalQwen35State {
             mtp_weights_opt.is_some(),
             mtp_missing_file.as_deref(),
         ) {
-            tracing::warn!("{}", message);
+            lattice_inference_core::warn!("{}", message);
         }
         let mtp_session = mtp_weights_opt.as_ref().map(|_| {
             let cache = MetalMtpCache {

@@ -536,6 +536,7 @@ fn test_bare_bytelevel_use_regex_true_or_absent_accepted() {
     }
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn test_sequence_split_then_bytelevel_use_regex_false_accepted() {
     // This Sequence[Split, ByteLevel(use_regex:false)] metadata shape
@@ -1549,8 +1550,10 @@ fn bpe_template_bos_survives_max_sequence_rebuild() {
 }
 
 /// The o200k-style pattern of a published looped mixture-of-experts model.
+#[cfg(feature = "declared-patterns")]
 const O200K_STYLE_SPLIT_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+#[cfg(feature = "declared-patterns")]
 fn declared_pieces(pattern: &str, text: &str) -> Vec<String> {
     DeclaredSplit::compile(pattern)
         .unwrap_or_else(|e| panic!("{pattern:?} must compile: {e}"))
@@ -1573,6 +1576,7 @@ fn contraction_tokenizer(pattern: &str) -> BpeTokenizer {
         .unwrap_or_else(|e| panic!("{pattern:?} must load: {e}"))
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_runs_an_o200k_style_pattern() {
     for (text, expected) in [
@@ -1593,6 +1597,7 @@ fn declared_split_runs_an_o200k_style_pattern() {
     }
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_of_the_qwen2_pattern_matches_the_hand_written_splitter() {
     for text in [
@@ -1621,6 +1626,7 @@ fn declared_split_of_the_qwen2_pattern_matches_the_hand_written_splitter() {
     }
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_keeps_combining_marks_in_a_qwen35_word() {
     // DEVANAGARI LETTER KA followed by the spacing vowel sign I (a mark).
@@ -1630,6 +1636,7 @@ fn declared_split_keeps_combining_marks_in_a_qwen35_word() {
     assert_eq!(gpt4_regex_pretokenize(text), vec!["\u{915}", "\u{93f}"]);
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_of_the_qwen35_pattern_matches_the_hand_written_splitter() {
     for text in [
@@ -1669,6 +1676,7 @@ fn declared_split_of_the_qwen35_pattern_matches_the_hand_written_splitter() {
     }
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn both_hand_written_splitters_match_their_declared_patterns_on_mixed_text() {
     // Letters, each kind of combining mark, each kind of number, punctuation,
@@ -1708,6 +1716,7 @@ fn the_qwen35_pattern_runs_the_hand_written_splitter() {
     ));
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_leaves_the_lookahead_character_for_the_next_piece() {
     let pattern = r"\s+(?!\S)|\s+";
@@ -1715,12 +1724,14 @@ fn declared_split_leaves_the_lookahead_character_for_the_next_piece() {
     assert_eq!(declared_pieces(pattern, "a   "), vec!["a", "   "]);
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_keeps_unmatched_text_as_pieces() {
     assert_eq!(declared_pieces("a", "xxaxx"), vec!["xx", "a", "xx"]);
     assert_eq!(declared_pieces("a", "xyz"), vec!["xyz"]);
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn declared_split_refuses_patterns_it_cannot_run() {
     for pattern in [
@@ -1736,6 +1747,7 @@ fn declared_split_refuses_patterns_it_cannot_run() {
     }
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn bpe_splits_by_the_declared_pattern_not_the_hand_written_one() {
     assert_eq!(
@@ -1748,6 +1760,7 @@ fn bpe_splits_by_the_declared_pattern_not_the_hand_written_one() {
     );
 }
 
+#[cfg(feature = "declared-patterns")]
 #[test]
 fn bpe_reports_which_splitter_runs() {
     for (pattern, expected) in [
@@ -1971,6 +1984,18 @@ fn bpe_matches_a_normalized_added_token_in_the_normalized_text() {
             !raw.tokenize_to_ids(composed).contains(&50),
             "control: a raw-matched token is not found in text that matches it only after normalizing ({normalizer})"
         );
+    }
+}
+
+#[test]
+fn raw_spelling_precedes_nfc_added_tokens() {
+    let added = r#"[{"id":50,"content":"A\u030a","special":false,"normalized":false},{"id":51,"content":"\u00c5","special":false,"normalized":true}]"#;
+    for normalizer in NFC_NORMALIZERS {
+        let bpe =
+            BpeTokenizer::from_tokenizer_json_str(&added_token_json(normalizer, added)).unwrap();
+        assert_eq!(bpe.tokenize_to_ids("A\u{30a}"), [50]);
+        assert_eq!(bpe.tokenize_to_ids("\u{c5}"), [51]);
+        assert_eq!(bpe.tokenize_to_ids("A\u{30a}\u{c5}"), [50, 51]);
     }
 }
 

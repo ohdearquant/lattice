@@ -214,6 +214,78 @@ fn config_rewritten_during_load_reports_the_bytes_the_tokenizer_read() {
     }
 }
 
+/// `tokenizer.json` is a FIFO: its writer is let in only once the load has opened it, so the
+/// config is always back after the load began and before its length lookup.
+#[cfg(unix)]
+#[test]
+fn config_that_appears_during_load_is_reported() {
+    let root = tempfile::tempdir().unwrap();
+    for managed in [false, true] {
+        let dir = root.path().join(format!("bge-small-en-v1.5-{managed}"));
+        write_model(&dir);
+        let load = || {
+            let mut requests = Vec::new();
+            let mut observe = |request: lattice_weights::consumed::DigestRequest| {
+                requests.push(request.logical_identifier.clone());
+            };
+            let model = if managed {
+                BertModel::from_managed_directory_with_digest_mode(
+                    &dir,
+                    WeightDigestMode::Full,
+                    &mut observe,
+                )
+            } else {
+                BertModel::from_directory_with_digest_mode(
+                    &dir,
+                    WeightDigestMode::Full,
+                    &mut observe,
+                )
+            }
+            .unwrap();
+            (model, requests)
+        };
+        let (expected, expected_requests) = load();
+
+        let tokenizer_path = dir.join("tokenizer.json");
+        let tokenizer = std::fs::read(&tokenizer_path).unwrap();
+        std::fs::remove_file(&tokenizer_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&tokenizer_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo must succeed to set up this test");
+        let (config, aside) = (dir.join("config.json"), dir.join("config.aside"));
+        std::fs::rename(&config, &aside).unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut pipe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(tokenizer_path)
+                .unwrap();
+            std::fs::rename(aside, config).unwrap();
+            std::io::Write::write_all(&mut pipe, &tokenizer).unwrap();
+        });
+        let (model, requests) = load();
+        writer.join().unwrap();
+
+        assert_eq!(
+            model.tokenizer().max_seq_len(),
+            expected.tokenizer().max_seq_len(),
+            "managed={managed}"
+        );
+        let expected = expected.load_report().unwrap();
+        let report = model
+            .load_report()
+            .expect("the load read config.json, so it must report it");
+        assert_eq!(report.config(), expected.config(), "managed={managed}");
+        assert_eq!(
+            report.tokenizer(),
+            expected.tokenizer(),
+            "managed={managed}"
+        );
+        assert_eq!(requests, expected_requests, "managed={managed}");
+    }
+}
+
 #[test]
 fn other_directories_keep_tokenizer_json_priority() {
     let root = tempfile::tempdir().unwrap();

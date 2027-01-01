@@ -617,7 +617,6 @@ fn test_tokenize_batch_matches_per_text_tokenize_on_rayon_pools() {
     }
 }
 
-#[cfg(feature = "parallel")]
 #[test]
 fn test_tokenize_batch_chunks_stay_on_current_pool_threads() {
     let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab()).unwrap();
@@ -941,6 +940,11 @@ macro_rules! normalization_case {
     };
 }
 
+normalization_case!(
+    wordpiece_keeps_the_unicode_8_category_for_later_marks,
+    "A\u{1e000}\u{200d}\u{323}B",
+    ["a\u{1e000}b"]
+);
 normalization_case!(wordpiece_removes_soft_hyphen, "a\u{00ad}b", ["ab"]);
 normalization_case!(wordpiece_removes_zero_width_space, "a\u{200b}b", ["ab"]);
 normalization_case!(
@@ -1050,6 +1054,30 @@ fn wordpiece_ascii_cleanup_preserves_hf_control_rules() {
         ["ab", ",", "cd", "!", "efg"],
         "input={text:?}"
     );
+}
+
+/// The ASCII path copies runs; this is the same rule written one character at a time.
+#[test]
+fn wordpiece_ascii_runs_match_the_rule_for_every_byte_pair() {
+    for first in '\0'..='\u{7f}' {
+        for second in '\0'..='\u{7f}' {
+            let text = format!("{first}{second}Q r{first}Sun{second}");
+            let mut expected = String::new();
+            for ch in text.chars() {
+                match ch {
+                    '\t' | '\n' | '\r' => expected.push(' '),
+                    _ if ch.is_ascii_control() => {}
+                    _ if ch.is_ascii_punctuation() => expected.extend([' ', ch, ' ']),
+                    _ => expected.push(ch.to_ascii_lowercase()),
+                }
+            }
+            let expected: Vec<_> = expected
+                .split(' ')
+                .filter(|word| !word.is_empty())
+                .collect();
+            assert_eq!(pre_tokenize(&text), expected, "input={text:?}");
+        }
+    }
 }
 
 #[test]

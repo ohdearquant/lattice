@@ -193,7 +193,7 @@ impl MetalQwen35State {
                 key_d == 128 && val_d == 128 && hidden == 5120 && num_h == 16 && num_vh == 48;
             // Chunked GDN prefill is prefill-only; single-token decode always uses serial path.
             if self.use_gdn_chunked && !use_q36 {
-                tracing::debug!(
+                lattice_inference_core::debug!(
                     "chunked GDN prefill is prefill-only; encode_gdn_layer keeps serial recurrence"
                 );
             }

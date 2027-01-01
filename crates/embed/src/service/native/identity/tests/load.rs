@@ -389,30 +389,18 @@ async fn raw_header_reformatting_and_ignored_cap_reads_are_consumed_inputs() {
 
 #[test]
 fn canceled_queued_initialization_freezes_identity_mode_at_start() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
-    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-    let blocker = runtime.spawn_blocking(move || {
-        started_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-    });
-    started_rx.recv().unwrap();
-
+    use crate::service::block_on;
     let directory = tempfile::tempdir().unwrap();
     let inputs = Inputs::new(false, 0);
     inputs.write(directory.path());
     let service = NativeEmbeddingService::with_bge_small_directory(directory.path());
-    let polled_pending = runtime.block_on(async {
-        let mut load = Box::pin(service.ensure_loaded());
-        std::future::poll_fn(|context| {
-            std::task::Poll::Ready(std::future::Future::poll(load.as_mut(), context).is_pending())
-        })
-        .await
-    });
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = service.loading.run(move || release_rx.recv().unwrap());
+    let polled_pending = {
+        let mut load = std::pin::pin!(service.ensure_loaded());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        load.as_mut().poll(&mut context).is_pending()
+    };
     let unpublished = service.model.get().is_none();
     // The consuming builder drops its input on error; this handle observes the
     // original cell without manufacturing another model or report.
@@ -421,6 +409,7 @@ fn canceled_queued_initialization_freezes_identity_mode_at_start() {
         model_config: service.model_config,
         identity_mode: service.identity_mode,
         initialization_started: std::sync::atomic::AtomicBool::new(true),
+        loading: service.loading.clone(),
         model_directory: service.model_directory.clone(),
         restore_saved_embeddings: service.restore_saved_embeddings,
     };
@@ -428,28 +417,16 @@ fn canceled_queued_initialization_freezes_identity_mode_at_start() {
     let rejected = change.is_err();
 
     release_tx.send(()).unwrap();
-    let (blocker_result, original_output) = runtime.block_on(async {
-        let blocker_result = blocker.await;
-        let output = observer
-            .embed_identified(
-                &["hello".into()],
-                EmbeddingModel::BgeSmallEnV15,
-                EmbeddingRole::Generic,
-            )
-            .await;
-        (blocker_result, output)
-    });
-    let changed_output = change.ok().map(|changed| {
-        runtime.block_on(async {
-            changed
-                .embed_identified(
-                    &["hello".into()],
-                    EmbeddingModel::BgeSmallEnV15,
-                    EmbeddingRole::Generic,
-                )
-                .await
-        })
-    });
+    let blocker_result = block_on(blocker);
+    let embed = |service: &NativeEmbeddingService| {
+        block_on(service.embed_identified(
+            &["hello".into()],
+            EmbeddingModel::BgeSmallEnV15,
+            EmbeddingRole::Generic,
+        ))
+    };
+    let original_output = embed(&observer);
+    let changed_output = change.ok().map(|changed| embed(&changed));
 
     assert!(blocker_result.is_ok());
     assert!(polled_pending);
@@ -469,7 +446,7 @@ fn canceled_queued_initialization_freezes_identity_mode_at_start() {
     let before_start = NativeEmbeddingService::with_bge_small_directory(directory.path())
         .with_identity_mode(IdentityMode::Header)
         .unwrap();
-    let header = runtime.block_on(result(&before_start, EmbeddingRole::Generic));
+    let header = block_on(result(&before_start, EmbeddingRole::Generic));
     assert_eq!(
         known(&header.identity),
         inputs.expected(IdentityMode::Header, "wordpiece-json", &inputs.reads())

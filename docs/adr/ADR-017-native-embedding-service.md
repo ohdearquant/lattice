@@ -6,6 +6,9 @@
 **Proposed amendment (withdrawn 2026-10-27)**: [ADR-088](ADR-088-sealed-native-embedding-attestation.md) would add an
 eager, sealed, cache-disabled prepared service for identity-governing consumers while retaining
 this lazy compatibility service.
+**Amendment (2026-12-31)**: the load runs on a thread of its own instead of Tokio's blocking pool. See
+[Amendment 1](#amendment-1-2026-12-31-the-load-has-its-own-thread). Where the text below says
+`spawn_blocking`, read that thread.
 
 ## Context
 
@@ -106,6 +109,31 @@ multiplex through a higher-level router.
 The Qwen3 cache path [requires known model and tokenizer revisions](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L700-L716). Its [filename](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L735-L739) appends the SHA-256 digest of the base model revision after the dimension. The [cache reader](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/qwen3-embedding/src/lib.rs#L1198-L1203) passes both the model and tokenizer revisions to the file parser.
 
 The [loader](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L592-L612) considers the legacy filename (model and dimension) only for the [default location](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L696-L698), with no explicit directory or environment override. A [fallback read](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L753-L763) requires the current file to be absent and the legacy file to exist.
+
+## Amendment 1 (2026-12-31): the load has its own thread
+
+`spawn_blocking` was the only use of Tokio in the library, and it made every caller run a Tokio
+runtime: without one the first `embed()` panicked. The service now starts one `std::thread` for the
+load and returns a future that the thread wakes at its end.
+
+What stays:
+
+- The `OnceLock` in an `Arc` holds the result, success or failure, once per service.
+- A caller that drops its future does not stop the load.
+- Waiting blocks no thread of the caller's runtime.
+
+What changes:
+
+- Callers that arrive during a load wait for the thread that is running. Before, each of them took a
+  blocking-pool thread and waited in `get_or_init`.
+- A Tokio runtime that shuts down no longer waits for a load in progress. The thread ends with the load
+  or with the process: a load that is still running when the process exits is cut. A program that must
+  not exit during a load awaits `ensure_loaded()` first.
+- If the load panics, the callers waiting for it get `EmbedError::ModelInitialization` with the panic
+  message, and the next call starts a new load. This was so before, with other wording.
+- If the system gives no thread, the caller gets `EmbedError::ModelInitialization`.
+- `lattice_embed::service::block_on` is hidden and exists for the two command-line programs of the
+  crate. It is not part of the public API.
 
 ## Consequences
 

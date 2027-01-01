@@ -13,6 +13,7 @@ use lattice_compute::forward::cpu::{
 use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
 use lattice_compute::pool::{BertPooling, cls_pool, mean_pool, normalize_embedding};
 use lattice_inference_core::InferenceError;
+use lattice_inference_core::warn;
 use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{
     EmbeddingTokenCounts, TokenizedInput, Tokenizer, load_tokenizer,
@@ -22,7 +23,6 @@ use lattice_weights::q8_weights::quantize_named_matrix;
 use lattice_weights::{BertWeights, SafetensorsFile, Tensor2D, TransformerLayerWeights};
 use std::fs;
 use std::path::Path;
-use tracing::warn;
 
 /// The four attention projections of one BERT layer, as the view `lattice-compute`'s kernels take.
 #[inline]

@@ -13,13 +13,12 @@ use crate::common::{
     pad_ids_with_token_types, parse_added_tokens, parse_typed_json,
 };
 use lattice_inference_core::InferenceError;
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
+use lattice_inference_core::pool::prelude::*;
+use lattice_inference_core::warn;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::warn;
-use unicode_normalization_alignments::UnicodeNormalization;
 
 const DEFAULT_WORDPIECE_CACHE_CAPACITY: usize = 8_192;
 const DEFAULT_MAX_SEQ_LEN: usize = 512;
@@ -91,7 +90,8 @@ struct DatCompiler {
 struct TokenizeScratch {
     cleaned: String,
     normalized: String,
-    words: Vec<String>,
+    /// Byte ranges of the words in `normalized`.
+    words: Vec<Range<usize>>,
     piece_ids: Vec<u32>,
 }
 
@@ -287,10 +287,53 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a `tokenizer.json` string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        Self::from_json(&parse_typed_json(text, "WordPiece")?)
+        Self::from_json(&parse_typed_json(text, "WordPiece")?.root)
+    }
+
+    pub(super) fn check_settings(root: &JsonValue) -> Result<(), InferenceError> {
+        crate::common::check_pretokenizer(root, |pt| {
+            pt.has_type("BertPreTokenizer")
+                .then_some(())
+                .ok_or_else(|| crate::common::describe_pretokenizer(pt))
+        })?;
+        let normalizer = match root.get("normalizer") {
+            None | Some(JsonValue::Null) => return Ok(()),
+            Some(step) => step,
+        };
+        if !normalizer.has_type("BertNormalizer") {
+            let name = normalizer
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("<untyped>");
+            return Err(InferenceError::Tokenizer(format!(
+                "tokenizer.json declares WordPiece normalizer {name:?}, but this loader only supports BertNormalizer"
+            )));
+        }
+        for (key, behavior) in [
+            ("lowercase", "lowercases text"),
+            ("strip_accents", "strips accents"),
+            ("clean_text", "cleans text"),
+            ("handle_chinese_chars", "separates Chinese characters"),
+        ] {
+            let Some(value) = normalizer.get(key) else {
+                continue;
+            };
+            // A null strip_accents follows lowercase, which we checked first.
+            if value.as_bool() == Some(true)
+                || (key == "strip_accents" && matches!(value, JsonValue::Null))
+            {
+                continue;
+            }
+            return Err(InferenceError::Tokenizer(format!(
+                "tokenizer.json declares WordPiece normalizer BertNormalizer with {key}={}, but this loader always {behavior}",
+                value.setting_value()
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        Self::check_settings(root)?;
         let vocab =
             json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
@@ -625,13 +668,14 @@ impl WordPieceTokenizer {
             &mut scratch.normalized,
             &mut scratch.words,
         );
-        for word in &scratch.words {
+        for range in &scratch.words {
+            let word = &scratch.normalized[range.clone()];
             let limit = self.inner.max_input_chars_per_word;
             if word.len() > limit && word.chars().take(limit.saturating_add(1)).count() > limit {
                 out.push(self.inner.unk_id);
                 continue;
             }
-            if let Some(cached) = self.inner.cache.get_borrowed(word.as_str()) {
+            if let Some(cached) = self.inner.cache.get_borrowed(word) {
                 out.extend(cached.iter().copied());
                 continue;
             }
@@ -639,7 +683,7 @@ impl WordPieceTokenizer {
             self.wordpiece_tokenize_word_into(word, &mut scratch.piece_ids);
             self.inner
                 .cache
-                .insert(word.as_str().into(), scratch.piece_ids.clone());
+                .insert(word.into(), scratch.piece_ids.clone());
             out.extend(scratch.piece_ids.iter().copied());
         }
     }
@@ -770,11 +814,9 @@ impl Tokenizer for WordPieceTokenizer {
             return Vec::new();
         }
 
-        #[cfg(feature = "parallel")]
-        let threads = rayon::current_num_threads();
+        let threads = lattice_inference_core::pool::current_num_threads();
 
         let id_batches = match () {
-            #[cfg(feature = "parallel")]
             _ if texts.len() > 16 && threads > 1 => {
                 let chunk_count = threads.min(texts.len());
                 let chunk_size = texts.len().div_ceil(chunk_count);
@@ -943,13 +985,16 @@ fn pre_tokenize(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     pre_tokenize_into(text, &mut cleaned, &mut normalized, &mut words);
     words
+        .into_iter()
+        .map(|range| normalized[range].to_owned())
+        .collect()
 }
 
 fn pre_tokenize_into(
     text: &str,
     cleaned: &mut String,
     normalized: &mut String,
-    out: &mut Vec<String>,
+    out: &mut Vec<Range<usize>>,
 ) {
     out.clear();
     cleaned.clear();
@@ -958,12 +1003,7 @@ fn pre_tokenize_into(
         return;
     }
     if text.is_ascii() {
-        normalized.reserve(text.len().saturating_mul(2));
-        for byte in text.bytes() {
-            if let Some(ch) = clean_ascii(byte as char) {
-                push_normalized_ascii(ch, normalized);
-            }
-        }
+        normalize_ascii(text, normalized);
         split_normalized_whitespace_into(normalized, out);
         return;
     }
@@ -1007,6 +1047,36 @@ fn pre_tokenize_into(
     split_normalized_whitespace_into(normalized, out);
 }
 
+/// Whether an ASCII byte is dropped, replaced or set apart instead of copied.
+const ASCII_BREAK: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut byte = 0u8;
+    while byte < 128 {
+        table[byte as usize] = byte.is_ascii_control() || byte.is_ascii_punctuation();
+        byte += 1;
+    }
+    table
+};
+
+/// `clean_ascii` and `push_normalized_ascii` for an all-ASCII text, copying whole runs of
+/// letters, digits and spaces at a time.
+fn normalize_ascii(text: &str, normalized: &mut String) {
+    normalized.reserve(text.len().saturating_mul(2));
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if !ASCII_BREAK[usize::from(byte & 0x7f)] {
+            continue;
+        }
+        normalized.push_str(&text[start..index]);
+        start = index + 1;
+        if let Some(ch) = clean_ascii(byte as char) {
+            push_normalized_ascii(ch, normalized);
+        }
+    }
+    normalized.push_str(&text[start..]);
+    normalized.make_ascii_lowercase();
+}
+
 fn clean_ascii(ch: char) -> Option<char> {
     match ch {
         '\t' | '\n' | '\r' => Some(' '),
@@ -1016,15 +1086,16 @@ fn clean_ascii(ch: char) -> Option<char> {
 }
 
 fn normalize_unicode_span(text: &str, normalized: &mut String) {
-    for (ch, _) in text.nfd() {
+    let skip = |ch: char| !ch.is_ascii() && category::is_mark_nonspacing(ch);
+    crate::normalization::nfd(text, skip, |ch| {
         if ch.is_ascii() {
             push_normalized_ascii(ch, normalized);
-        } else if !category::is_mark_nonspacing(ch) {
+        } else {
             for lower in ch.to_lowercase() {
                 push_normalized(lower, normalized);
             }
         }
-    }
+    });
 }
 
 fn push_normalized_ascii(ch: char, normalized: &mut String) {
@@ -1051,7 +1122,7 @@ fn push_normalized(ch: char, normalized: &mut String) {
     }
 }
 
-fn split_normalized_whitespace_into(text: &str, out: &mut Vec<String>) {
+fn split_normalized_whitespace_into(text: &str, out: &mut Vec<Range<usize>>) {
     out.clear();
     if text.is_empty() {
         return;
@@ -1069,11 +1140,11 @@ fn split_normalized_whitespace_into(text: &str, out: &mut Vec<String>) {
         let start = i;
         match simd_find_next_space(bytes, start) {
             Some(space) => {
-                out.push(text[start..space].to_string());
+                out.push(start..space);
                 i = space + 1;
             }
             None => {
-                out.push(text[start..].to_string());
+                out.push(start..bytes.len());
                 break;
             }
         }
@@ -1189,7 +1260,7 @@ unsafe fn find_next_space_neon(bytes: &[u8], start: usize) -> Option<usize> {
     scalar_find_next_space(bytes, i)
 }
 
-#[cfg(all(test, feature = "parallel"))]
+#[cfg(test)]
 mod batch_chunk_probe;
 
 #[cfg(test)]

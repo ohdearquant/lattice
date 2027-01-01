@@ -65,7 +65,7 @@ impl GpuModelState {
         .ok_or(GpuForwardError::NoAdapter)?;
 
         let info = adapter.get_info();
-        tracing::info!(
+        lattice_inference_core::info!(
             name = info.name,
             backend = ?info.backend,
             "wgpu GPU initialized for Qwen3 forward pass"

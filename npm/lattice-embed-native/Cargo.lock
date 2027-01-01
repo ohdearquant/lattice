@@ -3,15 +3,6 @@
 version = 4
 
 [[package]]
-name = "aho-corasick"
-version = "1.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,7 +205,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "lattice-arch"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-grammar",
  "lattice-inference-core",
@@ -225,19 +216,18 @@ dependencies = [
 
 [[package]]
 name = "lattice-compute"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-inference-core",
  "lattice-lora",
  "lattice-tokenizer",
  "lattice-weights",
- "rayon",
 ]
 
 [[package]]
 name = "lattice-embed"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -253,8 +243,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -270,24 +258,26 @@ dependencies = [
 
 [[package]]
 name = "lattice-grammar"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-inference-core",
  "serde_json",
- "tracing",
 ]
 
 [[package]]
 name = "lattice-inference-core"
-version = "0.23.0"
+version = "0.24.0"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "lattice-lora"
-version = "0.23.0"
+version = "0.24.0"
 
 [[package]]
 name = "lattice-model-bert"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -295,13 +285,11 @@ dependencies = [
  "lattice-model-io",
  "lattice-tokenizer",
  "lattice-weights",
- "rayon",
- "tracing",
 ]
 
 [[package]]
 name = "lattice-model-embeddinggemma2"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -315,16 +303,15 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-io"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-inference-core",
  "sha2",
- "tracing",
 ]
 
 [[package]]
 name = "lattice-model-qwen3-embedding"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -335,12 +322,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tracing",
 ]
 
 [[package]]
 name = "lattice-model-qwen35"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -352,15 +338,13 @@ dependencies = [
  "lattice-tokenizer",
  "lattice-weights",
  "memmap2",
- "rayon",
  "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]
 name = "lattice-quant"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-arch",
  "lattice-inference-core",
@@ -372,27 +356,21 @@ dependencies = [
 
 [[package]]
 name = "lattice-simd"
-version = "0.23.0"
+version = "0.24.0"
 
 [[package]]
 name = "lattice-tokenizer"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-inference-core",
- "rayon",
- "regex",
- "regex-syntax",
  "serde",
  "serde_json",
  "sha2",
- "tracing",
- "unicode-normalization-alignments",
- "unicode-segmentation",
 ]
 
 [[package]]
 name = "lattice-weights"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "lattice-inference-core",
  "libc",
@@ -504,12 +482,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
-name = "once_cell"
-version = "1.21.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -552,35 +524,6 @@ dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
 ]
-
-[[package]]
-name = "regex"
-version = "1.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-automata"
-version = "0.4.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fcfdb36bda0c880c5931cdc7a2bcdc8ba4556847b9d912bca70bc94708711ad"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-syntax"
-version = "0.8.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rustc-hash"
@@ -655,12 +598,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "smallvec"
-version = "1.15.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -683,34 +620,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio"
-version = "1.53.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
-dependencies = [
- "pin-project-lite",
-]
-
-[[package]]
-name = "tracing"
-version = "0.1.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
-dependencies = [
- "pin-project-lite",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-core"
-version = "0.1.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
-dependencies = [
- "once_cell",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -721,15 +630,6 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
-
-[[package]]
-name = "unicode-normalization-alignments"
-version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
-dependencies = [
- "smallvec",
-]
 
 [[package]]
 name = "unicode-segmentation"

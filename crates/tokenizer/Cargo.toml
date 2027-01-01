@@ -15,23 +15,26 @@ all-features = true
 
 [features]
 default = ["parallel"]
-parallel = ["dep:rayon"]
+# Tokenizes WordPiece batches of more than 16 texts on Rayon's shared thread pool.
+parallel = ["lattice-inference-core/parallel"]
+# Runs a regex `Split` or `Replace` that a tokenizer file declares and this crate does not
+# implement by hand. Without it such a file is refused at load.
+declared-patterns = ["dep:regex"]
 
 [dependencies]
-lattice-inference-core = { version = "0.23.0", path = "../inference-core" }
-rayon = { workspace = true, optional = true }
-regex.workspace = true
-regex-syntax.workspace = true
+lattice-inference-core = { version = "0.24.0", path = "../inference-core" }
+regex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
-tracing = { workspace = true }
-unicode-normalization-alignments.workspace = true
-unicode-segmentation.workspace = true
 
 [dev-dependencies]
+lattice-inference-core = { workspace = true, features = ["parallel"] }
 base64.workspace = true
 rayon = { workspace = true }
+regex.workspace = true
+unicode-normalization-alignments.workspace = true
+unicode-segmentation.workspace = true
 unicode_categories.workspace = true
 
 [lints]

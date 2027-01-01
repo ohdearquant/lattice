@@ -16,13 +16,12 @@ lattice-inference-core.workspace = true
 lattice-model-io.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
-rayon.workspace = true
-tracing.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+rayon.workspace = true
 approx.workspace = true
 # Path only: crates/encoder is not published, and a dev-dependency without a version is left out of the packed manifest.
 lattice-encoder = { path = "../../encoder", features = ["write"] }
@@ -34,8 +33,10 @@ lattice-model-io = { workspace = true, features = ["test-utils"] }
 lattice-weights = { workspace = true, features = ["test-utils"] }
 
 [features]
-default = ["std"]
+default = ["std", "parallel"]
 std = []
+# Runs large work on Rayon's shared thread pool. Without it the same work runs on the calling thread.
+parallel = ["lattice-inference-core/parallel"]
 download = ["lattice-model-io/download"]
 f16 = ["lattice-weights/f16"]
 x86-gemm = ["lattice-compute/x86-gemm"]

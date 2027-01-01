@@ -20,7 +20,7 @@ serving-support = []
 
 [dependencies]
 lattice-arch.workspace = true
-lattice-compute.workspace = true
+lattice-compute = { workspace = true, features = ["parallel"] }
 lattice-inference-core.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true

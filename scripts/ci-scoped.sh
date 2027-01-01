@@ -74,7 +74,22 @@ if in_scope lattice-compute && [ "$(uname -s)" = Linux ]; then
 fi
 
 if in_scope lattice-model-bert; then
-    cargo test -p lattice-model-bert --example embedding_pair_producer
+    cargo test -p lattice-model-bert --examples
+fi
+
+if in_scope lattice-tokenizer; then
+    # On its own, without the `declared-patterns` feature other packages turn on.
+    cargo clippy -p lattice-tokenizer --all-targets -- -D warnings
+    cargo clippy -p lattice-embed -- -D warnings
+    cargo test -p lattice-tokenizer
+fi
+
+if in_scope lattice-embed; then
+    ./scripts/check-embed-minimal.sh
+fi
+
+if in_scope lattice-encoder && [ "$(uname -sm)" = "Linux x86_64" ]; then
+    ./scripts/check-encoder-fma.sh
 fi
 
 if in_scope lattice-inference || in_scope lattice-embed; then

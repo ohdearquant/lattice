@@ -39,7 +39,7 @@ fn large_matrices(weights: &mut ModelWeights) -> Vec<&mut WeightMatrix> {
 
 /// The f32 model with each large matrix rounded to bf16 values, and its twin holding those
 /// matrices as bf16 bits.
-fn f32_and_bf16_models(seed: u64) -> (Qwen35Model, Qwen35Model) {
+pub(super) fn f32_and_bf16_models(seed: u64) -> (Qwen35Model, Qwen35Model) {
     store_models(test_config(), seed)
 }
 

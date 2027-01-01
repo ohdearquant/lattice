@@ -64,20 +64,9 @@ impl Qwen35Model {
         tokens: &[u32],
         pooling: HiddenPooling,
     ) -> Result<Vec<f32>, InferenceError> {
-        let hiddens = self.final_hidden_states(tokens)?;
-
-        // `final_hidden_states` rejects an empty input, so a caller cannot reach
-        // the pooling below with nothing to pool. Checked rather than assumed:
-        // an empty mean would silently produce a zero vector, and a zero vector
-        // has undefined cosine rather than low cosine, so it would read as an
-        // unrelated document instead of as a failure.
-        if hiddens.is_empty() {
-            return Err(InferenceError::Inference(
-                "embed_tokens: no hidden states were produced".to_string(),
-            ));
-        }
-
-        Ok(pool_hidden(&hiddens, pooling))
+        let mut sum = Vec::new();
+        let last = self.visit_final_hidden(tokens, |row| pooling.add(&mut sum, row))?;
+        Ok(pooling.finish(last, sum, tokens.len()))
     }
 
     /// The model's hidden size, which is the length of every vector
@@ -87,35 +76,27 @@ impl Qwen35Model {
     }
 }
 
-/// Collapse per-position hidden states into one vector.
-///
-/// Split out from [`Qwen35Model::embed_tokens`] so it can be tested on input
-/// that actually discriminates between the modes. The tiny zero-weight test
-/// model produces all-zero hidden states, where last-token and mean pooling
-/// agree trivially, so a test driven through the model would pass without
-/// exercising either branch.
-///
-/// Caller must pass a non-empty slice; `embed_tokens` guarantees that.
-fn pool_hidden(hiddens: &[Vec<f32>], pooling: HiddenPooling) -> Vec<f32> {
-    debug_assert!(
-        !hiddens.is_empty(),
-        "pool_hidden requires a non-empty slice"
-    );
-    let dim = hiddens[0].len();
-    match pooling {
-        HiddenPooling::LastToken => hiddens[hiddens.len() - 1].clone(),
-        HiddenPooling::Mean => {
-            let n = hiddens.len() as f32;
-            let mut acc = vec![0.0_f32; dim];
-            for h in hiddens {
-                for (a, &x) in acc.iter_mut().zip(h.iter()) {
-                    *a += x;
+impl HiddenPooling {
+    fn add(self, sum: &mut Vec<f32>, row: &[f32]) {
+        if self == Self::Mean {
+            if sum.is_empty() {
+                sum.resize(row.len(), 0.0);
+            }
+            for (acc, &value) in sum.iter_mut().zip(row) {
+                *acc += value;
+            }
+        }
+    }
+
+    fn finish(self, last: Vec<f32>, mut sum: Vec<f32>, count: usize) -> Vec<f32> {
+        match self {
+            Self::LastToken => last,
+            Self::Mean => {
+                for value in &mut sum {
+                    *value /= count as f32;
                 }
+                sum
             }
-            for a in &mut acc {
-                *a /= n;
-            }
-            acc
         }
     }
 }
@@ -130,6 +111,14 @@ mod tests {
     /// wrong axis, moves these numbers.
     fn discriminating_input() -> Vec<Vec<f32>> {
         vec![vec![1.0, 3.0], vec![2.0, 3.0], vec![9.0, 9.0]]
+    }
+
+    fn pool_hidden(rows: &[Vec<f32>], pooling: HiddenPooling) -> Vec<f32> {
+        let mut sum = Vec::new();
+        for row in rows {
+            pooling.add(&mut sum, row);
+        }
+        pooling.finish(rows.last().unwrap().clone(), sum, rows.len())
     }
 
     #[test]
@@ -162,6 +151,16 @@ mod tests {
             pool_hidden(&h, HiddenPooling::LastToken),
             pool_hidden(&h, HiddenPooling::Mean)
         );
+    }
+
+    #[test]
+    fn pooling_preserves_negative_zero_and_f32_order() {
+        let h = vec![vec![1.0e20, -0.0], vec![-1.0e20, -0.0], vec![1.0, -0.0]];
+        let mean = pool_hidden(&h, HiddenPooling::Mean);
+        assert_eq!(mean[0].to_bits(), (1.0_f32 / 3.0).to_bits());
+        assert_eq!(mean[1].to_bits(), 0.0_f32.to_bits());
+        let last = pool_hidden(&h, HiddenPooling::LastToken);
+        assert_eq!(last[1].to_bits(), (-0.0_f32).to_bits());
     }
 
     #[test]

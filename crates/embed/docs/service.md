@@ -224,15 +224,15 @@ Construction does not load model weights. The first `embed` or `ensure_loaded` r
 this sequence:
 
 1. Check the `OnceLock` for a completed load result.
-2. When absent, clone the shared lock and start the synchronous loader with
-   `tokio::task::spawn_blocking`.
-3. The blocking worker runs `OnceLock::get_or_init`; concurrent callers wait for the same
-   initializer instead of starting independent loads.
+2. When absent, clone the shared lock and start the synchronous loader on a thread of its own.
+   The future waits without blocking the caller's thread and needs no particular async runtime.
+3. That thread runs `OnceLock::get_or_init`; callers that arrive during the load wait for the same
+   thread instead of starting independent loads.
 4. Read the stored success or initialization failure from the lock and proceed or return the
    corresponding `EmbedError`.
 
 The use of `std::sync::OnceLock` is deliberate. A caller may drop its async future while waiting
-for a download or load, but that does not cancel the blocking initializer or clear the result.
+for a download or load, but that does not cancel the initializer or clear the result.
 The model load continues to completion and the service will reuse the stored outcome for its
 remaining lifetime. Conversely, a load failure is also stored in the lock; retrying the same
 service returns that initialization failure rather than silently starting a fresh load.
@@ -349,6 +349,39 @@ Errors are descriptive but not a transaction protocol: if a batch fails after an
 has done work, a caller should assume no usable batch result was returned and decide whether its
 own retry policy is safe. In particular, cache insertion happens only after the wrapper has
 received the expected number of new vectors.
+
+## Optional parts
+
+The `parallel` and `tracing` features are on by default. `default-features = false` with `native`
+alone leaves both out, and `scripts/check-embed-minimal.sh` tests that build. Cargo adds features
+up: one dependant that turns a feature on turns it on for every user of these crates in the same
+build, and `cargo tree -e features` shows which one did.
+
+### Threads
+
+With `parallel`, large matrix products and the tokenizing of more than 16 texts run on Rayon's
+shared thread pool. Without it they run on the calling thread. On macOS Accelerate still uses its own
+threads. The vectors of E5-small and BGE-small are the same bytes in both builds. A model with larger
+matrices can differ in the last bits on macOS, where one of the pooled products sums in another
+order.
+
+### Log events
+
+With `tracing`, this crate and the Lattice crates below it emit log events. Without it the events
+compile to nothing.
+
+A build without the feature loses these warnings. The second column says where a caller finds the
+same fact in a returned value.
+
+| Warning                                                               | Returned by                                                                     |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| An input was cut at the token limit                                   | `count_tokens` and `embed_with_report`                                          |
+| A Metal batch failed, or Metal did not start, and the CPU ran instead | `embed_identified`, as the backend of each vector                               |
+| `save_cache` had no path to save to                                   | `save_cache` returns `0`, without the reason                                    |
+| The saved Qwen vectors were not restored                              | Nothing. `cache_size` is `0` after the load, and the vectors are computed again |
+| The saved Qwen vectors were read but not written under their new name | Nothing. The next load reads the old file again                                 |
+| A Qwen `inference_config.json` was not valid, and defaults were used  | Nothing                                                                         |
+| The vocabulary sizes of a BERT tokenizer and its model differ         | Nothing. A load fails if the model has too few rows for the tokenizer           |
 
 ## Trait API details
 

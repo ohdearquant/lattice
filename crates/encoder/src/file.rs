@@ -11,6 +11,7 @@
 
 use crate::forward::Shape;
 use crate::kernels::PANEL;
+use crate::tokenizer::{BITS, CHILD_LOW, MASK, TRIE};
 use crate::{Encoder, Error, WordStorage};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -25,6 +26,7 @@ pub(crate) const POSITIONS: usize = 512;
 /// keeps at most twice as many bytes in memory, and a few for each added token.
 const MOST: u64 = 1 << 30;
 const MOST_ADDED: u64 = 1024;
+const BLOCK: usize = 1 << 14;
 
 /// Width, layers, heads, feed-forward width, word rows; bytes of the texts and of the pool; edges,
 /// units, classes, nodes, pieces, added tokens; ids of the start, the end and the unknown piece;
@@ -50,24 +52,15 @@ pub(crate) fn shape(&[width, layers, heads, feed_forward, .., eps, _]: &Header) 
     runs.then_some(shape)
 }
 
+/// The eight vocabulary sizes follow the five model dimensions.
+fn vocabulary_sizes(header: &Header) -> [u32; 8] {
+    std::array::from_fn(|i| header[5 + i])
+}
+
 /// Bytes between the header and the word rows, if an encoder may keep so many.
 pub(crate) fn resident(header: &Header, shape: Shape) -> Option<u64> {
-    let [
-        _,
-        _,
-        _,
-        _,
-        _,
-        texts,
-        pool,
-        edges,
-        units,
-        classes,
-        nodes,
-        pieces,
-        added,
-        ..,
-    ] = header.map(u64::from);
+    let [texts, pool, edges, units, classes, nodes, pieces, added] =
+        vocabulary_sizes(header).map(u64::from);
     let numbers = units + 3 * classes + (nodes + 1) + edges + nodes + pieces + added;
     let positions = (POSITIONS * shape.width) as u64;
     let bytes = texts + pool + edges + 4 * (numbers + positions) + 2 * shape.weights() as u64;
@@ -127,7 +120,7 @@ impl<F: FnMut(&[u8])> Reader<'_, F> {
     ) -> Result<Vec<T>, Error> {
         let mut values = Vec::with_capacity(count);
         while values.len() < count {
-            let block = self.bytes(N * (count - values.len()).min(1 << 14))?;
+            let block = self.bytes(N * (count - values.len()).min(BLOCK))?;
             values.extend(block.as_chunks().0.iter().map(|bytes| value(*bytes)));
         }
         Ok(values)
@@ -135,6 +128,20 @@ impl<F: FnMut(&[u8])> Reader<'_, F> {
 
     fn numbers(&mut self, count: usize) -> Result<Vec<u32>, Error> {
         self.values(count, u32::from_le_bytes)
+    }
+
+    fn visit_numbers(
+        &mut self,
+        count: usize,
+        mut put: impl FnMut(usize, u32) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for base in (0..count).step_by(BLOCK) {
+            let block = self.bytes(4 * (count - base).min(BLOCK))?;
+            for (i, bytes) in block.as_chunks().0.iter().enumerate() {
+                put(base + i, u32::from_le_bytes(*bytes))?;
+            }
+        }
+        Ok(())
     }
 
     fn floats(&mut self, count: usize) -> Result<Vec<f32>, Error> {
@@ -184,36 +191,47 @@ impl Encoder {
         }
 
         let [.., bos, eos, unk, _, min_score] = header;
-        let [
-            _,
-            _,
-            _,
-            _,
-            _,
-            texts,
-            pool,
-            edges,
-            units,
-            classes,
-            nodes,
-            pieces,
-            added,
-            ..,
-        ] = header.map(|count| count as usize);
+        let [texts, pool, edges, units, classes, nodes, pieces, added] =
+            vocabulary_sizes(&header).map(|count| count as usize);
         let texts = from.text(texts)?;
         let pool = from.text(pool)?;
         let edge_byte = from.bytes(edges)?;
         let units = from.numbers(units)?;
         let classes = from.numbers(3 * classes)?.as_chunks().0.to_vec();
-        let child_start = from.numbers(nodes + 1)?;
-        let edge_child = from.numbers(edges)?;
-        let terminal = from.numbers(nodes)?;
+        let mut child_start = from.numbers(nodes + 1)?;
+        let packed = edges != 0 && edges <= nodes && nodes.max(pieces) <= MASK as usize;
+        let (edge_child, terminal) = if packed {
+            // Check each original value before using its high bits for the child at the same index.
+            if child_start.iter().any(|&x| x as usize > edges) {
+                return Err(Error::File(TRIE));
+            }
+            let mut terminal = vec![0; nodes];
+            from.visit_numbers(edges, |i, child| {
+                if child as usize >= nodes {
+                    return Err(Error::File(TRIE));
+                }
+                child_start[i] |= child << BITS;
+                terminal[i] = (child >> CHILD_LOW) << BITS;
+                Ok(())
+            })?;
+            from.visit_numbers(nodes, |i, id| {
+                if id != u32::MAX && id as usize >= pieces {
+                    return Err(Error::File("a piece has no word row"));
+                }
+                terminal[i] |= id & MASK;
+                Ok(())
+            })?;
+            (Vec::new(), terminal)
+        } else {
+            (from.numbers(edges)?, from.numbers(nodes)?)
+        };
         let scores = from.floats(pieces)?;
         let added = from.numbers(added)?;
         let positions = from.floats(POSITIONS * shape.width)?;
         let weights = from.values(shape.weights(), widen)?;
 
-        if !ids_fit(&header, &added, &terminal) {
+        // Packed terminal IDs were checked before merging.
+        if !ids_fit(&header, &added, if packed { &[] } else { &terminal }) {
             return Err(Error::File("a piece has no word row"));
         }
         let mut texts = texts.split('\0').map(String::from);

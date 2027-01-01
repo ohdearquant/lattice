@@ -11,8 +11,8 @@ use crate::error::Result;
 use crate::model::EmbeddingModel;
 #[cfg(test)]
 use async_trait::async_trait;
+use lattice_inference_core::debug;
 use std::sync::Arc;
-use tracing::debug;
 
 /// **Unstable**: caching strategy and constructor API may change; foundation-internal use only.
 ///

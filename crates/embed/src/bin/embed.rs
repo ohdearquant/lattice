@@ -12,12 +12,12 @@
 //! For text, `--json --token-counts` reports input and embedded lengths in row order.
 //! `--vectors <PATH>` writes every embedding to a JSON Lines file, one row per input.
 //!
-//! This is a native terminal tool built on an async runtime that loads models on
-//! a blocking thread pool, which is categorically unsupported on
-//! `wasm32-unknown-unknown` (no OS threads). It has no browser equivalent, so
-//! the whole CLI is gated to native targets; wasm32 gets a no-op `main` below
-//! so the crate's bin target still links (`required-features` can't exclude
-//! a target, only a feature set, and `native` stays on by default).
+//! This is a native terminal tool that loads models on a thread of its own, which
+//! is categorically unsupported on `wasm32-unknown-unknown` (no OS threads). It
+//! has no browser equivalent, so the whole CLI is gated to native targets; wasm32
+//! gets a no-op `main` below so the crate's bin target still links
+//! (`required-features` can't exclude a target, only a feature set, and `native`
+//! stays on by default).
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "embed/limits.rs"]
@@ -143,15 +143,8 @@ common options:
         ExitCode::FAILURE
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "without a runtime the process cannot do any work"
-    )]
     pub(crate) fn main() -> ExitCode {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("Failed building the Runtime")
-            .block_on(run())
+        lattice_embed::service::block_on(run())
             .unwrap_or_else(|message| failure(format_args!("{message}\n\n{}", usage())))
     }
 
@@ -699,7 +692,7 @@ common options:
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
-    // Answer before starting the runtime. Neither models nor standard input are needed.
+    // Answer before anything else. Neither models nor standard input are needed.
     let flags = std::env::args_os().skip(1);
     if flags.len() == 2 && flags.eq(["--help", "--json"].map(std::ffi::OsString::from)) {
         println!(

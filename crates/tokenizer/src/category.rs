@@ -1,13 +1,11 @@
-//! The five category predicates used by WordPiece and the BPE fallback.
+//! The three category predicates WordPiece uses.
 //! Changing their Unicode version can change token IDs for existing checkpoints.
 
 mod tables;
 
 const OTHER: u8 = 1;
 const NONSPACING: u8 = 2;
-const OTHER_MARK: u8 = 3;
-const OTHER_SYMBOL: u8 = 4;
-const PUNCTUATION: u8 = 5;
+const PUNCTUATION: u8 = 3;
 
 #[inline]
 fn class(c: char) -> u8 {
@@ -32,14 +30,6 @@ pub(super) fn is_mark_nonspacing(c: char) -> bool {
     class(c) == NONSPACING
 }
 
-pub(super) fn is_mark(c: char) -> bool {
-    matches!(class(c), NONSPACING | OTHER_MARK)
-}
-
-pub(super) fn is_symbol_other(c: char) -> bool {
-    class(c) == OTHER_SYMBOL
-}
-
 pub(super) fn is_punctuation(c: char) -> bool {
     class(c) == PUNCTUATION
 }
@@ -50,20 +40,8 @@ fn matches_legacy_categories_on_every_scalar() {
 
     let mut count = 0;
     for c in '\0'..=char::MAX {
-        let got = [
-            is_other(c),
-            is_mark_nonspacing(c),
-            is_mark(c),
-            is_symbol_other(c),
-            is_punctuation(c),
-        ];
-        let expected = [
-            c.is_other(),
-            c.is_mark_nonspacing(),
-            c.is_mark(),
-            c.is_symbol_other(),
-            c.is_punctuation(),
-        ];
+        let got = [is_other(c), is_mark_nonspacing(c), is_punctuation(c)];
+        let expected = [c.is_other(), c.is_mark_nonspacing(), c.is_punctuation()];
         assert_eq!(got, expected, "U+{:04X}", u32::from(c));
         count += 1;
     }

@@ -14,7 +14,9 @@ categories = ["science", "algorithms"]
 all-features = true
 
 [features]
-default = []
+default = ["parallel"]
+# Runs large work on Rayon's shared thread pool. Without it the same work runs on the calling thread.
+parallel = ["lattice-inference-core/parallel"]
 download = ["lattice-model-io/download"]
 metal-gpu = ["dep:metal", "dep:objc", "dep:lattice-metal-runtime", "lattice-metal-runtime/metal-gpu"]
 x86-gemm = ["lattice-compute/x86-gemm"]
@@ -35,7 +37,6 @@ lattice-weights.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 lattice-metal-runtime = { workspace = true, optional = true }

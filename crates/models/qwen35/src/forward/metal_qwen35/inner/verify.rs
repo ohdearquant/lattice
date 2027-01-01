@@ -1003,7 +1003,7 @@ impl crate::speculative::MtpTargetVerifier for MetalQwen35State {
 
     fn restore_gdn_states(&mut self, snapshot: &crate::attention::gdn::GdnSnapshot) {
         if let Err(error) = self.validate_gdn_restore_snapshot(snapshot) {
-            tracing::warn!(
+            lattice_inference_core::warn!(
                 error = %error,
                 "refusing malformed GDN state restore"
             );

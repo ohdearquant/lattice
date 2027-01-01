@@ -22,7 +22,7 @@ aarch64-gemm = ["lattice-compute/aarch64-gemm"]
 [dependencies]
 lattice-arch = { workspace = true, optional = true }
 lattice-tokenizer = { workspace = true, optional = true }
-lattice-compute.workspace = true
+lattice-compute = { workspace = true, features = ["parallel"] }
 lattice-inference-core.workspace = true
 lattice-weights.workspace = true
 serde.workspace = true

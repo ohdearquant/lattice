@@ -109,7 +109,7 @@ fn sha(path: &Path) -> String {
     lattice_model_io::download::sha256_reader(file).unwrap().1
 }
 
-fn identical(a: &Path, b: &Path) -> String {
+fn identical(a: &Path, b: &Path) -> (usize, String) {
     let mut h = Sha256::new();
     let mut a = File::open(a).unwrap();
     let mut b = File::open(b).unwrap();
@@ -128,7 +128,7 @@ fn identical(a: &Path, b: &Path) -> String {
         at += n;
     }
     assert!(at > 0);
-    lattice_inference_core::hex_lower(&h.finalize())
+    (at, lattice_inference_core::hex_lower(&h.finalize()))
 }
 
 #[derive(serde::Deserialize)]
@@ -139,13 +139,13 @@ struct Reference {
     embedding: Vec<f32>,
 }
 
-fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) {
+fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) -> (usize, String) {
     let outputs = tempfile::tempdir().unwrap();
     let a = outputs.path().join("a");
     let b = outputs.path().join("b");
     convert::convert(dir, &a, revision).unwrap();
     convert::convert(dir, &b, revision).unwrap();
-    let file_sha = identical(&a, &b);
+    let (bytes, file_sha) = identical(&a, &b);
     let sources = format!(
         "model.safetensors sha256={}\ntokenizer.json sha256={}",
         sha(&dir.join("model.safetensors")),
@@ -210,6 +210,7 @@ fn compare(dir: &Path, revision: &str, width: usize, rows: Vec<Reference>) {
         max_error <= 1e-6,
         "ENCODER_VECTOR max={max_error:e} row={worst_row} component={worst_index}"
     );
+    (bytes, file_sha)
 }
 
 #[test]
@@ -251,6 +252,70 @@ fn synthetic_encoder_matches_bert() {
     drop(reference);
 
     compare(dir, "fixture", width, rows);
+}
+
+#[test]
+fn strict_encoder_names_the_file_and_accepts_512_tokens() {
+    struct FileHash(Sha256);
+
+    impl lattice_encoder::Sha256 for FileHash {
+        fn update(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+
+        fn finish(self) -> [u8; 32] {
+            self.0.finalize().into()
+        }
+    }
+
+    let dir = synthetic();
+    let path = dir.path().join("toy.lattice");
+    convert::convert(dir.path(), &path, "fixture").unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let digest = |name: &str| Sha256::digest(fs::read(dir.path().join(name)).unwrap()).into();
+    let pin = lattice_encoder::Pin {
+        bytes: bytes.len() as u64,
+        sha256: Sha256::digest(&bytes).into(),
+        weights: digest("model.safetensors"),
+        tokenizer: digest("tokenizer.json"),
+        label: "multilingual-e5-small@fixture mean l2 32 f32 v1",
+        dimension: 32,
+        query_prefix: "query: ",
+        passage_prefix: "passage: ",
+    };
+    let encoder = lattice_encoder::StrictEncoder::open(
+        File::open(&path).unwrap(),
+        pin,
+        lattice_encoder::WordStorage::PrivateFile,
+        FileHash(Sha256::new()),
+    )
+    .unwrap();
+    assert_eq!(
+        encoder.identity().model,
+        format!(
+            "{} lattice-encoder/cpu-v1 mean-f32 l2-ordered-f64-v1 sha256={}",
+            pin.label,
+            lattice_inference_core::hex_lower(&pin.sha256)
+        ),
+        "ENCODER_FILE_ID"
+    );
+
+    // One prefix piece and two marks leave space for 509 words.
+    let text = "hello ".repeat(508) + "hello";
+    let role = Role::Query;
+    assert_eq!(encoder.count(role, &text).unwrap(), 512);
+    let batch = encoder
+        .means(role, &[&text], || false)
+        .expect("ENCODER_512");
+    assert_eq!(batch.rows[0].tokens, 512);
+    assert!(matches!(
+        encoder.means(role, &["hello", &(text + " hello")], || false),
+        Err(lattice_encoder::RequestError::TooLong {
+            index: 1,
+            actual: 513,
+            limit: 512
+        })
+    ));
 }
 
 #[test]
@@ -328,5 +393,10 @@ fn real_encoder_matches_published() {
         "a146ee26ebf04758f196ca43d6570318a8e61ff84dd85902fc34fca20057b24f",
         "query: ",
     ));
-    compare(dir, "614241f6", 384, rows);
+    let (bytes, sha256) = compare(dir, "614241f6", 384, rows);
+    assert_eq!(bytes, 246_827_263);
+    assert_eq!(
+        sha256,
+        "3bb5914710e9ad4b10d5b97ce579fdd05bc49cf869b46675847b8e5307c80c1e"
+    );
 }

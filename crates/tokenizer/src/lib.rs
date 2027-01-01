@@ -8,6 +8,19 @@
 //! The default `parallel` feature uses Rayon for sufficiently large WordPiece
 //! batches. Disable default features to use serial batches without this crate's
 //! normal Rayon dependency. Other consumers can enable the feature again.
+//!
+//! A `tokenizer.json` can declare its own regular expression, in the `Split` of
+//! a BPE tokenizer or in the `Replace` of a SentencePiece normalizer. The crate
+//! implements the ones that Qwen, GPT-style and E5 files use. A file with any
+//! other expression there is refused at load unless the `declared-patterns`
+//! feature is on, which adds the `regex` crate.
+//!
+//! WordPiece accepts `BertPreTokenizer`. Unigram accepts `Metaspace` alone or
+//! after `WhitespaceSplit`. The supported Metaspace settings are `▁` (U+2581),
+//! `prepend_scheme = "always"`, `add_prefix_space = true` and `split = true`.
+//! Omitted settings use these defaults. Both loaders accept a missing or null
+//! `pre_tokenizer`. They reject other steps, including `Split`, and incompatible
+//! settings even with `declared-patterns` enabled.
 
 mod base64;
 pub mod bpe;
@@ -16,6 +29,7 @@ mod category;
 pub mod common;
 mod detokenize;
 pub mod gemma_bpe;
+mod normalization;
 pub mod prompt;
 pub mod sentencepiece;
 pub mod wordpiece;

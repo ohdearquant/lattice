@@ -31,13 +31,14 @@ crate-type = ["cdylib"]
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
 
-# The real engine. `default-features = false, features = ["native"]` mirrors
+# The real engine. `default-features = false, features = ["native", "parallel"]` mirrors
 # the CPU-only cut `crates/embed/src/wasm.rs`'s own crate takes: no `wasm`
 # feature (irrelevant here, this is a native binding, not wasm-bindgen), no
 # `metal-gpu` (BERT-family forward pass is CPU-only in this package; nothing
 # in this crate ever touches Metal, so no GPU test lock is needed).
 lattice-embed = { path = "../../crates/embed", default-features = false, features = [
     "native",
+    "parallel",
 ] }
 # Needed directly (not just transitively via lattice-embed) because this
 # crate calls `lattice_model_bert::BertModel::from_directory` / `set_pooling`

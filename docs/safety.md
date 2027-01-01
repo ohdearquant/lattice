@@ -14,6 +14,10 @@ may call only its designated `fstatfs` or `fstatvfs` function on the borrowed di
 descriptor with a zeroed, ABI-matched buffer. Read the buffer only on success. Return
 the OS error immediately on failure. The safety comment requirement still applies.
 
+The matrix unit of Apple processors has no intrinsics in stable Rust. `crates/encoder/src/lanes.rs`
+runs its instructions as inline assembly and asks the system with `sysctlbyname` whether the unit
+is there. These blocks count as SIMD kernels, and every pointer they get covers a checked slice.
+
 ## Unsafe Block Count
 
 Counts are recorded in each crate's top-level `lib.rs` comment and updated on each change:
@@ -23,7 +27,7 @@ Counts are recorded in each crate's top-level `lib.rs` comment and updated on ea
 | `lattice-inference` | 153             | SIMD matmul/attention kernels (AVX2, NEON, Metal FFI), mmap tensor slices, f16 bit-casts |
 | `lattice-embed`     | 30              | SIMD intrinsic calls (AVX-512, AVX2, NEON), including quantization kernels               |
 | `lattice-weights`   | 40              | Storage, SIMD, mmap checks and two snapshot volume queries, including test sites         |
-| `lattice-encoder`   | 13              | NEON lanes and the call of the AVX2 build, all in `lanes.rs`                             |
+| `lattice-encoder`   | 30              | NEON lanes, AVX2 kernels and Apple matrix unit, all in `lanes.rs`                        |
 | `lattice-fann`      | 0               | No unsafe — all operations are safe Rust                                                 |
 | `lattice-transport` | 0               | No unsafe — pure safe Rust math                                                          |
 | `lattice-tune`      | 0               | No unsafe                                                                                |

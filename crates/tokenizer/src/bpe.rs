@@ -4,7 +4,6 @@
 //! byte-level pre-tokenization, merge-rank driven BPE, a per-word LRU cache,
 //! and `tokenizer.json` / `vocab.json` + `merges.txt` loading.
 
-use crate::category;
 use crate::common::{
     JsonValue, TokenCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
     json_path, known_special_id, pad_ids, parse_added_token_ids, parse_added_tokens, parse_json,
@@ -12,17 +11,22 @@ use crate::common::{
     push_eos_preserving_limit, vocab_txt_to_map,
 };
 use lattice_inference_core::InferenceError;
-use std::cmp::Ordering;
+use lattice_inference_core::warn;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tracing::warn;
-use unicode_normalization_alignments::{UnicodeNormalization, is_nfc};
 
+#[cfg(feature = "declared-patterns")]
 mod declared_split;
+mod letters;
 pub(crate) mod merge;
+#[cfg(not(feature = "declared-patterns"))]
+mod refused_split;
 mod tiktoken;
+#[cfg(feature = "declared-patterns")]
 use declared_split::DeclaredSplit;
+#[cfg(not(feature = "declared-patterns"))]
+use refused_split::DeclaredSplit;
 
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
 pub(crate) const DEFAULT_BPE_MAX_SEQ_LEN: usize = 4_096;
@@ -47,7 +51,8 @@ enum PreTokenizeMode {
     /// splits the same way, but its lazy automaton builds states on each new thread
     /// and on text a thread has not seen, which the first encodes pay for.
     Qwen35,
-    /// Any other declared regex `Split`, run as declared.
+    /// Any other declared regex `Split`, run as declared. Needs the
+    /// `declared-patterns` feature.
     Declared(Arc<DeclaredSplit>),
 }
 
@@ -260,7 +265,7 @@ impl BpeTokenizer {
 
     /// **Unstable**: load from a Hugging Face tokenizer.json string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        Self::from_json(&parse_typed_json(text, "BPE")?)
+        Self::from_json(&parse_typed_json(text, "BPE")?.root)
     }
 
     pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
@@ -1055,13 +1060,8 @@ impl BpeTokenizer {
         text: &str,
         scratch: &mut TokenizeScratch,
     ) {
-        let composed: String;
-        let text = if self.inner.nfc && !is_nfc(text) {
-            composed = text.nfc().map(|(ch, _)| ch).collect();
-            composed.as_str()
-        } else {
-            text
-        };
+        let normalized = crate::normalization::nfc(text, self.inner.nfc);
+        let text = normalized.as_ref();
         let mut segment_start = 0usize;
         let mut pos = 0usize;
         while pos < text.len() {
@@ -1091,13 +1091,8 @@ impl BpeTokenizer {
     }
 
     fn tokenize_regular_segment_into(&self, text: &str, scratch: &mut TokenizeScratch) {
-        let composed: String;
-        let text = if self.inner.nfc && !is_nfc(text) {
-            composed = text.nfc().map(|(ch, _)| ch).collect();
-            composed.as_str()
-        } else {
-            text
-        };
+        let normalized = crate::normalization::nfc(text, self.inner.nfc);
+        let text = normalized.as_ref();
         let pieces = match &self.inner.pre_tokenize_mode {
             PreTokenizeMode::Gpt4Regex => gpt4_regex_pretokenize(text),
             PreTokenizeMode::Qwen35 => qwen35_pretokenize(text),
@@ -1424,7 +1419,7 @@ pub fn byte_decode_token(token_str: &str) -> String {
 /// declares one (#2911).
 ///
 /// The hand-written splitter runs only the exact pattern it implements; any
-/// other pattern runs as declared, and one this tokenizer cannot run is refused
+/// other pattern runs as declared, and one this build cannot run is refused
 /// rather than split by a different pattern. The `Split` must be `Isolated` and
 /// not inverted, and a `Sequence` may hold one regex `Split`.
 fn declared_pretokenize_mode(root: &JsonValue) -> Result<Option<PreTokenizeMode>, InferenceError> {
@@ -1594,11 +1589,7 @@ fn match_after_normalizing(inner: &mut BpeInner, normalized: &HashSet<String>) {
         .iter()
         .filter_map(|content| {
             let id = *inner.special_tokens.get(content)?;
-            let spelling: String = if inner.nfc {
-                content.as_str().nfc().map(|(ch, _)| ch).collect()
-            } else {
-                content.clone()
-            };
+            let spelling = crate::normalization::nfc(content, inner.nfc).into_owned();
             (!spelling.is_empty()).then_some((spelling, id))
         })
         .collect();
@@ -1670,7 +1661,7 @@ fn validate_bpe_pretokenizer(root: &JsonValue) -> Result<(), InferenceError> {
          configuration ({}); refusing to silently fall back to the GPT-2 \
          regex default, which could split text the declared pre_tokenizer \
          would not",
-        describe_pretokenizer(pt)
+        crate::common::describe_pretokenizer(pt)
     )))
 }
 
@@ -1733,35 +1724,6 @@ fn is_supported_bpe_pretokenizer(pt: &JsonValue) -> bool {
             }),
         _ => false,
     }
-}
-
-fn describe_pretokenizer(pt: &JsonValue) -> String {
-    let pt_type = pt
-        .get("type")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("<untyped>");
-    if pt_type == "ByteLevel" {
-        let use_regex = pt
-            .get("use_regex")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
-        return format!("ByteLevel{{use_regex:{use_regex}}}");
-    }
-    if pt_type == "Sequence" {
-        let children = pt
-            .get("pretokenizers")
-            .and_then(JsonValue::as_array)
-            .map(|children| {
-                children
-                    .iter()
-                    .map(describe_pretokenizer)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        return format!("Sequence[{children}]");
-    }
-    pt_type.to_string()
 }
 
 fn gpt4_regex_pretokenize(text: &str) -> Vec<String> {
@@ -1865,47 +1827,7 @@ fn is_regex_letter(c: char) -> bool {
 /// inlines into the per-character pre-tokenizer loops.
 #[inline(never)]
 fn is_regex_letter_non_ascii(c: char) -> bool {
-    if !c.is_alphabetic() {
-        return false;
-    }
-    static LETTER: OnceLock<Option<UnicodeRanges>> = OnceLock::new();
-    match LETTER.get_or_init(|| unicode_class_ranges(r"\p{L}")) {
-        Some(ranges) => in_ranges(ranges, c),
-        None => !c.is_numeric() && !category::is_mark(c) && !category::is_symbol_other(c),
-    }
-}
-
-/// Inclusive character ranges of a Unicode class, sorted and non-overlapping.
-type UnicodeRanges = Box<[(char, char)]>;
-
-/// The ranges of a Unicode class, from the `regex-syntax` tables the `regex`
-/// crate compiles the same class from, so that one lookup answers what a match
-/// of the class against one character would.
-fn unicode_class_ranges(class: &str) -> Option<UnicodeRanges> {
-    let hir = regex_syntax::Parser::new().parse(class).ok()?;
-    match hir.kind() {
-        regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(set)) => Some(
-            set.ranges()
-                .iter()
-                .map(|range| (range.start(), range.end()))
-                .collect(),
-        ),
-        _ => None,
-    }
-}
-
-fn in_ranges(ranges: &[(char, char)], c: char) -> bool {
-    ranges
-        .binary_search_by(|&(start, end)| {
-            if end < c {
-                Ordering::Less
-            } else if start > c {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        })
-        .is_ok()
+    letters::is_letter(c)
 }
 
 /// `[\p{L}\p{M}]`, read from the same Unicode tables as [`is_regex_letter`].
@@ -1919,11 +1841,7 @@ fn is_regex_letter_or_mark(c: char) -> bool {
 
 #[inline(never)]
 fn is_regex_letter_or_mark_non_ascii(c: char) -> bool {
-    static LETTER_OR_MARK: OnceLock<Option<UnicodeRanges>> = OnceLock::new();
-    match LETTER_OR_MARK.get_or_init(|| unicode_class_ranges(r"[\p{L}\p{M}]")) {
-        Some(ranges) => in_ranges(ranges, c),
-        None => is_regex_letter_non_ascii(c) || category::is_mark(c),
-    }
+    letters::is_letter_or_mark(c)
 }
 
 /// `[^\r\n\p{L}\p{N}]?` followed by one or more `word` characters.
