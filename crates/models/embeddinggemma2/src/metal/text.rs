@@ -455,7 +455,7 @@ impl TextState {
                     block(&k.products.scores, keys);
                     launch(&k.weigh, &[x]);
                     scalar(enc, 1, &[d, live, from, begin, keys]);
-                    dispatch((4 * live).div_ceil(SIMD_LANES as u32), 1, SIMD_LANES);
+                    dispatch(4 * live, 1, SIMD_LANES);
                     block(&k.products.mix, d);
                 }
             }
