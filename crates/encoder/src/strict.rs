@@ -1,7 +1,40 @@
 //! A blocking encoder for callers that compare vectors across requests.
 
-use crate::{Encoder, Error, MAX_PIECES, Role, kernels::Output, lanes};
+use crate::{Error, Role};
 use std::{fmt, fs::File};
+
+/// The pieces of one text, with the marks around them.
+#[doc(hidden)]
+pub struct Pieces {
+    /// At most [`Model::LIMIT`] of them.
+    pub ids: Vec<u32>,
+    /// How many there are.
+    pub count: usize,
+}
+
+/// What a model file says about itself.
+#[doc(hidden)]
+pub struct About<'a> {
+    pub space: &'a str,
+    pub sources: &'a str,
+    pub query_prefix: &'a str,
+    pub passage_prefix: &'a str,
+    pub dimension: usize,
+}
+
+/// What [`StrictEncoder`] needs from a model.
+#[doc(hidden)]
+pub trait Model: Sized {
+    /// The most pieces of one text, with the marks around them.
+    const LIMIT: usize;
+    /// Shows every byte of the file to `observe` once and in order.
+    fn read(file: File, storage: WordStorage, observe: impl FnMut(&[u8])) -> Result<Self, Error>;
+    fn about(&self) -> About<'_>;
+    /// The prefix of `role` stands before `text` once.
+    fn split(&self, role: Role, text: &str) -> Result<Pieces, Error>;
+    /// The sum of the last row of each piece, or nothing when `stop` said so between two layers.
+    fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>;
+}
 
 /// The caller supplies a fresh SHA-256 state from its existing implementation.
 pub trait Sha256 {
@@ -49,7 +82,7 @@ pub enum WordStorage {
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Identity {
-    /// Source label, execution policy and converted-file digest, distinct from `Encoder::space`.
+    /// Source label, execution policy and converted-file digest, distinct from the name in the file.
     pub model: String,
     /// Digest of the consumed artifact, including the converted tables and position rows.
     pub sha256: [u8; 32],
@@ -66,8 +99,8 @@ pub struct Identity {
 }
 
 /// A model with a verified identity. Each call runs on its caller's thread.
-pub struct StrictEncoder {
-    encoder: Encoder,
+pub struct StrictEncoder<M> {
+    model: M,
     identity: Identity,
 }
 
@@ -179,7 +212,7 @@ fn hex(bytes: &[u8; 32]) -> String {
     text
 }
 
-impl StrictEncoder {
+impl<M: Model> StrictEncoder<M> {
     /// Load from byte zero using positional reads. The host chooses the word storage
     /// and supplies a fresh SHA-256 state. No path is opened and the cursor is unchanged.
     ///
@@ -195,7 +228,7 @@ impl StrictEncoder {
             return Err(Error::File("unexpected file length"));
         }
         let mut bytes = 0;
-        let encoder = Encoder::read_file(file, Some(storage), |block| {
+        let model = M::read(file, storage, |block| {
             bytes += block.len() as u64;
             hash.update(block);
         })?;
@@ -208,30 +241,31 @@ impl StrictEncoder {
             hex(&pin.weights),
             hex(&pin.tokenizer)
         );
-        if encoder.sources != sources
-            || encoder.space.trim().is_empty()
-            || encoder.space != pin.label
-            || encoder.shape.width != pin.dimension as usize
-            || encoder.query_prefix == encoder.passage_prefix
-            || encoder.query_prefix != pin.query_prefix
-            || encoder.passage_prefix != pin.passage_prefix
+        let about = model.about();
+        if about.sources != sources
+            || about.space.trim().is_empty()
+            || about.space != pin.label
+            || about.dimension != pin.dimension as usize
+            || about.query_prefix == about.passage_prefix
+            || about.query_prefix != pin.query_prefix
+            || about.passage_prefix != pin.passage_prefix
         {
             return Err(Error::File("encoder manifest mismatch"));
         }
         let identity = Identity {
             model: format!(
                 "{} lattice-encoder/cpu-v1 mean-f32 l2-ordered-f64-v1 sha256={}",
-                encoder.space,
+                about.space,
                 hex(&sha256)
             ),
             sha256,
             weights: pin.weights,
             tokenizer: pin.tokenizer,
-            query_prefix: encoder.query_prefix.clone(),
-            passage_prefix: encoder.passage_prefix.clone(),
-            dimension: encoder.shape.width as u32,
+            query_prefix: about.query_prefix.into(),
+            passage_prefix: about.passage_prefix.into(),
+            dimension: about.dimension as u32,
         };
-        Ok(Self { encoder, identity })
+        Ok(Self { model, identity })
     }
 
     /// The space to use for count, embedding and comparison.
@@ -239,21 +273,14 @@ impl StrictEncoder {
         &self.identity
     }
 
-    fn pieces(
-        &self,
-        role: Role,
-        text: &str,
-        index: usize,
-    ) -> Result<crate::tokenizer::Pieces, RequestError> {
+    fn pieces(&self, role: Role, text: &str, index: usize) -> Result<Pieces, RequestError> {
         if text.trim().is_empty() {
             return Err(RequestError::Empty { index });
         }
-        self.encoder
-            .split(role, text, usize::MAX)
-            .map_err(RequestError::Model)
+        self.model.split(role, text).map_err(RequestError::Model)
     }
 
-    /// Full count including the role prefix and both marks, even above 512.
+    /// Full count including the role prefix and both marks, even above the limit.
     /// Reads no word rows.
     ///
     /// # Errors
@@ -273,7 +300,7 @@ impl StrictEncoder {
 
     fn checked_ids(&self, role: Role, text: &str, index: usize) -> Result<Vec<u32>, RequestError> {
         let pieces = self.pieces(role, text, index)?;
-        let limit = MAX_PIECES + 2;
+        let limit = M::LIMIT;
         if pieces.count > limit {
             return Err(RequestError::TooLong {
                 index,
@@ -299,7 +326,7 @@ impl StrictEncoder {
         stop: impl FnMut() -> bool,
     ) -> Result<Batch<'_>, RequestError> {
         let rows = self.collect_rows(role, texts, stop, |tokens, mut vector| {
-            ordered_mean(&mut vector, tokens, self.encoder.shape.width)?;
+            ordered_mean(&mut vector, tokens, self.identity.dimension as usize)?;
             Ok(Embedding { tokens, vector })
         })?;
         Ok(Batch {
@@ -324,7 +351,7 @@ impl StrictEncoder {
         stop: impl FnMut() -> bool,
     ) -> Result<MeanBatch<'_>, RequestError> {
         let rows = self.collect_rows(role, texts, stop, |tokens, mut values| {
-            checked_mean(&mut values, tokens, self.encoder.shape.width)?;
+            checked_mean(&mut values, tokens, self.identity.dimension as usize)?;
             Ok(Mean { tokens, values })
         })?;
         Ok(MeanBatch {
@@ -360,13 +387,12 @@ impl StrictEncoder {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut rows = Vec::with_capacity(inputs.len());
-        let model = &self.encoder;
         for ids in inputs {
             check(stop())?;
-            let hidden = model.embed(&ids).map_err(RequestError::Model)?;
-            let vector =
-                lanes::forward(model.shape, &model.weights, hidden, Output::Sum, &mut stop)
-                    .ok_or(RequestError::Stopped)?;
+            let sums = self.model.sums(&ids, &mut stop);
+            let vector = sums
+                .map_err(RequestError::Model)?
+                .ok_or(RequestError::Stopped)?;
             rows.push(finish(ids.len(), vector).map_err(RequestError::Model)?);
         }
         check(stop())?;

@@ -142,7 +142,7 @@ Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
   [supported settings](../crates/tokenizer/README.md#pre-tokenizers).
 - `TextEmbedding3Small` is a placeholder for a remote model. The native service refuses it.
 
-`lattice-encoder` runs multilingual-e5-small on the CPU with only the standard library. It reads a
+`lattice-encoder-e5-small` runs multilingual-e5-small on the CPU with only the standard library. It reads a
 converted model file and is built from this repository. `Encoder` cuts long text. `StrictEncoder` is
 for applications that store vectors: it opens only the exact file they name, refuses long text
 instead of cutting it, and returns the identity of the model with every batch.

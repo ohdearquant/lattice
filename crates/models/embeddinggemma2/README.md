@@ -119,7 +119,9 @@ Default set: `parallel`. Each description is the first sentence of the comment a
 
 ### Architecture decisions
 
-No ADR under `docs/adr/` or `docs/decisions/` names `lattice-model-embeddinggemma2` or `crates/models/embeddinggemma2/`.
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-embeddinggemma2` or `crates/models/embeddinggemma2/`:
+
+- [EMB0009: EmbeddingGemma 2 with no outside packages](../../../docs/decisions/EMB-embedding/0009-embeddinggemma-2-without-packages/ADR.md)
 
 <!-- generated:adrs:end -->
 

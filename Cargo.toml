@@ -13,6 +13,7 @@ members = [
     "crates/tune",
     "crates/transport",
     "crates/encoder",
+    "crates/models/bert/encoder",
     "crates/weights",
     "crates/quant",
     "crates/arch",
@@ -195,6 +196,9 @@ unsafe_op_in_unsafe_fn = "allow"
 opt-level = 3
 
 [profile.dev.package.lattice-encoder]
+opt-level = 3
+
+[profile.dev.package.lattice-encoder-e5-small]
 opt-level = 3
 
 [profile.dev.package.lattice-metal-runtime]

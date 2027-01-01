@@ -88,7 +88,7 @@ if in_scope lattice-embed; then
     ./scripts/check-embed-minimal.sh
 fi
 
-if in_scope lattice-encoder && [ "$(uname -sm)" = "Linux x86_64" ]; then
+if in_scope lattice-encoder-e5-small && [ "$(uname -sm)" = "Linux x86_64" ]; then
     ./scripts/check-encoder-fma.sh
 fi
 

@@ -1,5 +1,5 @@
-use lattice_encoder::Tokenizer;
-use lattice_encoder::write::{self, Dense, Layer, Parts};
+use lattice_encoder_e5_small::Tokenizer;
+use lattice_encoder_e5_small::write::{self, Dense, Layer, Parts};
 use lattice_model_bert::bert::{infer_config_from_safetensors, weight_loading::load_weights};
 use lattice_tokenizer::sentencepiece::{EncoderTables, SentencePieceTokenizer};
 use lattice_weights::{

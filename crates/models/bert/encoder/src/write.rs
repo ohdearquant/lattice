@@ -1,8 +1,8 @@
 //! Writing a model file.
 
 use crate::file::{Header, MAGIC, POSITIONS, ids_fit, resident, shape, widen};
-use crate::kernels::PANEL;
 use crate::tokenizer::Tokenizer;
+use lattice_encoder::kernels::PANEL;
 use std::io::{BufWriter, Error, ErrorKind, Result, Write};
 
 /// What a model file holds. Matrices have one row for each output.

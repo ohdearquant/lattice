@@ -244,8 +244,8 @@ order in `f64`. Its name includes this rule and the file digest. Store the full 
 require equality before comparing them. Vectors labeled only with `Encoder::space()` belong to a different space. The
 host also keeps track of how it prepares documents and scores matches.
 
-The [strict tests](../../../../crates/encoder/src/tests.rs) cover the pin, both storage choices, the boundary at 512,
-cancellation and both normalization rules.
+The [strict tests](../../../../crates/models/bert/encoder/src/tests.rs) cover the pin, both storage choices, the
+boundary at 512, cancellation and both normalization rules.
 
 ## Alternatives
 
@@ -282,42 +282,42 @@ cancellation and both normalization rules.
 ## Evidence
 
 The published comparison covers five queries and five passages. The crate was left out of 0.23.0 and 0.24.0, and nothing
-was written down that spoke against publishing it. The tests below are named as they stand before the split of D1. CI
-skips `real_encoder_matches_published` (`#[ignore]`), which passed in a manual release run on an M6 at
-`f53bfa9d7fb2ad04466b343d1b63133f84b4151f` with `LATTICE_E5_DIR` set.
+was written down that spoke against publishing it. CI skips `real_encoder_matches_published` (`#[ignore]`), which passed
+in a manual release run on an M6 at `f53bfa9d7fb2ad04466b343d1b63133f84b4151f` with `LATTICE_E5_DIR` set.
 
 - D1 test `crates/encoder/src/tests.rs::the_crate_has_no_dependency`
-- D2 test `crates/encoder/src/tests.rs::softmax_and_gelu_are_close_to_their_definitions`
-- D2 test `crates/encoder/src/tests.rs::the_pieces_of_a_word_do_not_depend_on_the_text_before_it`
+- D1 test `crates/models/bert/encoder/src/tests.rs::the_shared_crate_is_the_only_dependency`
+- D2 test `crates/models/bert/encoder/src/tests.rs::softmax_and_gelu_are_close_to_their_definitions`
+- D2 test `crates/models/bert/encoder/src/tests.rs::the_pieces_of_a_word_do_not_depend_on_the_text_before_it`
 - D2 test `crates/models/bert/tests/encoder_file.rs::synthetic_encoder_matches_bert`
 - D2 test `crates/models/bert/tests/encoder_file.rs::real_encoder_matches_published`
 - D2 appendix 03
 - D2 appendix 04
-- D3 test `crates/encoder/src/tests.rs::a_vector_has_the_recorded_bits`
+- D3 test `crates/models/bert/encoder/src/tests.rs::a_vector_has_the_recorded_bits`
 - D3 test `crates/encoder/src/tests.rs::both_kinds_of_lanes_give_the_same_bits`
+- D3 test `crates/models/bert/encoder/src/tests.rs::every_kind_of_lanes_gives_the_same_bits`
 - D3 test `crates/encoder/src/lanes.rs::wide_tiles_match_every_bit_and_keep_the_stride`
 - D3 test `crates/encoder/src/lanes.rs::wide_weights_and_gelu_keep_the_four_lane_order`
 - D3 test `crates/encoder/src/tests.rs::the_matrix_unit_gives_the_bits_of_the_lanes`
-- D3 test `crates/encoder/src/tests.rs::both_paths_of_a_processor_with_a_matrix_unit_agree`
+- D3 test `crates/models/bert/encoder/src/tests.rs::both_paths_of_a_processor_with_a_matrix_unit_agree`
 - D3 test `crates/encoder/src/lanes.rs::a_thread_that_uses_the_matrix_unit_gets_the_lanes`
-- D4 test `crates/encoder/src/tests.rs::a_model_file_has_the_recorded_bytes`
-- D4 test `crates/encoder/src/tests.rs::half_precision_holds_a_weight_or_the_writer_refuses_it`
-- D4 test `crates/encoder/src/tests.rs::the_writer_refuses_an_id_without_a_word_row`
+- D4 test `crates/models/bert/encoder/src/tests.rs::a_model_file_has_the_recorded_bytes`
+- D4 test `crates/models/bert/encoder/src/tests.rs::half_precision_holds_a_weight_or_the_writer_refuses_it`
+- D4 test `crates/models/bert/encoder/src/tests.rs::the_writer_refuses_an_id_without_a_word_row`
 - D4 test `crates/models/bert/tests/encoder_file.rs::real_encoder_matches_published`
 - D4 appendix 01
-- D5 test `crates/encoder/src/tests.rs::a_damaged_file_is_refused_before_its_sizes_are_used`
-- D5 test `crates/encoder/src/tests.rs::a_damaged_table_is_refused`
-- D5 test `crates/encoder/src/tests.rs::the_writer_refuses_a_table_that_the_reader_would_refuse`
+- D5 test `crates/models/bert/encoder/src/tests.rs::a_damaged_file_is_refused_before_its_sizes_are_used`
+- D5 test `crates/models/bert/encoder/src/tests.rs::a_damaged_table_is_refused`
+- D5 test `crates/models/bert/encoder/src/tests.rs::the_writer_refuses_a_table_that_the_reader_would_refuse`
 - D6 appendix 02
-- D7 test `crates/encoder/src/tests.rs::threads_that_share_one_encoder_get_the_bits_of_one_thread`
-- D8 test `crates/encoder/src/tests.rs::a_long_text_is_cut_after_510_pieces`
-- D8 test `crates/encoder/src/tests.rs::the_number_of_pieces_is_that_of_the_whole_text`
-- D9 test `crates/encoder/src/tests.rs::a_vector_of_another_length_is_an_error`
+- D7 test `crates/models/bert/encoder/src/tests.rs::threads_that_share_one_encoder_get_the_bits_of_one_thread`
+- D8 test `crates/models/bert/encoder/src/tests.rs::a_long_text_is_cut_after_510_pieces`
+- D8 test `crates/models/bert/encoder/src/tests.rs::the_number_of_pieces_is_that_of_the_whole_text`
+- D9 test `crates/models/bert/encoder/src/tests.rs::a_vector_of_another_length_is_an_error`
 - D10 test `crates/encoder/src/tests.rs::only_the_lanes_allow_the_unsafe_lint`
 
 ## Open
 
-- D1: the split. Until it is done `lattice-encoder` holds both parts.
 - D11: the comparison over 2,048 texts.
 - D3: the time of one text against the existing encoder, on Linux on arm64. Issue 4132.
 - D3: the time of one text on an x86-64 processor without AVX2 and FMA. Issue 4132.

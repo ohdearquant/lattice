@@ -4,14 +4,13 @@
 //! same input, so a vector does not depend on the processor that made it.
 #![allow(unsafe_code)]
 
-use crate::forward::{Shape, layers};
 #[cfg(target_arch = "x86_64")]
 use crate::kernels::Block;
-use crate::kernels::{Output, Rows};
+use crate::kernels::{Gate, Rows};
 
 /// Where [`Lanes::multiply`] writes a product, for the `size` it gets.
 #[derive(Clone, Copy)]
-pub(crate) enum Layout {
+pub enum Layout {
     /// Rows that start `size` values apart.
     Rows,
     /// [`crate::kernels::PANEL`] columns of all `size` rows, then the next columns, as a second factor.
@@ -21,7 +20,7 @@ pub(crate) enum Layout {
     Turned,
 }
 
-pub(crate) trait Lanes: Copy {
+pub trait Lanes: Copy {
     /// Whether [`Lanes::multiply`] computes the products, from rows that [`Lanes::turn`] wrote as
     /// columns. Neither is called elsewhere.
     const MATRIX: bool = false;
@@ -51,7 +50,7 @@ pub(crate) trait Lanes: Copy {
         (Self::splat(0.0), blocks)
     }
     #[inline(always)]
-    fn gelu_pairs(blocks: &mut [[f32; 4]]) -> &mut [[f32; 4]] {
+    fn gelu_pairs<'a>(blocks: &'a mut [[f32; 4]], _gate: &Gate) -> &'a mut [[f32; 4]] {
         blocks
     }
     fn splat(x: f32) -> Self;
@@ -73,46 +72,70 @@ pub(crate) trait Lanes: Copy {
     fn sum(self) -> f32;
 }
 
-/// The forward pass, compiled for this processor.
-pub(crate) fn forward(
-    shape: Shape,
-    weights: &[f32],
-    hidden: Vec<f32>,
-    output: Output,
-    stop: &mut dyn FnMut() -> bool,
-) -> Option<Vec<f32>> {
+/// Work that is written once for all kinds of lanes.
+pub trait Pass {
+    type Out;
+    /// Mark it `#[inline(always)]`, and every function that it calls for its lanes as well: see
+    /// [`dispatch`]. It stays on its thread, because the matrix unit was checked for that one.
+    fn run<L: Lanes>(self) -> Self::Out;
+}
+
+/// Runs `pass`, compiled for this processor.
+pub fn dispatch<P: Pass>(pass: P) -> P::Out {
     #[cfg(target_arch = "aarch64")]
     {
-        #[cfg(target_os = "macos")]
-        if matrix::free() {
-            return layers::<Neon<true>>(shape, weights, hidden, output, stop);
+        if has_matrix_unit() {
+            return pass.run::<Neon<true>>();
         }
-        layers::<Neon<false>>(shape, weights, hidden, output, stop)
+        pass.run::<Neon<false>>()
     }
     #[cfg(target_arch = "x86_64")]
     {
         // A function or closure that is not inlined here is built without these two features and
         // calls the C library for each `mul_add`. `scripts/check-encoder-fma.sh` looks for one.
         #[target_feature(enable = "avx2,fma")]
-        fn fused(
-            shape: Shape,
-            weights: &[f32],
-            hidden: Vec<f32>,
-            output: Output,
-            stop: &mut dyn FnMut() -> bool,
-        ) -> Option<Vec<f32>> {
-            layers::<array::Quad<true>>(shape, weights, hidden, output, stop)
+        fn fused<P: Pass>(pass: P) -> P::Out {
+            pass.run::<array::Quad<true>>()
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             // SAFETY: the processor has both features.
-            unsafe { fused(shape, weights, hidden, output, stop) }
+            unsafe { fused(pass) }
         } else {
-            layers::<Plain>(shape, weights, hidden, output, stop)
+            pass.run::<Plain>()
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        layers::<Plain>(shape, weights, hidden, output, stop)
+        pass.run::<Plain>()
+    }
+}
+
+/// Runs `pass` on plain arrays. A test compares the other lanes with them.
+pub fn plain<P: Pass>(pass: P) -> P::Out {
+    pass.run::<Plain>()
+}
+
+/// Runs `pass` as [`dispatch`] does on a processor without a matrix unit. A test compares the two.
+pub fn without_matrix<P: Pass>(pass: P) -> P::Out {
+    #[cfg(target_arch = "aarch64")]
+    {
+        pass.run::<Neon<false>>()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dispatch(pass)
+    }
+}
+
+/// Whether [`dispatch`] uses a matrix unit on this thread now.
+pub fn has_matrix_unit() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        matrix::free()
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        false
     }
 }
 
@@ -275,7 +298,7 @@ pub(crate) mod matrix {
         {
             let rows = (count - group * PANEL).min(PANEL);
             let from = &a.data[group * PANEL * a.stride..][..(rows - 1) * a.stride + inner];
-            // SAFETY: `layers` runs with this type only where `free` was true. The loads cover
+            // SAFETY: `dispatch` runs with this type only where `free` was true. The loads cover
             // `inner` values of each of `rows` rows, all in `from`, and the stores all of `to`. The
             // unit is on only inside this block, which has one way out, so no compiled code runs in
             // its mode. Both switches clear the vector and predicate registers. All of them are
@@ -594,17 +617,14 @@ pub(crate) mod matrix {
     }
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 mod array {
     // Only the feature-checked dispatch in this module may select the wide implementation.
     #[derive(Clone, Copy)]
     pub(crate) struct Quad<const WIDE: bool>(pub(super) [f32; 4]);
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 pub(crate) type Plain = array::Quad<false>;
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 impl<const WIDE: bool> array::Quad<WIDE> {
     #[inline(always)]
     fn each(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
@@ -612,7 +632,6 @@ impl<const WIDE: bool> array::Quad<WIDE> {
     }
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
@@ -643,13 +662,13 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
 
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn gelu_pairs(blocks: &mut [[f32; 4]]) -> &mut [[f32; 4]] {
+    fn gelu_pairs<'a>(blocks: &'a mut [[f32; 4]], gate: &Gate) -> &'a mut [[f32; 4]] {
         if !WIDE {
             return blocks;
         }
         let (pairs, tail) = blocks.as_chunks_mut::<2>();
         // SAFETY: as in wide_tile, only the AVX2 and FMA path uses Quad<true>.
-        unsafe { avx_gelu(pairs) };
+        unsafe { avx_gelu(pairs, gate) };
         tail
     }
 
@@ -762,7 +781,7 @@ fn avx_weigh(pairs: &mut [[[f32; 4]; 2]], max: f32, scale: f32) -> [f32; 4] {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn avx_gelu(pairs: &mut [[[f32; 4]; 2]]) {
+fn avx_gelu(pairs: &mut [[[f32; 4]; 2]], gate: &Gate) {
     use std::arch::x86_64::*;
     let zero = _mm256_setzero_ps();
     for pair in pairs {
@@ -771,8 +790,8 @@ fn avx_gelu(pairs: &mut [[[f32; 4]; 2]]) {
         let v = unsafe { _mm256_loadu_ps(ptr) };
         // The second operand wins ties, so either signed zero becomes positive zero.
         let a = _mm256_max_ps(v, _mm256_sub_ps(zero, v));
-        let a = _mm256_min_ps(_mm256_set1_ps(5.5), a);
-        let [start, terms @ ..] = crate::kernels::GELU;
+        let a = _mm256_min_ps(_mm256_set1_ps(gate.end), a);
+        let [start, terms @ ..] = gate.terms;
         let mut root = _mm256_set1_ps(start);
         for c in terms {
             root = _mm256_fmadd_ps(root, a, _mm256_set1_ps(c));
@@ -830,6 +849,20 @@ fn wide_weights_and_gelu_keep_the_four_lane_order() {
         return;
     }
     type Wide = array::Quad<true>;
+    let gate = crate::kernels::Gate {
+        terms: [
+            -2.9588153e-07,
+            7.4795475e-06,
+            -6.0257604e-05,
+            3.4294928e-05,
+            1.5043626e-03,
+            -6.719559e-04,
+            -3.1928077e-02,
+            -9.145741e-02,
+            9.17004e-01,
+        ],
+        end: 5.5,
+    };
     let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
     let check = |input: &[f32], scale: f32| {
         for weights in [false, true] {
@@ -843,8 +876,8 @@ fn wide_weights_and_gelu_keep_the_four_lane_order() {
                 let right = weigh::<Wide>(&mut b[part], scale);
                 assert!(same(left, right), "sum at length {}", input.len());
             } else {
-                gelu::<Plain>(&mut a[part.clone()]);
-                gelu::<Wide>(&mut b[part]);
+                gelu::<Plain>(&mut a[part.clone()], &gate);
+                gelu::<Wide>(&mut b[part], &gate);
             }
             for (i, (x, y)) in a.into_iter().zip(b).enumerate() {
                 assert!(

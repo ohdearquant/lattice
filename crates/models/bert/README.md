@@ -122,7 +122,7 @@ Default set: `parallel`, `std`. Each description is the first sentence of the co
 ### Workspace dependencies
 
 - Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-inference-core`, `lattice-model-io` (no default features), `lattice-tokenizer` (no default features), `lattice-weights`
-- Dev-depends on: `lattice-encoder` (features `write`), `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
+- Dev-depends on: `lattice-encoder-e5-small` (features `write`), `lattice-model-io` (no default features; features `test-utils`), `lattice-weights` (features `test-utils`)
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional)
 
 <!-- generated:dependencies:end -->
@@ -135,8 +135,8 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-bert` or `
 
 - [ADR-009: Model Architecture Support (BERT and Qwen3)](../../../docs/adr/ADR-009-model-architectures.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../../docs/adr/ADR-103-inference-crate-decomposition.md)
-- [ADR-127: 8-bit projections for BERT encoders on aarch64](../../../docs/adr/ADR-127-q8-projections-for-bert-encoders.md)
 - [EMB0001: A sentence encoder with no outside packages](../../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
+- [EMB0005: Speed of encoding on the processor](../../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 
 <!-- generated:adrs:end -->
 
