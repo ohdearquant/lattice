@@ -2,13 +2,14 @@
 import csv
 import io
 import json
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from .build import RELEASES, release_error, shutil, snapshot, tree_id
-from .records import Different, Incomplete, covered, medians, outside_forward, paired, rotation, verdict
+from .records import Different, Incomplete, Unfinished, covered, medians, outside_forward, paired, rotation, verdict
 from .runner import ONNX, OPTIMIZER, Runner, attention, environment, optimizer_record
 
 
@@ -32,6 +33,12 @@ class Fake(Runner):
         self.serial += 1
         self.out.mkdir(exist_ok=True)
         engine, t = arm
+        if engine == "ort" and (self.fault == "stuck" and "text-split " in body and t == 2
+                                or self.fault == "stuck-one" and "ids 1 " in body and t == 1
+                                or self.fault == "stuck-late" and phase == "round-1" and "text-split " in body):
+            raise Unfinished("did not finish in 7 s")
+        if self.fault == "stuck-encoder" and engine == "encoder" and t == 2:
+            raise Unfinished("did not finish in 7 s")
         output = []
         rows = iter(body.splitlines())
         for header in rows:
@@ -135,6 +142,24 @@ def copies(root, out):
     require(not refused("again"))
 
 
+def stopped(out):
+    """The real launcher ends a worker at the limit and leaves a quick one alone."""
+    out.mkdir()
+    runner = Runner(SimpleNamespace(out=out, min_free_mib=1, step_limit=1))
+    runner.commands = {"encoder": [sys.executable, "-IBc", "import time; time.sleep(60)"],
+                       "copy": [sys.executable, "-IBc", "print(7)"]}
+    try:
+        runner.launch(("encoder", 1), "validate", "", lambda stream: stream.read())
+    except Unfinished as exc:
+        require(str(exc) == "did not finish in 1 s")
+    else:
+        raise AssertionError("a worker ran past the limit")
+    runner.args.step_limit = 60
+    require(runner.launch(("copy", 1), "validate", "", lambda stream: stream.read())[0] == "7\n")
+    events = [json.loads(line) for line in (out / "processes.jsonl").read_text().splitlines()]
+    require([(e["exit"], e.get("reason")) for e in events] == [(-9, "did not finish in 1 s"), (0, None)])
+
+
 def run(experiment, thread_counts):
     arms = list(range(17))
     for i in range(0, 8, 2):
@@ -160,6 +185,7 @@ def run(experiment, thread_counts):
     with tempfile.TemporaryDirectory() as tmp:
         releases(Path(tmp) / "source")
         copies(Path(tmp) / "source", Path(tmp) / "copies")
+        stopped(Path(tmp) / "stopped")
         env = environment(Path(tmp), 1, "openvino")
         require(env["OPENVINO_TELEMETRY_OPTOUT"] == env["HF_HUB_OFFLINE"] == "1")
 
@@ -181,7 +207,7 @@ def run(experiment, thread_counts):
             out = Path(tmp) / name
             args = SimpleNamespace(out=out, engines=["encoder", "ort", "ort-opt", "llama"], lengths=[12, 26, 512],
                                    role="query", batches=[8], batch_lengths=[26], mixed_size=2, llama_tokens=1024,
-                                   min_free_mib=1, threads=[1, 2],
+                                   min_free_mib=1, step_limit=7, threads=[1, 2],
                                    choices=choices, control_pairs=2 if choices else 0,
                                    primary="ids:L12", limits=[1, 1, 1, 1],
                                    rounds=8 if choices else 2, warmup=1, samples=2)
@@ -206,6 +232,12 @@ def run(experiment, thread_counts):
                 if fault == "wrong":
                     require(rc == 0 and detail.count("| vector check |") == 20 and "cosine 0" not in detail)
                     return out
+                if fault == "after-stuck":
+                    left = ("In the sweep onnxruntime did not finish in 7 s with 2 threads, in two attempts, for "
+                            "text:B2mix:split, text:B8L26:split.")
+                    require(rc == 0 and left in report and left in detail)
+                    require("| B2mix | onnxruntime | padded to longest | 2 |" in detail)
+                    return out
                 require("| B2mix | onnxruntime | split padded to longest | 2 |" in detail)
                 require("| B2mix | onnxruntime | one-by-one | 1 |" in detail)
                 require("†" in report and "encoder copy" in report)
@@ -217,6 +249,19 @@ def run(experiment, thread_counts):
                     if row["engine"] == "onnxruntime" and row["case"] == "ids:B8L26" and row["setting"] == "one":
                         require(row["vs_encoder"] == ("no clear difference" if fault else "faster"))
                         require(float(row["median_ratio"]) == 0.9)
+            if fault and fault.startswith("stuck"):
+                lost = [row for row in table if row["reason"]]
+                if fault == "stuck-encoder":
+                    require(rc == 1 and len(lost) == len(table) and not (out / "choices.json").exists())
+                elif fault == "stuck-one":
+                    require(rc == 0 and {row["engine"] for row in lost} == {"onnxruntime"})
+                    require(all("with one thread" in row["reason"] and not row["ms"] for row in lost))
+                else:
+                    # Only the two cases that stop again alone are lost, in the sweep and not as a failure.
+                    require(rc == 0 and [(row["threads"], row["method"]) for row in lost]
+                            == [("2", "text:B8L26:split"), ("2", "text:B2mix:split")])
+                    require(all(row["engine"] == "onnxruntime" and not row["ms"] for row in lost))
+                return out
             count = 100 if choices else 118
             require(len(table) == count and b"\r" not in (out / "table.csv").read_bytes())
             for boundary in ("ids", "text"):
@@ -258,10 +303,19 @@ def run(experiment, thread_counts):
         simulate("pack", "pack")
         simulate("wrong", "wrong")
         simulate("missing", "missing")
+        simulate("stuck-one", "stuck-one")
+        simulate("stuck-encoder", "stuck-encoder")
+        for fault in ("stuck", "stuck-late"):
+            frozen = simulate(fault, fault) / "choices.json"
+            record = json.loads(frozen.read_text())
+            require(record["best"]["ort"]["text:B2mix"]["best"] == [2, "text:B2mix"])
+            require([(row["engine"], row["threads"], row["case"]) for row in record["unfinished"]]
+                    == [("ort", 2, "text:B2mix:split"), ("ort", 2, "text:B8L26:split")])
+        simulate("after-stuck", "after-stuck", frozen)
         try:
             medians({}, {("ort", 1): {"ids:L12": 1}}, 1)
         except Incomplete:
             pass
         else:
             raise AssertionError("missing row went unnoticed")
-    print("Synthetic sweep, control, vector rejection and missing rows checked.")
+    print("Synthetic sweep, control, vector rejection, missing rows and stopped workers checked.")

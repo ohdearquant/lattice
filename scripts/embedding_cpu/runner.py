@@ -2,13 +2,15 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
+from threading import Event, Timer
 
 from . import host
 from .build import digest
-from .records import Different, Incomplete, check, parse
+from .records import Different, Incomplete, Unfinished, check, parse
 
 HERE = Path(__file__).resolve().parent
 GRAPHS = ("ort", "ort-opt", "torch", "openvino")
@@ -103,6 +105,7 @@ class Runner:
         self.isolated_rss = {}
         self.open_ns = {}
         self.forwards = {}
+        self.unfinished = {}
 
     def configure(self, engine):
         a = self.args
@@ -192,8 +195,19 @@ class Runner:
             inp.seek(0)
             with subprocess.Popen(cmd, stdin=inp, stdout=out, stderr=err, cwd=self.out,
                                   env=environment(self.out, intra, engine)) as proc:
+                expired = Event()
+
+                def stop(pid=proc.pid):
+                    expired.set()
+                    # Popen.kill would poll, and could reap the child before wait4 does.
+                    os.kill(pid, signal.SIGKILL)
+
+                timer = Timer(self.args.step_limit, stop)
+                timer.daemon = True
+                timer.start()
                 # wait4 attributes the high-water mark to this child, not the largest previous child.
                 _, status, usage = os.wait4(proc.pid, 0)
+                timer.cancel()
                 proc.returncode = os.waitstatus_to_exitcode(status)
             err.flush()
             rss = usage.ru_maxrss * (1 if host.MAC else 1024)
@@ -218,7 +232,12 @@ class Runner:
             if engine == "llama":
                 event.setdefault("settings", {})["attention"] = attention(lines)
             event["isa"] = isa
+            stopped = expired.is_set() and proc.returncode == -signal.SIGKILL
+            if stopped:
+                event["reason"] = f"did not finish in {self.args.step_limit} s"
             append(self.out / "processes.jsonl", event)
+            if stopped:
+                raise Unfinished(event["reason"])
             if proc.returncode == 77:
                 raise Unavailable("not installed")
             if proc.returncode:
@@ -267,9 +286,27 @@ class Runner:
         keys = list(reversed(spec)) if reverse else spec
         result = {}
         for parallel in ((True, False) if reverse else (False, True)):
-            group = {k: spec[k] for k in keys if (":split" in k) == parallel}
+            known = self.unfinished.get(arm, {})
+            group = {k: spec[k] for k in keys if (":split" in k) == parallel and k not in known}
             if group:
-                result.update(self.subset(arm, phase, group, samples, warm, parallel))
+                result.update(self.attempt(arm, phase, group, samples, warm, parallel))
+        return result
+
+    def attempt(self, arm, phase, group, samples, warm, split):
+        """After a stopped worker each of its cases gets one run alone. A sweep drops what stops again."""
+        try:
+            return self.subset(arm, phase, group, samples, warm, split)
+        except Unfinished:
+            if arm[0] == "encoder":
+                raise
+        result = {}
+        for key, n in group.items():
+            try:
+                result.update(self.subset(arm, phase, {key: n}, samples, warm, split))
+            except Unfinished as exc:
+                if self.args.choices:
+                    raise
+                self.unfinished.setdefault(arm, {})[key] = str(exc)
         return result
 
     def subset(self, arm, phase, spec, samples, warm, split):

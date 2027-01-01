@@ -7,6 +7,10 @@ class Incomplete(ValueError):
     pass
 
 
+class Unfinished(Incomplete):
+    pass
+
+
 class Different(ValueError):
     pass
 
