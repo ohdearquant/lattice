@@ -741,7 +741,7 @@ Default set: `sqlite`, `std`. Each description is the first sentence of the comm
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-tune` or `crates/tune/`:
 
 <details>
-<summary>42 ADRs</summary>
+<summary>41 ADRs</summary>
 
 - [ADR-020: Neural Network Primitives](../../docs/adr/ADR-020-neural-net-primitives.md)
 - [ADR-023: Activation Functions](../../docs/adr/ADR-023-activation-functions.md)
@@ -766,7 +766,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-tune` or `crates
 - [ADR-064: CI Gate Taxonomy and Promotion Policy](../../docs/adr/ADR-064-ci-gate-taxonomy.md)
 - [ADR-077: Pruning + Distillation Priority (Metal + CPU)](../../docs/adr/ADR-077-pruning-distill-priority.md)
 - [ADR-079: Adaptive Micro-LoRA Brain — the Composed Train → Govern → Compose → Route → Consume Loop](../../docs/adr/ADR-079-adaptive-micro-lora-brain.md)
-- [ADR-083: Backward SIMD Dispatch Contract](../../docs/adr/ADR-083-backward-simd-dispatch.md)
 - [ADR-087: bench-compare gate calibration, coverage, and admissible structural proof](../../docs/adr/ADR-087-bench-compare-gate-calibration-and-coverage.md)
 - [ADR-091: Learned mixture weights over a resident LoRA pool](../../docs/adr/ADR-091-learned-mixture-weights.md)
 - [ADR-094: Where the routing code lives, and what feeds it](../../docs/adr/ADR-094-where-the-routing-code-lives.md)
