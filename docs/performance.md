@@ -9,6 +9,9 @@ tables too.
 Measured on 2027-01-01 (UTC) with [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3),
 384 dimensions. This is one machine. These numbers say nothing about other processors.
 
+We ran nothing else on the machine during the measurement. On macOS the script only keeps other measurements out. It
+does not record load, clock speed or temperature, so this page cannot show them.
+
 - **One thread, one text:** `lattice-encoder` was faster than the four other engines at every length. They took 1.26
   to 6.95 times as long.
 - **Any number of threads, one text:** `lattice-encoder` runs one text on one thread, so it falls behind as texts get
@@ -16,8 +19,9 @@ Measured on 2027-01-01 (UTC) with [multilingual-e5-small](https://huggingface.co
   faster, and ONNX Runtime took 21.2 ms against 39.1 ms.
 - **32 texts, one thread:** `lattice-embed` was the fastest for texts of 26 and 100 tokens. PyTorch was also faster
   than `lattice-encoder` at 26 tokens.
-- **32 texts, any number of threads:** `lattice-encoder` was the fastest for mixed lengths. For texts of 26 and 100
-  tokens there was no clear difference from ONNX Runtime with the published file, or from PyTorch at 100 tokens.
+- **32 texts, any number of threads:** `lattice-encoder` was the fastest for mixed lengths. There was no clear
+  difference from ONNX Runtime with either file for texts of 26 tokens, or from ONNX Runtime with the published file and
+  PyTorch for texts of 100 tokens.
 
 Times are milliseconds for the whole call, all texts of a batch together. The columns give the number of tokens in the
 text, including the prefix and the two special tokens. "32 x 26" is a batch of 32 texts of 26 tokens. "32 mixed"
