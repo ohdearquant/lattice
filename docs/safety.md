@@ -27,8 +27,8 @@ Counts are recorded in each crate's top-level `lib.rs` comment and updated on ea
 | `lattice-inference`        | 153             | SIMD matmul/attention kernels (AVX2, NEON, Metal FFI), mmap tensor slices, f16 bit-casts |
 | `lattice-embed`            | 30              | SIMD intrinsic calls (AVX-512, AVX2, NEON), including quantization kernels               |
 | `lattice-weights`          | 40              | Storage, SIMD, mmap checks and two snapshot volume queries, including test sites         |
-| `lattice-encoder`          | 32              | NEON lanes, AVX2 kernels and Apple matrix unit, all in `lanes.rs`                        |
-| `lattice-encoder-e5-small` | 0               | `forbid(unsafe_code)`, its kernels are in `lattice-encoder`                              |
+| `lattice-encoder`          | 29              | NEON lanes, AVX2 kernels and Apple matrix unit, all in `lanes.rs`                        |
+| `lattice-encoder-e5-small` | 3               | GELU on eight lanes of AVX2, in `gelu.rs`; the other kernels are in `lattice-encoder`    |
 | `lattice-fann`             | 0               | No unsafe — all operations are safe Rust                                                 |
 | `lattice-transport`        | 0               | No unsafe — pure safe Rust math                                                          |
 | `lattice-tune`             | 0               | No unsafe                                                                                |

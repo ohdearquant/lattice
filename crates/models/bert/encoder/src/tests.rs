@@ -1,8 +1,9 @@
 use crate::file::widen;
-use crate::forward::{GELU, Layers, Output, Shape, forward, pool};
+use crate::forward::{Layers, Output, Shape, forward, pool, weigh_turned};
+use crate::gelu::gelu;
 use crate::write::{Dense, Layer, Parts, narrow, write};
 use crate::{Encoder, Error, MAX_PIECES, Role, Tokenizer};
-use lattice_encoder::kernels::{gelu, weigh};
+use lattice_encoder::kernels::{PANEL, weigh};
 use lattice_encoder::lanes::{Lanes, Pass, dispatch, has_matrix_unit, plain, without_matrix};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -27,13 +28,23 @@ impl Pass for Weigh<'_> {
     }
 }
 
+struct WeighTurned<'a>(&'a mut [f32], usize, &'a mut [f32; PANEL]);
+
+impl Pass for WeighTurned<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        weigh_turned::<L>(self.0, self.1, 0.5, self.2);
+    }
+}
+
 struct Gelu<'a>(&'a mut [f32]);
 
 impl Pass for Gelu<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        gelu::<L>(self.0, &GELU);
+        gelu::<L>(self.0);
     }
 }
 
@@ -349,7 +360,7 @@ fn a_vector_has_the_recorded_bits() {
         encoder.tokenize(Role::Query, "ab  é<pad>x").unwrap(),
         [0, 8, 9, 4, 7, 4, 10, 1, 4, 3, 2]
     );
-    // Recorded once. Every processor has to give these bits.
+    // Recorded once. Today's kernels give these bits on every processor that was measured.
     let digests = [
         (Role::Query, "ab  é<pad>x"),
         (Role::Passage, ""),
@@ -783,6 +794,77 @@ fn softmax_and_gelu_are_close_to_their_definitions() {
             (f64::from(y) - exact).abs() < 1.6e-7 * x.abs().max(1.0),
             "{x}"
         );
+    }
+}
+
+#[test]
+fn softmax_of_turned_rows_gives_the_same_bits() {
+    let mut noise = Noise(3);
+    for columns in [1, 2, 3, 4, 5, 7, 8, 16, 33, 100] {
+        for rows in 1..=PANEL {
+            let mut group = vec![0.0; columns * PANEL];
+            let mut expected = Vec::new();
+            let mut sums = [0.0; PANEL];
+            for row in 0..rows {
+                let mut scores: Vec<f32> = noise.values(columns).iter().map(|x| x * 40.0).collect();
+                for (block, x) in group.chunks_exact_mut(PANEL).zip(&scores) {
+                    block[row] = *x;
+                }
+                let sum = without_matrix(Weigh(&mut scores));
+                expected.push((scores, sum));
+            }
+            without_matrix(WeighTurned(&mut group, rows, &mut sums));
+            for (row, (weights, sum)) in expected.iter().enumerate() {
+                let got: Vec<f32> = group.iter().skip(row).step_by(PANEL).copied().collect();
+                assert_eq!(bits(&got), bits(weights), "row {row} of {rows}, {columns}");
+                assert_eq!(
+                    sums[row].to_bits(),
+                    sum.to_bits(),
+                    "row {row} of {rows}, {columns}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_gelu_has_the_same_bits_on_every_kind_of_lanes() {
+    let bits = |x: f32| if x.is_nan() { u32::MAX } else { x.to_bits() };
+    let check = |input: &[f32]| {
+        let mut expected = input.to_vec();
+        let mut got = input.to_vec();
+        plain(Gelu(&mut expected));
+        without_matrix(Gelu(&mut got));
+        for (i, (x, y)) in got.into_iter().zip(expected).enumerate() {
+            assert_eq!(bits(x), bits(y), "{} of {}", i, input.len());
+        }
+    };
+    let inputs: Vec<f32> = Noise(5).values(1536).iter().map(|x| x * 12.0).collect();
+    for count in (0..=36).chain([64, 128, 252, 256, 508, 512, 1536]) {
+        check(&inputs[..count]);
+    }
+    let mut edge = [
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        5.5,
+        -5.5,
+        5.5_f32.next_up(),
+        5.5_f32.next_down(),
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for _ in 0..edge.len() {
+        check(&edge);
+        for i in 0..edge.len() {
+            let mut row = edge;
+            row[i] = f32::NAN;
+            check(&row);
+        }
+        edge.rotate_left(1);
     }
 }
 

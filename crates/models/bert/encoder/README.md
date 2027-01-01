@@ -17,7 +17,8 @@ fn main() -> Result<(), lattice_encoder_e5_small::Error> {
 }
 ```
 
-- **The same bits everywhere.** One model file and one text give the same vector on every processor and thread.
+- **The same vector everywhere.** One model file and one text give the same bits on every thread. Between two kinds of
+  processor each number agrees within 2e-6. Those measured so far give equal bits.
 - **One model file.** The crate reads a converted file, not the published ones. See
   [Making the model file](#making-the-model-file).
 - **The caller owns threads, digests and logs.** Several threads can share one encoder. Check the digest of the model

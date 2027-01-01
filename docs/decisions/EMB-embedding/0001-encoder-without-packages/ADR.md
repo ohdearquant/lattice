@@ -19,14 +19,19 @@ Give an application that accepts no outside packages a small encoder that turns 
 multilingual-e5-small. It builds with the standard library alone, and one person can read all of its source before they
 take it. Its vectors are the ones the published model gives, up to rounding.
 
-The encoder is published, so that such an application can take it from crates.io (D11). A crate that serves one model
-lives in the folder of that model (D1). The default model of khive OS is another one, EmbeddingGemma 2,
-in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md). What two models share stays in `crates/encoder`, outside
-the folders of the models. That is more than was asked, and the owner can overrule it.
+Code that serves one model lives in the crate of that model (D1). The default model of khive OS is another one,
+EmbeddingGemma 2, in [EMB0009](../0009-embeddinggemma-2-without-packages/ADR.md). What both models use is in
+`crates/encoder`.
 
-This record was changed on 2027-01-01. D1 was written again: until then one crate held the model and the shared parts,
-and now a second model needs the shared parts. D11 is new: the encoder was left out of 0.23.0 and 0.24.0, and no record
-gave a reason.
+This record was changed on 2027-01-01. Each decision now says where it comes from. What changed:
+
+- D1: one crate held the model and the shared parts. Now each model has its own, and a feature that is off by default
+  may use the graphics processor of an Apple machine.
+- D3: equal bits were promised on every processor. Nothing outside this record asked for that, and it ruled out faster
+  kernels and the graphics processor. Equal bits now hold on one backend, and a limit holds between two.
+- D6: the word rows could only be read from the file. A mapped form may now stand beside that.
+- D10 is struck. It kept all unsafe code of a crate in one file, and so kept the GELU of one model in the shared crate.
+- D11 is new, and says what a release note names. None of these crates is published.
 
 ## Context
 
@@ -59,19 +64,20 @@ and the writer for it. A model that is built in another way gets a crate in its 
 
 `lattice-encoder` in `crates/encoder` holds what two models use: the arithmetic on the lanes and on the matrix unit,
 reading, checking and writing the tables of a file, and the strict entry point. It names no model and its list of
-dependencies is empty. A part goes there when a second model uses it, and not before.
-The shared matrix product can read a second storage width for its weights even when only one model uses that width,
-as EmbeddingGemma 2 alone does today with BF16.
+dependencies is empty. What one model alone uses belongs in the crate of that model. The GELU is such a part: this model
+takes the exact form and EmbeddingGemma 2 the tanh form, with another polynomial.
 
-A model crate depends on `lattice-encoder` and on nothing else. Below, "the crate" means the two together, as an
-application takes them. They build on Unix systems, because they read their file at given positions.
+In its default build a model crate depends on `lattice-encoder` and on nothing else. A feature that is off by default
+may add what the graphics processor of an Apple machine needs. Below, "the crate" means the model crate and the shared
+one together, as an application takes them. They build on Unix systems, because they read their file at given positions.
 
 The split changes no bit of a vector of multilingual-e5-small, no byte of its file and no name of its vector space. The
 names, arguments and errors that a caller uses stay too, so a caller changes the name of the crate and nothing else.
 
-Violated when: a manifest names a dependency other than `lattice-encoder`, `lattice-encoder` names a model or has a part
-that only one model uses except for the second weight width of the shared matrix product, or a crate has a setting
-that no supported model uses.
+Comes from: the instruction.
+
+Violated when: the default build of a model crate takes a dependency other than `lattice-encoder`, `lattice-encoder`
+names a model, or a crate has a setting that no supported model uses.
 
 ### D2: The vectors are those of the published model, up to rounding
 
@@ -88,12 +94,20 @@ and that moved the numbers of the five vectors by up to 2e-4. It computes the ex
 the scores of the pieces in `f32`. With such sums 8 of 33,777 real texts got other pieces. This crate did both at first
 and gave them up before any vector was stored.
 
+Comes from: the instruction, and the two differences above, which were measured in appendices 03 and 04.
+
 Violated when: one text gives another piece, or one number of a vector lies further away.
 
-### D3: The same file and the same text give the same bits on every processor
+### D3: The same bits on one backend, and a limit between two
 
-Vectors written on one machine are searched on another. So the arithmetic is written once, over four lanes of `f32`,
-with one order for all additions and with products that are added in a single rounding. The lanes exist twice: with NEON
+The same file and the same text give the same bits on every run and every thread of one backend. A backend is one way to
+compute on one kind of processor. Vectors written on one machine are searched on another, so between two backends each
+number of a vector differs by at most 2e-6, the limit of
+[EMB0009/D3](../0009-embeddinggemma-2-without-packages/ADR.md). Where a measurement finds equal bits between two
+backends, it is reported. Nothing depends on it, and a faster kernel within the limit may change the bits.
+
+Today's kernels give equal bits on every processor that was measured. The arithmetic is written once, over four lanes of
+`f32`, with one order for all additions and with products that are added in a single rounding. The lanes exist twice: with NEON
 instructions, and in plain Rust for every other processor. On x86-64 the plain form is compiled a second time for AVX2
 and FMA, which changes the speed and not the bits. In that build the matrix products, the exponential and the GELU are
 written once more, for eight values at a time. The exponential and the GELU take the same constants as the plain form,
@@ -108,12 +122,18 @@ the vectors of the unit do not hold 16 values, or when the calling thread has wo
 a call grows by the rows that the unit reads as columns, about 0.8 MB for 512 pieces.
 
 The exponential and the GELU are computed in the crate, because the mathematical library of a system may round in its
-own way. The name of the vector space (D9) therefore names no processor.
+own way. The name of the vector space (D9) names no processor, because vectors within the limit can be compared.
 
 The promise is about numbers, not about the bits inside a NaN, and it does not cover a process that has changed how its
 processor rounds.
 
-Violated when: a processor gives other bits for the texts whose bits the tests have recorded.
+The tests record the bits of today's kernels. They show a change that nobody meant to make. A change that is meant, and
+that stays within D2, records new bits.
+
+Comes from: equal bits on one backend are a choice of this record, and the tests hold it. The limit comes from the
+measurement in [EMB0009, appendix 02](../0009-embeddinggemma-2-without-packages/appendix/02-limit-against-the-reference.md).
+
+Violated when: two runs on one backend give other bits, or a number differs by more than 2e-6 between two backends.
 
 ### D4: One model file, with the same bytes from every run
 
@@ -129,6 +149,9 @@ reader would refuse.
 
 The tokenizer keeps some characters together before it looks them up. Which ones is data in the file, as ranges of
 characters with their classes. The crate holds no Unicode table.
+
+Comes from: the instruction allows no package that reads JSON, base64 or Unicode tables. Half precision comes from
+appendix 01. Equal bytes from every run are a choice of this record, and the tests hold it.
 
 Violated when: two runs of the writer give different bytes, or the crate reads a published file.
 
@@ -148,6 +171,8 @@ deep.
 The reader does not find a changed weight, or a changed entry that leaves a table in order. Those give a wrong vector,
 wrong pieces or an error. The digest of the file finds them, and D7 leaves that to the caller.
 
+Comes from: a choice of this record, and the tests hold it.
+
 Violated when: a file with one wrong size of a table or with a table out of order is opened, or memory is reserved for a
 size before it is compared.
 
@@ -156,16 +181,25 @@ size before it is compared.
 Opening a file reads everything but the word rows. Each text then reads the rows of its own pieces from the open file.
 On a Linux system on arm64, 17 rows of the published file, which are twice as long, took 0.43 ms from the disk and
 0.0045 ms from memory ([appendix 02](appendix/02-word-rows.md)). The crate has no function that reads the table ahead,
-because a caller that computes the digest of the file has just read all of it. The crate maps no memory, so a file that
-gets shorter gives an error and does not end the process.
+because a caller that computes the digest of the file has just read all of it. In this form the crate maps no memory, so
+a file that gets shorter gives an error and does not end the process.
 
-Violated when: the memory of an open encoder grows with the number of its word rows.
+A mapped form of the word rows may stand beside this one. Apple silicon is the reason: on an M6 a row that was not in
+memory took about 250 microseconds, ten times as long as on Linux. In a mapped file that gets shorter, a read ends the
+process, so the caller chooses that form and keeps the file unchanged. No crate has it yet. The caller can also keep all
+rows in memory, with `Snapshot` of the strict entry point.
+
+Comes from: the measurement in appendix 02.
+
+Violated when: the memory of an open encoder grows with the number of its word rows, and the caller did not choose that.
 
 ### D7: The caller owns threads, digests and logs
 
 `encode` runs on the thread that calls it. Several threads can share one encoder, and each gets the bits that one thread
 gets. The crate starts no thread, keeps no global state, writes no log and computes no digest. A fault comes back as an
 error.
+
+Comes from: a choice of this record. A test holds the part about shared encoders.
 
 Violated when: a call starts a thread or prints, or a thread that shares an encoder gets other bits.
 
@@ -179,6 +213,8 @@ that it cut. `pieces` gives the number of pieces of a text with its role before 
 A text is normalized and divided before the cut, so the time and the memory of a call grow with the length of its text,
 and an application that takes texts from outside limits them itself.
 
+Comes from: the 512 positions of the model, and the way `lattice-model-bert` cuts.
+
 Violated when: a long text keeps other pieces than its first 510, or `pieces` gives another number than the whole text
 has.
 
@@ -190,29 +226,30 @@ revision, the pooling, the size and the number format. An application stores it 
 vectors with equal names. A call returns a vector of length 1 or an error, so a file whose weights give no such vector
 puts nothing into an index.
 
+Comes from: the two prefixes are in the description of the published model. The name of the space and the check of the
+length are choices of this record, and a test holds the second.
+
 Violated when: a text can be encoded without a role, or a call returns a vector of another length.
 
-### D10: Unsafe code in one file
+### D10: Unsafe code in one file of a crate (struck)
 
-`lanes.rs` holds the NEON instructions, the AVX2 kernels, the call of the AVX2 build, the assembly for the matrix unit
-with the system call that asks for it, and all unsafe code of the crate. The compiler refuses unsafe code in every other
-file.
+Struck on 2027-01-01. The number is not used again. Unsafe code in these crates follows KRN0001/D5, as everywhere in
+lattice: a safe function stands before every unsafe one. The compiler refuses unsafe code in each crate, except where a
+file or a module allows it by name.
 
-It belongs to `lattice-encoder`. A model crate has no unsafe code at all.
+### D11: A release note names a crate that it leaves out
 
-Violated when: another file of one of the crates allows unsafe code.
+When a version of lattice leaves one of these crates out, its release note says why in the same line. No crate of this
+record is published today.
 
-### D11: Published, after a comparison wider than ten texts
+A comparison wider than ten texts is still to be made: 2,048 texts, encoded with the crate and with `transformers` in 32
+bits. They reach from one piece to 512, in both roles, in English, Chinese and other languages, with program code and
+with texts of rare characters. The limit is the one of D2, 1e-6 for each number. It was set before the comparison and is
+not changed by it.
 
-Both crates are published on crates.io with every version of lattice. Before the first time, and again after a change to
-the arithmetic or to the word pieces, 2,048 texts are encoded with the crate and with `transformers` in 32 bits. They
-reach from one piece to 512, in both roles, in English, Chinese and other languages, with program code and with texts of
-rare characters. The limit is the one of D2, 1e-6 for each number. It was set before the comparison and is not changed
-by it.
+Comes from: 0.23.0 and 0.24.0 left the encoder out and gave no reason.
 
-When a version of lattice leaves a crate out, its release note says why in the same line.
-
-Violated when: a version is published without the comparison, or a release note leaves a crate out without a reason.
+Violated when: a release note leaves a crate out without a reason.
 
 ## The strict entry point
 
@@ -260,11 +297,11 @@ boundary at 512, cancellation and both normalization rules.
   unsafe code then exist twice and have to be checked twice.
 - **Read the published files.** It saves the writer. It puts a JSON parser, base64 and Unicode tables into the crate,
   and every start parses 17 MB of JSON.
-- **Map the file into memory.** It saves the copy of the layers. It needs unsafe code, and a file that gets shorter
-  while it is mapped ends the process.
+- **Map the whole file into memory.** It saves the copy of the layers. It needs unsafe code, and a file that gets shorter
+  while it is mapped ends the process. D6 leaves room for a mapped form of the word rows.
 - **Weights in full precision.** The file took 481,444,351 bytes instead of 246,827,263, with the same vectors.
-- **The matrix products of the Accelerate library.** It uses the same unit and comes with macOS. It does not promise
-  equal bits on another processor or system.
+- **The matrix products of the Accelerate library.** It uses the same unit and comes with macOS. It was left
+  out because it does not promise equal bits on another system. D3 no longer asks for them.
 - **Weights in 8 bits.** They would make the file smaller and the matrix products faster. They change the vectors, so
   they need a measurement of quality of their own. The file has a version, so they can come later.
 - **The vectors of the existing encoder.** For equal bits this crate would need its matrix kernel of each system. Its
@@ -285,8 +322,7 @@ boundary at 512, cancellation and both normalization rules.
 
 ## Evidence
 
-The published comparison covers five queries and five passages. The crate was left out of 0.23.0 and 0.24.0, and nothing
-was written down that spoke against publishing it. CI skips `real_encoder_matches_published` (`#[ignore]`), which passed
+The published comparison covers five queries and five passages. CI skips `real_encoder_matches_published` (`#[ignore]`), which passed
 in a manual release run on an M6 at `f53bfa9d7fb2ad04466b343d1b63133f84b4151f` with `LATTICE_E5_DIR` set.
 
 - D1 test `crates/encoder/src/tests.rs::the_crate_has_no_dependency`
@@ -301,7 +337,8 @@ in a manual release run on an M6 at `f53bfa9d7fb2ad04466b343d1b63133f84b4151f` w
 - D3 test `crates/encoder/src/tests.rs::both_kinds_of_lanes_give_the_same_bits`
 - D3 test `crates/models/bert/encoder/src/tests.rs::every_kind_of_lanes_gives_the_same_bits`
 - D3 test `crates/encoder/src/lanes.rs::wide_tiles_match_every_bit_and_keep_the_stride`
-- D3 test `crates/encoder/src/lanes.rs::wide_weights_and_gelu_keep_the_four_lane_order`
+- D3 test `crates/encoder/src/lanes.rs::wide_weights_keep_the_four_lane_order`
+- D3 test `crates/models/bert/encoder/src/tests.rs::the_gelu_has_the_same_bits_on_every_kind_of_lanes`
 - D3 test `crates/encoder/src/tests.rs::the_matrix_unit_gives_the_bits_of_the_lanes`
 - D3 test `crates/models/bert/encoder/src/tests.rs::both_paths_of_a_processor_with_a_matrix_unit_agree`
 - D3 test `crates/encoder/src/lanes.rs::a_thread_that_uses_the_matrix_unit_gets_the_lanes`
@@ -318,7 +355,6 @@ in a manual release run on an M6 at `f53bfa9d7fb2ad04466b343d1b63133f84b4151f` w
 - D8 test `crates/models/bert/encoder/src/tests.rs::a_long_text_is_cut_after_510_pieces`
 - D8 test `crates/models/bert/encoder/src/tests.rs::the_number_of_pieces_is_that_of_the_whole_text`
 - D9 test `crates/models/bert/encoder/src/tests.rs::a_vector_of_another_length_is_an_error`
-- D10 test `crates/encoder/src/tests.rs::only_the_lanes_allow_the_unsafe_lint`
 
 ## Open
 
@@ -328,6 +364,7 @@ in a manual release run on an M6 at `f53bfa9d7fb2ad04466b343d1b63133f84b4151f` w
 - D3: a run of the recorded texts on Linux on arm64 itself. Issue 4132.
 - D3: a machine of the hosted checks with a matrix unit. Without one its three tests say so and pass. Issue 4133.
 - D6: word rows of 768 bytes from a slow disk. Issue 4132.
+- D6: the time and the memory of a mapped form of the word rows.
 
 ## References
 

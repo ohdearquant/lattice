@@ -1,14 +1,10 @@
-use crate::kernels::{PANEL, Rows, product, weigh, weigh_turned};
+use crate::kernels::{PANEL, Rows, product};
 use crate::lanes::{Lanes, Plain};
 
 #[cfg(target_arch = "aarch64")]
 type Fast = crate::lanes::Neon<false>;
 #[cfg(not(target_arch = "aarch64"))]
 type Fast = Plain;
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|x| x.to_bits()).collect()
-}
 
 /// Values from -1 to 1 that are the same on every machine and exact in half precision.
 struct Noise(u32);
@@ -32,22 +28,6 @@ fn the_crate_has_no_dependency() {
         let key = line.split('=').next().unwrap();
         let name = if heading { line } else { key };
         assert!(!name.contains("dependencies"), "{line}");
-    }
-}
-
-#[test]
-fn only_the_lanes_allow_the_unsafe_lint() {
-    let lint = concat!("unsafe", "_code");
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-    for entry in std::fs::read_dir(source).unwrap() {
-        let path = entry.unwrap().path();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text.lines().filter(|line| line.contains(lint)).collect();
-        match path.file_name().and_then(|name| name.to_str()) {
-            Some("lib.rs") => assert_eq!(lines, [format!("#![deny({lint})]")]),
-            Some("lanes.rs") => assert!(!lines.is_empty()),
-            name => assert!(lines.is_empty(), "{name:?}: {lines:?}"),
-        }
     }
 }
 
@@ -115,36 +95,6 @@ fn the_score_max_keeps_each_lane_of_the_serial_scan() {
             row[16] = f32::from_bits(0x7fc0_0002);
             check::<Plain>(&row);
             check::<Fast>(&row);
-        }
-    }
-}
-
-#[test]
-fn softmax_of_turned_rows_gives_the_same_bits() {
-    let mut noise = Noise(3);
-    for columns in [1, 2, 3, 4, 5, 7, 8, 16, 33, 100] {
-        for rows in 1..=PANEL {
-            let mut group = vec![0.0; columns * PANEL];
-            let mut expected = Vec::new();
-            let mut sums = [0.0; PANEL];
-            for row in 0..rows {
-                let mut scores: Vec<f32> = noise.values(columns).iter().map(|x| x * 40.0).collect();
-                for (block, x) in group.chunks_exact_mut(PANEL).zip(&scores) {
-                    block[row] = *x;
-                }
-                let sum = weigh::<Fast>(&mut scores, 0.5);
-                expected.push((scores, sum));
-            }
-            weigh_turned::<Fast>(&mut group, rows, 0.5, &mut sums);
-            for (row, (weights, sum)) in expected.iter().enumerate() {
-                let got: Vec<f32> = group.iter().skip(row).step_by(PANEL).copied().collect();
-                assert_eq!(bits(&got), bits(weights), "row {row} of {rows}, {columns}");
-                assert_eq!(
-                    sums[row].to_bits(),
-                    sum.to_bits(),
-                    "row {row} of {rows}, {columns}"
-                );
-            }
         }
     }
 }

@@ -83,6 +83,22 @@ pub(crate) fn widen(half: [u8; 2]) -> f32 {
     f32::from_bits(size.to_bits() | (half & 0x8000) << 16)
 }
 
+/// Reads `count` numbers in blocks and hands each to `put` with its index.
+fn visit(
+    from: &mut Reader<impl FnMut(&[u8])>,
+    count: usize,
+    mut put: impl FnMut(usize, u32) -> Result<(), Error>,
+) -> Result<(), Error> {
+    const BLOCK: usize = 1 << 14;
+    for base in (0..count).step_by(BLOCK) {
+        let block = from.bytes(4 * (count - base).min(BLOCK))?;
+        for (i, bytes) in block.as_chunks().0.iter().enumerate() {
+            put(base + i, u32::from_le_bytes(*bytes))?;
+        }
+    }
+    Ok(())
+}
+
 impl Encoder {
     /// Reads a model file, all but its word rows.
     ///
@@ -136,7 +152,7 @@ impl Encoder {
                 return Err(Error::File(TRIE));
             }
             let mut terminal = vec![0; nodes];
-            from.visit_numbers(edges, |i, child| {
+            visit(&mut from, edges, |i, child| {
                 if child as usize >= nodes {
                     return Err(Error::File(TRIE));
                 }
@@ -144,7 +160,7 @@ impl Encoder {
                 terminal[i] = (child >> CHILD_LOW) << BITS;
                 Ok(())
             })?;
-            from.visit_numbers(nodes, |i, id| {
+            visit(&mut from, nodes, |i, id| {
                 if id != u32::MAX && id as usize >= pieces {
                     return Err(Error::File("a piece has no word row"));
                 }
@@ -155,9 +171,9 @@ impl Encoder {
         } else {
             (from.numbers(edges)?, from.numbers(nodes)?)
         };
-        let scores = from.floats(pieces)?;
+        let scores = from.values(pieces, f32::from_le_bytes)?;
         let added = from.numbers(added)?;
-        let positions = from.floats(POSITIONS * shape.width)?;
+        let positions = from.values(POSITIONS * shape.width, f32::from_le_bytes)?;
         let weights = from.values(shape.weights(), widen)?;
 
         // Packed terminal IDs were checked before merging.

@@ -1,4 +1,4 @@
-//! Four `f32` lanes, and all unsafe code of this crate.
+//! Four `f32` lanes, with NEON, AVX2 and the matrix unit of Apple processors.
 //!
 //! The kernels are written once over [`Lanes`]. Both implementations give the same bits for the
 //! same input, so a vector does not depend on the processor that made it.
@@ -6,7 +6,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use crate::kernels::Block;
-use crate::kernels::{Gate, Rows};
+use crate::kernels::Rows;
 
 /// Where [`Lanes::multiply`] writes a product, for the `size` it gets.
 #[derive(Clone, Copy)]
@@ -24,6 +24,8 @@ pub trait Lanes: Copy {
     /// Whether [`Lanes::multiply`] computes the products, from rows that [`Lanes::turn`] wrote as
     /// columns. Neither is called elsewhere.
     const MATRIX: bool = false;
+    /// Whether the pass is compiled for AVX2 and FMA, so that a loop on eight lanes is worth its check.
+    const WIDE: bool = false;
     fn turn(_a: Rows<'_>, _count: usize, _inner: usize, _to: &mut [f32]) {}
     fn multiply(
         _a: &[f32],
@@ -48,10 +50,6 @@ pub trait Lanes: Copy {
     #[inline(always)]
     fn weigh_pairs(blocks: &mut [[f32; 4]], _max: Self, _scale: f32) -> (Self, &mut [[f32; 4]]) {
         (Self::splat(0.0), blocks)
-    }
-    #[inline(always)]
-    fn gelu_pairs<'a>(blocks: &'a mut [[f32; 4]], _gate: &Gate) -> &'a mut [[f32; 4]] {
-        blocks
     }
     fn splat(x: f32) -> Self;
     fn load(x: &[f32; 4]) -> Self;
@@ -934,6 +932,7 @@ impl<const WIDE: bool> array::Quad<WIDE> {
 }
 
 impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
+    const WIDE: bool = WIDE;
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn wide_tile<const R: usize>(
@@ -959,18 +958,6 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
         let (pairs, tail) = blocks.as_chunks_mut::<2>();
         // SAFETY: as in wide_tile, only the AVX2 and FMA path uses Quad<true>.
         (Self(unsafe { avx_weigh(pairs, max.0[0], scale) }), tail)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    fn gelu_pairs<'a>(blocks: &'a mut [[f32; 4]], gate: &Gate) -> &'a mut [[f32; 4]] {
-        if !WIDE {
-            return blocks;
-        }
-        let (pairs, tail) = blocks.as_chunks_mut::<2>();
-        // SAFETY: as in wide_tile, only the AVX2 and FMA path uses Quad<true>.
-        unsafe { avx_gelu(pairs, gate) };
-        tail
     }
 
     #[inline(always)]
@@ -1080,33 +1067,6 @@ fn avx_weigh(pairs: &mut [[[f32; 4]; 2]], max: f32, scale: f32) -> [f32; 4] {
     lanes
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn avx_gelu(pairs: &mut [[[f32; 4]; 2]], gate: &Gate) {
-    use std::arch::x86_64::*;
-    let zero = _mm256_setzero_ps();
-    for pair in pairs {
-        let ptr = pair.as_flattened_mut().as_mut_ptr();
-        // SAFETY: each pair contains exactly eight contiguous floats.
-        let v = unsafe { _mm256_loadu_ps(ptr) };
-        // The second operand wins ties, so either signed zero becomes positive zero.
-        let a = _mm256_max_ps(v, _mm256_sub_ps(zero, v));
-        let a = _mm256_min_ps(_mm256_set1_ps(gate.end), a);
-        let [start, terms @ ..] = gate.terms;
-        let mut root = _mm256_set1_ps(start);
-        for c in terms {
-            root = _mm256_fmadd_ps(root, a, _mm256_set1_ps(c));
-        }
-        let square = _mm256_mul_ps(root, root);
-        let fourth = _mm256_mul_ps(square, square);
-        let above = _mm256_mul_ps(fourth, fourth);
-        let positive = _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(v, zero), v);
-        let result = _mm256_fmadd_ps(a, _mm256_sub_ps(zero, above), positive);
-        // SAFETY: the pair is still exclusively borrowed and holds all eight results.
-        unsafe { _mm256_storeu_ps(ptr, result) };
-    }
-}
-
 /// The tile of [`crate::kernels::product`] with two registers of eight lanes per row.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -1144,49 +1104,24 @@ unsafe fn avx_tile<const R: usize>(
 
 #[cfg(all(test, target_arch = "x86_64"))]
 #[test]
-fn wide_weights_and_gelu_keep_the_four_lane_order() {
-    use crate::kernels::{gelu, weigh};
+fn wide_weights_keep_the_four_lane_order() {
+    use crate::kernels::weigh;
     if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
         return;
     }
     type Wide = array::Quad<true>;
-    let gate = crate::kernels::Gate {
-        terms: [
-            -2.9588153e-07,
-            7.4795475e-06,
-            -6.0257604e-05,
-            3.4294928e-05,
-            1.5043626e-03,
-            -6.719559e-04,
-            -3.1928077e-02,
-            -9.145741e-02,
-            9.17004e-01,
-        ],
-        end: 5.5,
-    };
     let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
     let check = |input: &[f32], scale: f32| {
-        for weights in [false, true] {
-            let mut a = input.to_vec();
-            a.insert(0, -42.25);
-            a.push(0.75);
-            let mut b = a.clone();
-            let part = 1..1 + input.len();
-            if weights {
-                let left = weigh::<Plain>(&mut a[part.clone()], scale);
-                let right = weigh::<Wide>(&mut b[part], scale);
-                assert!(same(left, right), "sum at length {}", input.len());
-            } else {
-                gelu::<Plain>(&mut a[part.clone()], &gate);
-                gelu::<Wide>(&mut b[part], &gate);
-            }
-            for (i, (x, y)) in a.into_iter().zip(b).enumerate() {
-                assert!(
-                    same(x, y),
-                    "weights={weights} length={} at {i}",
-                    input.len()
-                );
-            }
+        let mut a = input.to_vec();
+        a.insert(0, -42.25);
+        a.push(0.75);
+        let mut b = a.clone();
+        let part = 1..1 + input.len();
+        let left = weigh::<Plain>(&mut a[part.clone()], scale);
+        let right = weigh::<Wide>(&mut b[part], scale);
+        assert!(same(left, right), "sum at length {}", input.len());
+        for (i, (x, y)) in a.into_iter().zip(b).enumerate() {
+            assert!(same(x, y), "length={} at {i}", input.len());
         }
     };
     let data: Vec<_> = (0..1536)
@@ -1201,7 +1136,6 @@ fn wide_weights_and_gelu_keep_the_four_lane_order() {
         f32::from_bits(1),
         -f32::from_bits(1),
         -1.0,
-        -5.5,
         f32::MIN,
         f32::NEG_INFINITY,
         -87.33,
@@ -1213,19 +1147,6 @@ fn wide_weights_and_gelu_keep_the_four_lane_order() {
         check(&edge, 1.0);
         edge.rotate_left(1);
     }
-    check(
-        &[
-            5.5,
-            -5.5,
-            5.5_f32.next_up(),
-            5.5_f32.next_down(),
-            f32::MAX,
-            f32::MIN,
-            0.0,
-            -0.0,
-        ],
-        1.0,
-    );
     for bad in [f32::INFINITY, f32::NAN] {
         for i in 0..edge.len() {
             let mut row = edge;

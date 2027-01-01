@@ -16,7 +16,7 @@
 //!
 //! The crate starts no thread, keeps no global state and writes no log. [`Encoder::encode`] takes
 //! `&self`: several threads can share one encoder, and each text gets the same bits on every
-//! thread and on every processor.
+//! thread. Between two kinds of processor each number agrees within 2e-6.
 //!
 //! [`Encoder::open`] leaves the word table on disk and reads individual rows on demand.
 //! The caller verifies the file and keeps it unchanged while in use.
@@ -24,12 +24,14 @@
 //! [`StrictEncoder`] verifies the bytes during load and can retain an in-memory snapshot.
 //! It rejects truncation and returns counts and a separate identity for ordered normalization.
 //!
-//! The crate has no unsafe code. Its vector instructions are in `lattice-encoder`, its only dependency.
-#![forbid(unsafe_code)]
+//! Its vector instructions are in `lattice-encoder`, its only dependency, except for the activation that
+//! no other model has. That one is in `gelu.rs`.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod file;
 mod forward;
+mod gelu;
 mod tokenizer;
 use lattice_encoder::{About, Model, Pieces};
 pub use lattice_encoder::{
