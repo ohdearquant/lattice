@@ -17,8 +17,8 @@ Metal worker's Q8_0 read-out is held to)\
 ## Context
 
 This record serves one requirement of the project: lattice itself supports decision models of the "System One" class.
-Metal prefill on a Mac is still slow and needs work, public models of this class are benchmarked first, and the plan and
-its decisions are written down in detail.
+Metal prefill on a Mac is still slow and needs work, public models of this class from Hugging Face are benchmarked
+first, and the plan and its decisions are written down in detail.
 
 This ADR serves the support inside lattice: how a decision model of this class is asked a question
 through lattice. The benchmark of public checkpoints that the requirement asks for first is measurement work, not a

@@ -7,7 +7,7 @@
 
 ## Context
 
-LoRA gets one crate of its own. With that the descriptor and its validation leave `lattice-fann`, the hook trait and CPU
+LoRA gets one crate of its own instead of being spread across the existing crates. With that the descriptor and its validation leave `lattice-fann`, the hook trait and CPU
 apply leave `lattice-compute`, and the adapter format and PEFT loading come here. `lattice-tune` keeps its training and
 `lattice-serve` its HTTP and residency, and Metal apply moves with the engine.
 

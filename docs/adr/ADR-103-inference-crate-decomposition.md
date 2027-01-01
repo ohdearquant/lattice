@@ -1300,7 +1300,7 @@ including generative models. Studio calls that command. Only `lattice-model-io` 
 
 ## Direction
 
-The inference crate is split into smaller crates without harm to its public API. The inference crate itself may stay as
+Splitting the inference crate into smaller crates is on the roadmap, done without harm to its public API. The inference crate itself may stay as
 the one place from which everything is reached. It is very large today. The tokenizer is a reasonable first extraction,
 and all extractions follow one written standard.
 
