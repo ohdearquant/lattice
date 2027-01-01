@@ -17,7 +17,7 @@ was: [ADR-014, ADR-015, ADR-017]
 ## Instruction
 
 Give an application one async interface that turns texts into vectors, whichever model stands behind it. Load a model
-once. Do not compute the vector of a text again while it is still at hand. Never return fewer vectors than texts.
+once. Do not compute the vector of a text again while the cache holds it. Never return fewer vectors than texts.
 
 ## Context
 
@@ -32,12 +32,12 @@ Which models there are is a record of its own, and so are the name of a vector s
 
 ## Assumptions
 
-| id | statement                                                                                   | where it was read                                                                                                           | fails with it |
-| -- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| A1 | A lookup that finds its vector costs far less than computing it.                            | [appendix 01](appendix/01-the-lock-of-a-shard.md) for the lookup, [release 0.24.0](../../../releases/v0.24.0.md) for a text | D6            |
-| A2 | The first byte of a SHA-256 digest spreads the texts evenly over 16 parts.                  | `cache/tests.rs::test_shard_distribution`                                                                                   | D6            |
-| A3 | `OnceLock::get_or_init` runs to its end when nobody waits for the result any more.          | documentation of `std::sync::OnceLock`, and the tests under D3                                                              | D3            |
-| A4 | The code inside a shard lock never calls code of the application, so it cannot panic there. | `crates/embed/src/cache.rs`                                                                                                 | D6            |
+| id | statement                                                                                                          | where it was read                                                                                                           | fails with it |
+| -- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| A1 | A lookup that finds its vector costs far less than computing it.                                                   | [appendix 01](appendix/01-the-lock-of-a-shard.md) for the lookup, [release 0.24.0](../../../releases/v0.24.0.md) for a text | D6            |
+| A2 | The first byte of a SHA-256 digest spreads the texts evenly over 16 parts.                                         | `cache/tests.rs::test_shard_distribution`                                                                                   | D6            |
+| A3 | `OnceLock::get_or_init` runs to its end when nobody waits for the result any more.                                 | documentation of `std::sync::OnceLock`, and the tests under D3                                                              | D3            |
+| A4 | The code inside a shard lock calls no code of the application and leaves no entry half written, even if it panics. | `crates/embed/src/cache.rs`                                                                                                 | D6            |
 
 ## Decisions
 
@@ -122,10 +122,16 @@ Violated when: a lookup in one part waits for another part, or a panic in one th
 
 ### D7: The cache answers alone when it can
 
-When all texts of a request are found, the service behind the cache is not called. A check that only that service makes,
-for example who may ask, does not happen then. It belongs before the cache. When some are missing, only those go on.
+When all texts of a request are found, the service behind the cache is not called. When some are missing, only those go
+on.
 
-Two requests that miss the same text at the same time both compute it. Joining them is the work of the application.
+The cache knows no callers and admits everyone who reaches it. An application that has to ask who may embed asks it for
+every request before the cache, whether the vector is there or not. A service that checks its callers itself does not go
+behind this cache, because a text that is found never reaches it.
+
+The promise covers a vector that is in the cache when the request arrives. A text whose entry was dropped is computed
+again. Two requests that miss the same text at the same time both compute it, and joining them is the work of the
+application.
 
 Violated when: a text that was found is computed again, or a request that was answered in part returns in another order.
 
