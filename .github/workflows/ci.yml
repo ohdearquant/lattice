@@ -1384,6 +1384,19 @@ jobs:
             exit 1
           fi
           echo "All $OBJECTS object members target iOS; no macOS platform load command present."
+      - name: build the CPU encoders for aarch64-apple-ios with the Apple code in them
+        run: |
+          cargo build --locked --release --lib --target aarch64-apple-ios \
+            -p lattice-compute -p lattice-encoder \
+            -p lattice-encoder-e5-small -p lattice-encoder-embeddinggemma2
+          OUT=target/aarch64-apple-ios/release
+          SGEMM="$(nm "$OUT/liblattice_compute.rlib" 2>/dev/null | grep -c 'U _cblas_sgemm' || true)"
+          SME="$(otool -tv "$OUT/liblattice_encoder.rlib" 2>/dev/null | grep -c 'smstart' || true)"
+          echo "cblas_sgemm=$SGEMM smstart=$SME"
+          if [ "$SGEMM" -eq 0 ] || [ "$SME" -eq 0 ]; then
+            echo "::error::the iOS build left out the Accelerate call or the matrix-unit code."
+            exit 1
+          fi
       # Keep the target build and archive check independent of the host profile.
       - name: Prepare macOS host checks
         run: |
