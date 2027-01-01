@@ -5,7 +5,11 @@
 //! used for dependency-free `tokenizer.json` loading, a thread-safe LRU cache,
 //! and tokenizer auto-detection helpers.
 
-use crate::bpe::{BpeTokenizer, VocabFormat};
+use crate::bpe::{
+    BpeTokenizer, VocabFormat,
+    merge::{MergeRows, Ranks},
+};
+use crate::piece_table::{PieceRow, PieceTable};
 use crate::sentencepiece::SentencePieceTokenizer;
 use crate::wordpiece::WordPieceTokenizer;
 use lattice_inference_core::InferenceError;
@@ -897,12 +901,41 @@ pub(crate) struct TokenizerJson {
 
 pub(crate) fn parse_tokenizer_json(text: &str) -> Result<TokenizerJson, InferenceError> {
     let mut parser = JsonParser::new(text);
-    parser.lift_vocab = true;
+    parser.lift = Lift::ScoredVocab;
     let root = parser.parse_document()?;
     Ok(TokenizerJson {
         root,
         scored_vocab: parser.scored_vocab,
     })
+}
+
+/// A parsed `tokenizer.json` of a BPE model whose two long lists are read into the tables the
+/// tokenizer keeps.
+pub(crate) struct BpeJson {
+    pub(crate) root: JsonValue,
+    /// `model.vocab` and `model.merges`, or `None` where the list is not of the plain form. `root`
+    /// then holds it as a tree, and otherwise an empty one in its place.
+    pub(crate) vocab: Option<PieceTable>,
+    pub(crate) merges: Option<Ranks>,
+}
+
+pub(crate) fn parse_bpe_json(text: &str) -> Result<BpeJson, InferenceError> {
+    let mut parser = JsonParser::new(text);
+    parser.lift = Lift::BpeTables;
+    let root = parser.parse_document()?;
+    Ok(BpeJson {
+        root,
+        vocab: parser.pieces,
+        merges: parser.merges,
+    })
+}
+
+/// Which parts of `model` a [`JsonParser`] reads past the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lift {
+    Nothing,
+    ScoredVocab,
+    BpeTables,
 }
 
 /// Maximum number of nested JSON arrays and objects [`parse_json`] accepts.
@@ -918,10 +951,12 @@ struct JsonParser<'a> {
     pos: usize,
     /// Containers currently open, checked against [`MAX_JSON_DEPTH`] in [`Self::parse_nested`].
     depth: usize,
-    /// Read `model.vocab` into `scored_vocab` where [`Self::parse_member`] can.
-    lift_vocab: bool,
+    /// What [`Self::parse_member`] reads into the fields below where it can.
+    lift: Lift,
     in_model: bool,
     scored_vocab: Option<Vec<(String, f64)>>,
+    pieces: Option<PieceTable>,
+    merges: Option<Ranks>,
 }
 
 impl<'a> JsonParser<'a> {
@@ -930,9 +965,11 @@ impl<'a> JsonParser<'a> {
             bytes: text.as_bytes(),
             pos: 0,
             depth: 0,
-            lift_vocab: false,
+            lift: Lift::Nothing,
             in_model: false,
             scored_vocab: None,
+            pieces: None,
+            merges: None,
         }
     }
 
@@ -1025,6 +1062,13 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, InferenceError> {
+        let mut out = String::new();
+        self.parse_string_onto(&mut out)?;
+        Ok(out)
+    }
+
+    /// Appends the string to `out`. After an error `out` may hold a part of it.
+    fn parse_string_onto(&mut self, out: &mut String) -> Result<(), InferenceError> {
         if self.next() != Some(b'"') {
             return Err(InferenceError::Tokenizer(format!(
                 "expected JSON string at offset {}",
@@ -1032,10 +1076,9 @@ impl<'a> JsonParser<'a> {
             )));
         }
 
-        let mut out = String::new();
         while let Some(byte) = self.next() {
             match byte {
-                b'"' => return Ok(out),
+                b'"' => return Ok(()),
                 b'\\' => {
                     let escaped = self.next().ok_or_else(|| {
                         InferenceError::Tokenizer("unterminated JSON escape sequence".into())
@@ -1220,15 +1263,35 @@ impl<'a> JsonParser<'a> {
     }
 
     /// Parse the value of `key` in the object being read. A repeated key replaces the earlier
-    /// value in the tree, so it also replaces an earlier `scored_vocab`.
+    /// value in the tree, so it also replaces an earlier table.
     fn parse_member(&mut self, key: &str) -> Result<JsonValue, InferenceError> {
         match (self.depth, key) {
-            (1, "model") if self.lift_vocab => {
+            (1, "model") if self.lift != Lift::Nothing => {
                 self.scored_vocab = None;
+                self.pieces = None;
+                self.merges = None;
                 self.in_model = true;
                 let value = self.parse_value();
                 self.in_model = false;
                 value
+            }
+            (2, "vocab") if self.in_model && self.lift == Lift::BpeTables => {
+                let start = self.pos;
+                self.pieces = self.parse_piece_table();
+                if self.pieces.is_some() {
+                    return Ok(JsonValue::Object(BTreeMap::new()));
+                }
+                self.pos = start;
+                self.parse_value()
+            }
+            (2, "merges") if self.in_model && self.lift == Lift::BpeTables => {
+                let start = self.pos;
+                self.merges = self.parse_merge_rows().map(MergeRows::into_ranks);
+                if self.merges.is_some() {
+                    return Ok(JsonValue::Array(Vec::new()));
+                }
+                self.pos = start;
+                self.parse_value()
             }
             (2, "vocab") if self.in_model => {
                 let start = self.pos;
@@ -1275,6 +1338,92 @@ impl<'a> JsonParser<'a> {
             match self.next()? {
                 b',' => {}
                 b']' => return Some(vocab),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Read an object of ids by piece, or `None` at the first thing that is not one or for a
+    /// vocabulary [`PieceTable::from_rows`] leaves to the tree.
+    fn parse_piece_table(&mut self) -> Option<PieceTable> {
+        self.skip_whitespace();
+        if self.next()? != b'{' {
+            return None;
+        }
+        let mut text = String::new();
+        let mut rows = Vec::new();
+        loop {
+            self.skip_whitespace();
+            if self.peek()? == b'}' {
+                self.pos += 1;
+                break;
+            }
+            let start = u32::try_from(text.len()).ok()?;
+            self.parse_string_onto(&mut text).ok()?;
+            let end = u32::try_from(text.len()).ok()?;
+            self.skip_whitespace();
+            if self.next()? != b':' {
+                return None;
+            }
+            self.skip_whitespace();
+            let id = self.parse_number().ok()?.as_u64()?;
+            let id = u32::try_from(id).ok()?;
+            rows.push(PieceRow { start, end, id });
+            self.skip_whitespace();
+            match self.next()? {
+                b',' => {}
+                b'}' => break,
+                _ => return None,
+            }
+        }
+        PieceTable::from_rows(&text, rows)
+    }
+
+    /// Read an array of merges, each `"left right"` or `["left", "right"]`, or `None` at the first
+    /// thing that is not one.
+    fn parse_merge_rows(&mut self) -> Option<MergeRows> {
+        self.skip_whitespace();
+        if self.next()? != b'[' {
+            return None;
+        }
+        let mut rows = MergeRows::default();
+        let mut left = String::new();
+        let mut right = String::new();
+        loop {
+            self.skip_whitespace();
+            left.clear();
+            match self.peek()? {
+                b']' => {
+                    self.pos += 1;
+                    return Some(rows);
+                }
+                b'[' => {
+                    self.pos += 1;
+                    right.clear();
+                    self.skip_whitespace();
+                    self.parse_string_onto(&mut left).ok()?;
+                    self.skip_whitespace();
+                    if self.next()? != b',' {
+                        return None;
+                    }
+                    self.skip_whitespace();
+                    self.parse_string_onto(&mut right).ok()?;
+                    self.skip_whitespace();
+                    if self.next()? != b']' {
+                        return None;
+                    }
+                    rows.push(&left, &right)?;
+                }
+                _ => {
+                    self.parse_string_onto(&mut left).ok()?;
+                    let mut parts = left.split_whitespace();
+                    rows.push(parts.next()?, parts.next()?)?;
+                }
+            }
+            self.skip_whitespace();
+            match self.next()? {
+                b',' => {}
+                b']' => return Some(rows),
                 _ => return None,
             }
         }
