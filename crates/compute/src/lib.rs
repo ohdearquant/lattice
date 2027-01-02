@@ -23,7 +23,6 @@ pub mod attention;
 /// Experimental CPU audio feature extraction profiles.
 #[doc(hidden)]
 pub mod audio;
-pub mod batch;
 pub mod forward;
 pub mod gemma_ops;
 pub mod gemma_rope;
@@ -37,7 +36,7 @@ pub mod rope;
 #[doc(hidden)]
 pub mod vision;
 
-/// Cache and attention glue used by the `lattice-inference` facade.
+/// Attention glue used by the `lattice-inference` facade.
 ///
 /// Not part of the supported API. The facade reaches these free functions under this module's
 /// path and never re-exports them publicly.
@@ -45,14 +44,6 @@ pub mod vision;
 pub mod __internal {
     use crate::attention::standard::{AttentionBuffers, AttentionProjections};
     use crate::lora_hook::LoraHook;
-    use lattice_inference_core::InferenceError;
-
-    /// Checked count of floats in a paged cache allocation.
-    pub fn paged_cache_try_floats_per_page(
-        config: &crate::kv_cache::PagedKVCacheConfig,
-    ) -> Result<usize, InferenceError> {
-        config.try_floats_per_page()
-    }
 
     /// Shape checks shared by the standard attention entry points.
     #[inline]

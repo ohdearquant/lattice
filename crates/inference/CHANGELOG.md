@@ -44,6 +44,10 @@ workspace version; the workspace release notes are in
 
 - The Qwen3.5 GatedDeltaNet decode step no longer produces NaN when the decay gate underflows to exactly zero while the recurrent state is large enough that its retrieval overflows: a zero gate now retrieves nothing, as in the reference step, in the f32, f16, Q8 and NEON CPU steps and the three Metal decode kernels (#3039).
 
+### Removed
+
+- **Breaking:** the module `batch`, which re-exported `lattice_compute::batch`. The continuous batching engine (`BatchWorker`, `FifoScheduler`, `Sequence`, `SequenceManager` and their settings) was never used by a server or a model of lattice. A program that used it stays on 0.25 or runs the steps of its sequences itself.
+
 ## [0.13.0] - 2026-10-18
 
 ### Breaking

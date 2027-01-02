@@ -1,11 +1,5 @@
 use super::*;
 
-impl PagePool {
-    pub(crate) fn payload_capacity(&self) -> usize {
-        self.data.capacity()
-    }
-}
-
 #[test]
 fn q8_and_prefix_allocation_size_guards_check_byte_limits() {
     let max_scale_elements = isize::MAX as usize / std::mem::size_of::<f32>();
@@ -795,9 +789,7 @@ fn paged_zero_page_size_panics_at_construction() {
 #[test]
 #[should_panic(expected = "page_size must be non-zero")]
 fn page_table_zero_page_size_panics() {
-    // Regression for #244: `PageTable::new` is the authoritative chokepoint
-    // (`SequenceManager::add` reaches it directly, bypassing the
-    // `PagedKVCache` config guard), so the guard must live here too.
+    // Direct callers can bypass the cache config check (#244).
     let _ = PageTable::new(0);
 }
 
@@ -1337,8 +1329,7 @@ fn page_pool_try_new_overflow_capacity_returns_invalid_input() {
 fn page_pool_try_new_overflow_bytes_returns_invalid_input() {
     // Element count (1 * usize::MAX/2) fits usize, but the f32 byte layout
     // (len * 4) overflows. The fallible constructor must fail closed rather
-    // than panic with "capacity overflow" inside `vec!`. This is the gap
-    // `BatchWorker::try_new` also checks before allocating page IDs.
+    // than panic with "capacity overflow" inside `vec!`.
     let r = PagePool::try_new(1, usize::MAX / 2);
     assert!(
         matches!(r, Err(InferenceError::InvalidInput(_))),

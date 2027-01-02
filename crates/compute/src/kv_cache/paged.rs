@@ -665,9 +665,7 @@ impl PageTable {
     /// # Panics
     ///
     /// Panics if `page_size == 0`: it is the divisor in [`PageTable::resolve`],
-    /// so a zero would otherwise surface as a cryptic divide-by-zero. This is
-    /// the authoritative guard for every `PageTable` (the `PagedKVCache`
-    /// constructors and `SequenceManager::add` both route through here).
+    /// so every page table must enforce this at construction.
     pub fn new(page_size: usize) -> Self {
         assert!(page_size > 0, "PageTable page_size must be non-zero");
         Self {

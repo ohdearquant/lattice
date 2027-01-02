@@ -62,9 +62,6 @@ pub mod vision;
 pub mod weights;
 
 // Standalone modules
-/// Continuous batching and scheduler support for multi-sequence inference. See [`kv_cache`]
-/// and [`model`].
-pub mod batch;
 #[cfg(test)]
 mod bounded_config;
 #[cfg(test)]
