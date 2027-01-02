@@ -259,8 +259,8 @@ class CheckDocsCurrentTests(unittest.TestCase):
         self.assert_problems(f"{PUBLISH}: lattice-lora is not published")
 
     def test_script_publishes_a_crate_that_must_stay(self) -> None:
-        self.edit(PUBLISH, "publish_crate lattice-lora\n", "publish_crate lattice-lora\npublish_crate lattice-encoder\n")
-        self.assert_problems(f"{PUBLISH}: publishes lattice-encoder")
+        self.edit(PUBLISH, "publish_crate lattice-lora\n", "publish_crate lattice-lora\npublish_crate lattice-encoder-e5-small\n")
+        self.assert_problems(f"{PUBLISH}: publishes lattice-encoder-e5-small, which is not a publishable")
 
     def test_commented_out_publish_does_not_count(self) -> None:
         self.edit(PUBLISH, "publish_crate lattice-lora\n", "# publish_crate lattice-lora\n")

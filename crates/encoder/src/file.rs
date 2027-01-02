@@ -6,14 +6,14 @@ use std::io;
 
 const BLOCK: usize = 1 << 14;
 
-/// Fills `bytes` from byte `at` of the file on.
+/// Fills `bytes` with what the file holds from byte `at` on.
 #[cfg(unix)]
 fn read_at(file: &File, bytes: &mut [u8], at: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, bytes, at)
 }
 
-/// As above. All threads share the one position of the file here, so they take turns, and each puts
-/// it back.
+/// As above, through the `Read` and `Seek` of `&File`. All threads share the one position of the
+/// file here, so they take turns, and each puts it back.
 #[cfg(not(unix))]
 fn read_at(mut file: &File, bytes: &mut [u8], at: u64) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
