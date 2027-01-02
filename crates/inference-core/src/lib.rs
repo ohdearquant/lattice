@@ -13,6 +13,7 @@ mod routing;
 #[doc(hidden)]
 pub mod slots;
 mod time;
+mod turns;
 
 pub use error::InferenceError;
 pub use routing::routing_sigmoid;
@@ -21,6 +22,8 @@ pub use time::rfc3339_utc;
 #[cfg(feature = "tracing")]
 #[doc(hidden)]
 pub use tracing;
+#[doc(hidden)]
+pub use turns::Turns;
 
 /// Encode bytes as lowercase, two-digit hex for model and cache identities.
 #[doc(hidden)]

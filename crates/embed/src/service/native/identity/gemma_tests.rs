@@ -317,14 +317,11 @@ async fn gemma_identified_batch_reports_its_backend_per_vector() {
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
-    let output = model
-        .embed_identified(
-            &["a b c".into(), "a b".into()],
-            EmbeddingModel::EmbeddingGemma2,
-            EmbeddingRole::Generic,
-        )
-        .await
-        .unwrap();
+    let texts = ["a b c".into(), "a b".into()];
+    let family = EmbeddingModel::EmbeddingGemma2;
+    let role = EmbeddingRole::Generic;
+    let call = || model.embed_identified(&texts, family, role);
+    let output = call().await.unwrap();
     assert!(matches!(output.identity, EmbeddingSpaceIdentity::Known(_)));
     assert_eq!(output.embeddings.len(), 2);
     assert!(
@@ -335,6 +332,47 @@ async fn gemma_identified_batch_reports_its_backend_per_vector() {
             .all(|value| value.is_finite())
     );
     assert_eq!(output.backends, vec![Some(GEMMA_BACKEND); 2]);
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    {
+        use super::super::block_on;
+        use crate::service::EmbeddingService;
+
+        let LoadedModel::EmbeddingGemma2 { embedder, .. } = model.ensure_model().await.unwrap()
+        else {
+            panic!("Gemma load arm required")
+        };
+        let (busy, report) = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let work = || {
+                let identified = block_on(call()).unwrap();
+                let report = block_on(model.embed_with_report(&texts, family, role)).unwrap();
+                (identified, report)
+            };
+            embedder
+                .with_metal_held(|| {
+                    scope.spawn(move || {
+                        let _ = tx.send(work());
+                    });
+                    rx.recv_timeout(std::time::Duration::from_secs(30))
+                })
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(busy.backends, vec![Some(EmbeddingBackend::Cpu); 2]);
+        assert!(output.identity.known_match(&busy.identity));
+        assert_eq!(report.token_counts.len(), 2);
+        for rows in [&busy.embeddings, &report.embeddings] {
+            assert_eq!(rows.len(), output.embeddings.len());
+            for (row, expected) in rows.iter().zip(&output.embeddings) {
+                assert!(
+                    row.iter()
+                        .map(|v| v.to_bits())
+                        .eq(expected.iter().map(|v| v.to_bits()))
+                );
+            }
+        }
+        assert_eq!(call().await.unwrap().backends, output.backends);
+    }
     let header = service(dir.path(), None, IdentityMode::Header);
     let unavailable = embed(&header, EmbeddingRole::Generic).await;
     assert!(matches!(

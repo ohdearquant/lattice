@@ -93,8 +93,9 @@ impl LoadedModel {
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
                 let width = output_dim.unwrap_or_else(|| model.dimensions());
-                let (embeddings, backend) =
-                    embedder.embed_ids(&ids, width).map_err(|e| e.to_string())?;
+                let (embeddings, backend) = embedder
+                    .embed_ids_for_service(&ids, width)
+                    .map_err(|e| e.to_string())?;
                 let backend = match backend {
                     Backend::Metal => Some(EmbeddingBackend::Metal),
                     Backend::Cpu => Some(EmbeddingBackend::Cpu),
@@ -169,7 +170,7 @@ impl LoadedModel {
                 }
                 let width = output_dim.unwrap_or_else(|| model.dimensions());
                 let (embeddings, _) = embedder
-                    .embed_ids(&batch, width)
+                    .embed_ids_for_service(&batch, width)
                     .map_err(|e| e.to_string())?;
                 Ok((embeddings, counts))
             }

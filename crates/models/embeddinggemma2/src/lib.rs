@@ -18,7 +18,6 @@ mod storage;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod test_support;
-mod turns;
 mod vision;
 mod words;
 

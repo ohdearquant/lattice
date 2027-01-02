@@ -2,13 +2,16 @@
 
 use crate::metal::MetalEmbeddingGemma2State;
 use crate::model::EmbeddingGemma2Model;
-use crate::turns::Turns;
 use lattice_arch::family::Backend;
-use lattice_inference_core::{InferenceError, warn};
+use lattice_inference_core::{InferenceError, Turns, warn};
+
+// On a 12-thread M6 we tried one, two and three concurrent CPU calls. Two
+// served more requests than one and divided the work more evenly than three.
+const CPU_SLOTS: usize = 2;
 
 /// A loaded model together with the processor that runs its text layers.
 ///
-/// On macOS with the `metal-gpu` feature the layers run on the GPU. Where the GPU state does not
+/// On macOS with the `metal-gpu` feature the layers prefer the GPU. Where the GPU state does not
 /// build, and in every other build, they run on the CPU.
 ///
 /// This API is unstable and can change in a minor version.
@@ -29,7 +32,7 @@ impl EmbeddingGemma2Embedder {
         &self.model
     }
 
-    /// The processor the next batch runs on.
+    /// The preferred processor. A batch returns the processor that ran it.
     pub fn backend(&self) -> Backend {
         if self.metal.is_some() {
             Backend::Metal
@@ -50,14 +53,57 @@ impl EmbeddingGemma2Embedder {
         batch: &[Vec<u32>],
         width: usize,
     ) -> Result<(Vec<Vec<f32>>, Backend), InferenceError> {
-        if let Some(metal) = &self.metal {
-            match metal.run(|state| self.model.encode_ids_batch_metal(state, batch, width)) {
-                Ok(embeddings) => return Ok((embeddings, Backend::Metal)),
-                Err(e) => warn!("EmbeddingGemma 2 Metal batch failed, running it on the CPU: {e}"),
+        self.embed(batch, width, false)
+    }
+
+    /// Holds the state across a concurrent service call in a test.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_metal_held<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        self.metal.as_ref().map(|m| m.run(|_| run()))
+    }
+
+    /// As [`Self::embed_ids`], but a small batch can use the CPU while the GPU is taken.
+    /// Only batches with identical CPU and GPU bits may bypass the queue. They take turns
+    /// choosing a free processor. A pending GPU-only call has first claim on the GPU.
+    #[doc(hidden)]
+    pub fn embed_ids_for_service(
+        &self,
+        batch: &[Vec<u32>],
+        width: usize,
+    ) -> Result<(Vec<Vec<f32>>, Backend), InferenceError> {
+        self.embed(batch, width, true)
+    }
+
+    fn embed(
+        &self,
+        batch: &[Vec<u32>],
+        width: usize,
+        service: bool,
+    ) -> Result<(Vec<Vec<f32>>, Backend), InferenceError> {
+        let cpu = || {
+            self.model
+                .encode_ids_batch(batch, width)
+                .map(|rows| (rows, Backend::Cpu))
+        };
+        let Some(metal) = &self.metal else {
+            return cpu();
+        };
+        let work = |state: &mut MetalEmbeddingGemma2State| match self
+            .model
+            .encode_ids_batch_metal(state, batch, width)
+        {
+            Ok(rows) => Some(Ok((rows, Backend::Metal))),
+            Err(e) => {
+                warn!("EmbeddingGemma 2 Metal batch failed, running it on the CPU: {e}");
+                None
             }
+        };
+        if service {
+            metal.run_or::<CPU_SLOTS, _>(small(batch), work, cpu)
+        } else {
+            metal.run(work).unwrap_or_else(cpu)
         }
-        let embeddings = self.model.encode_ids_batch(batch, width)?;
-        Ok((embeddings, Backend::Cpu))
     }
 
     /// As [`EmbeddingGemma2Embedder::embed_ids`], for texts at the model's own width. Each text is
@@ -92,4 +138,32 @@ fn metal_state(model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingG
 #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
 fn metal_state(_model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingGemma2State>>> {
     None
+}
+
+// A 2,048-token GPU pass took 122 ms. For a 12-token CPU query alongside it, the
+// highest median was 6.12 ms and the highest p95 was 12.9 ms. Half a pass at
+// median cost (61 / 6.12) and a full pass at tail cost (122 / 12.9) both fit
+// nine queries. Round up per text since each reads the weights separately.
+// Starting at 256 tokens the GPU can return different bits.
+fn small(batch: &[Vec<u32>]) -> bool {
+    let mut cost = 0;
+    !batch.is_empty()
+        && batch.iter().all(|ids| {
+            cost += ids.len().div_ceil(12);
+            (1..256).contains(&ids.len()) && cost <= 9
+        })
+}
+
+#[test]
+fn small_batches_charge_each_text_separately() {
+    let fits = |ns: &[usize]| small(&ns.iter().map(|&n| vec![0; n]).collect::<Vec<_>>());
+    assert!(fits(&[12; 9]));
+    assert!(fits(&[108]));
+    assert!(fits(&[13, 84]));
+    assert!(!fits(&[13, 85]));
+    assert!(!fits(&[1; 10]));
+    for n in [0, 109, 255, 256, 2048] {
+        assert!(!fits(&[n]) && !fits(&[1, n]));
+    }
+    assert!(!fits(&[]));
 }

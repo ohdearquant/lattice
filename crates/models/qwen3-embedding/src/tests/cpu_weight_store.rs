@@ -230,7 +230,7 @@ fn failed_metal_command_falls_back_before_caching() {
     let Some(metal) = model
         .metal
         .as_ref()
-        .filter(|pass| pass.lock().unwrap().executes_all_layers())
+        .filter(|m| m.pass.run(|pass| pass.executes_all_layers()))
     else {
         assert!(
             std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
@@ -246,16 +246,16 @@ fn failed_metal_command_falls_back_before_caching() {
 
     // Substitute only the observed status after a successful, real dispatch.
     for status in [Error, Scheduled] {
-        metal.lock().unwrap().next_status = Some(status);
+        metal.pass.run(|pass| pass.next_status = Some(status));
         let (output, backend) = encode();
-        assert!(metal.lock().unwrap().next_status.is_none());
+        assert!(metal.pass.run(|pass| pass.next_status.is_none()));
         assert_eq!(backend, QwenEmbeddingBackend::Cpu, "status {status:?}");
         assert_eq!(output, cpu);
     }
     assert_eq!(model.cache_size(), 0);
-    metal.lock().unwrap().next_status = Some(Error);
+    metal.pass.run(|pass| pass.next_status = Some(Error));
     assert_eq!(model.encode(text).unwrap(), cpu);
-    assert!(metal.lock().unwrap().next_status.is_none());
+    assert!(metal.pass.run(|pass| pass.next_status.is_none()));
     assert_eq!(model.cache_size(), 1);
     let before = CACHE_TEST_SERIAL_HITS.with(std::cell::Cell::get);
     assert_eq!(model.encode(text).unwrap(), cpu);

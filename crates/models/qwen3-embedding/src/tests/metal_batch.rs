@@ -44,7 +44,7 @@ fn metal_encode_batch_packs_the_texts_and_matches_encode() {
     model.tokenizer = Box::new(ForwardFixtureTokenizer);
     model.weights = ManuallyDrop::new(ModelWeights::F32(weights));
     model._storage = ManuallyDrop::new(Some(owner));
-    model.metal = Some(Mutex::new(pass));
+    model.metal = Some(pass.into());
 
     let texts = ["four", "one", "s5", "two", "s9", "one"];
     PACKED_FORWARD_TOKENS.with(|packs| packs.borrow_mut().clear());
@@ -56,6 +56,20 @@ fn metal_encode_batch_packs_the_texts_and_matches_encode() {
     );
     assert_eq!(METAL_PACKED_FORWARDS.with(std::cell::Cell::get), 1);
     assert_eq!(batch[1], batch[5]);
+
+    let metal = model.metal.as_ref().unwrap();
+    assert_eq!(metal.budget, 32);
+    let cached = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let model = &model;
+        metal.pass.run(|_| {
+            scope.spawn(move || {
+                let _ = tx.send(model.encode_batch(&texts));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(30))
+        })
+    });
+    assert_eq!(cached.expect("cache hits waited for Metal").unwrap(), batch);
 
     for (text, packed) in texts.iter().zip(&batch) {
         let (alone, backend) = model.encode_identified_uncached(text).expect("encode");
