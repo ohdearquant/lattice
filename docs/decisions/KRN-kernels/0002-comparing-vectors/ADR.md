@@ -19,6 +19,14 @@ was: [ADR-013, ADR-018, ADR-085]
 A search compares one question with very many stored vectors. That has to be fast, it has to be written once for
 everyone who needs it, and a store must be able to keep its vectors in less space and know what it gives up.
 
+This record was changed on 2027-01-02. What changed:
+
+- Every decision says where it comes from.
+- D1: a search may have a faster function of its own, if a test compares it with the shared one.
+- D3: a function may take a number that its caller computed before, if its documentation says that nobody checks it. One
+  function already did.
+- D4: another stored form may be added. The bytes of the four existing ones stay fixed.
+
 ## Context
 
 An embedding model turns a text into a row of numbers, for example 384 of them. Two texts are alike when their rows are
@@ -46,7 +54,9 @@ same million fits into 384, 192 or 48 megabytes, and some neighbours are then no
 
 `lattice-simd` has the product, the cosine, the three distances and the scaling to length one for full vectors, and what
 the compressed forms of D4 need. It depends on no other crate of this project. `lattice-embed` passes it on as
-`lattice_embed::simd`. A program that searches takes these functions from there.
+`lattice_embed::simd`. A program that searches takes these functions from there. Where a search is faster with a
+function of its own, for example one that compares with several vectors in one pass, it may have it. A test then
+compares it with the function here.
 
 The products inside a model are another matter (KRN0003). They multiply whole matrices, they are tuned for that, and
 they live in `lattice-compute`. The crates that run models do not depend on `lattice-embed`, because it depends on them.
@@ -56,8 +66,11 @@ A cosine that needs another answer for a special case may be written where it is
 The check for a changed model is such a place: it reads a row of zeros as the largest possible change, and a search
 reads it as no likeness.
 
-Violated when: a search inside this project has its own loop for a product or a distance, or `lattice-compute` or
-`lattice-inference` depends on `lattice-embed`.
+Comes from: what was there before. Several programs had loops of their own, and nothing compared them. That the crates
+that run models do not depend on `lattice-embed` follows from the direction of the dependencies.
+
+Violated when: a search inside this project has its own loop for a product or a distance and no test compares it with
+the function here, or `lattice-compute` or `lattice-inference` depends on `lattice-embed`.
 
 ### D2: The plain functions answer with a number, the prepared ones with an error
 
@@ -69,6 +82,8 @@ functions, so a change of either is a change that breaks them.
 A product of 0 is also a correct answer. Someone who cannot be sure that the lengths fit compares them first.
 
 The prepared functions of D5 return an error that says what did not fit: another form, another length, or too few bytes.
+
+Comes from: the indexes outside this project that are built on these answers.
 
 Violated when: one of these answers changes without a release note, or a prepared function returns a number for vectors
 that do not fit together.
@@ -83,7 +98,13 @@ in one pass over the numbers. Checking the remark takes a pass of its own, so th
 avoided. Without the check a wrong remark gave a wrong distance
 ([appendix 01](appendix/01-the-shortcut-for-length-one.md)).
 
-Violated when: the result of a function depends on something the caller says about a vector and nobody checks.
+A function may take a number that the caller computed before. `cosine_similarity_pre_normalized` takes the length of the
+question, because a search uses the same one thousands of times. It believes the number, and its documentation says so.
+
+Comes from: a measurement (appendix 01).
+
+Violated when: the result of a function depends on something the caller says about a vector, nobody checks it, and the
+documentation of the function does not say so.
 
 ### D4: There are four forms of a stored vector, and their bytes are fixed
 
@@ -99,7 +120,11 @@ scale. [Appendix 05](appendix/05-the-stored-forms.md) gives the rules to the las
 (KRN0001 D2).
 
 A program may store these bytes. A change of the rules would make stored vectors wrong without a sign of it. So it is a
-change of this record, and the release notes say that vectors have to be computed again.
+change of this record, and the release notes say that vectors have to be computed again. Another form can be added
+beside these four, with rules and tests of its own.
+
+Comes from: the instruction, for less space. The rules for the bytes are choices of this record, and the tests hold
+them.
 
 Violated when: two kernels write different bytes for one vector, or a rule changes without a word in the release notes.
 
@@ -110,6 +135,8 @@ again for every stored vector took about a hundred times as long as the comparis
 ([appendix 04](appendix/04-work-repeated-for-every-comparison.md)).
 
 The functions that take a question in full precision and compress it in each call stay, for a single comparison.
+
+Comes from: a measurement (appendix 04).
 
 Violated when: a loop over stored vectors compresses the same question more than once.
 
@@ -122,6 +149,8 @@ of a call (appendix 04).
 
 `dot_product_i8_raw` takes bytes from anywhere. Its caller has to keep the rule, and only a build with debug checks
 notices when the caller does not.
+
+Comes from: arithmetic (A4) and a measurement (appendix 04).
 
 Violated when: these numbers can be changed from outside, or a comparison in a release build reads them only to check
 them.
@@ -136,6 +165,9 @@ use.
 A compressed form finds candidates. Somebody who lets it decide the final order has measured that first.
 `QuantizationTier::from_age_seconds`, which chooses by the age of a vector, is a placeholder that nothing uses, and no
 new code calls it.
+
+Comes from: the instruction, for a store that knows what it gives up. No form was measured with a real model yet (issue
+4148).
 
 Violated when: a form is chosen by age, or the documentation calls a form good enough without the model and the
 questions it was measured with.
