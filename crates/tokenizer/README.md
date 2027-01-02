@@ -14,7 +14,7 @@ are unaffected.
 To use serial WordPiece batches without this crate's normal Rayon dependency:
 
 ```toml
-lattice-tokenizer = { version = "0.24.0", default-features = false }
+lattice-tokenizer = { version = "0.25.0", default-features = false }
 ```
 
 All tokenizer APIs remain available. Cargo features are additive, so another
