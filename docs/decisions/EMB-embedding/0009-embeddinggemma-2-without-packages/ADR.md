@@ -83,7 +83,9 @@ Violated when: one text gives another piece, or a text twice as long takes four 
 ### D3: The vectors are those of the published model, up to rounding
 
 The reference is the Python package `transformers` in 32 bits. Both marks and the words before the text count in the
-mean. Activations are never in 16 bits, because the makers say that they overflow there.
+mean. Activations are never in 16 bits, because the makers say that they overflow there. The output rows are added in
+64 bits and each sum is rounded to 32 bits once. In 32 bits this last step alone moved texts that repeat one piece by up
+to 9.3e-6, which is above the limit below ([appendix 03](appendix/03-sum-of-the-output-rows.md)).
 
 The limit for one number of a vector comes from the reference itself. `transformers` computes 64 texts twice, in 32 and
 in 64 bits. The largest difference between the two, times four and rounded up to one digit, is the limit. Twice, because
@@ -315,9 +317,11 @@ Violated when: the README does not name both.
 
 ## References
 
-| No. | File                                                                                | Kind     | What it is                                       |
-| --- | ----------------------------------------------------------------------------------- | -------- | ------------------------------------------------ |
-| 01  | [01-questions-in-another-language.md](appendix/01-questions-in-another-language.md) | evidence | 100 facts asked in two languages, for two models |
+| No. | File                                                                                | Kind       | What it is                                               |
+| --- | ----------------------------------------------------------------------------------- | ---------- | -------------------------------------------------------- |
+| 01  | [01-questions-in-another-language.md](appendix/01-questions-in-another-language.md) | evidence   | 100 facts asked in two languages, for two models         |
+| 02  | [02-limit-against-the-reference.md](appendix/02-limit-against-the-reference.md)     | evidence   | the limit of D3, from the reference in 32 and in 64 bits |
+| 03  | [03-sum-of-the-output-rows.md](appendix/03-sum-of-the-output-rows.md)               | experiment | the last sum in 32 and in 64 bits                        |
 
 - EmbeddingGemma 2: <https://huggingface.co/google/embeddinggemma-2>
 - Gemma Prohibited Use Policy: <https://ai.google.dev/gemma/prohibited_use_policy>

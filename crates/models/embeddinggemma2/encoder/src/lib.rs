@@ -44,7 +44,7 @@ pub const MAX_INPUT_BYTES: usize = (MAX_PIECES - 2) * PIECE_BYTES;
 
 /// The vector space of the pinned text model.
 pub const LABEL: &str =
-    "google/embeddinggemma-2@f9972ac22e696a105c482202646979e33e4b5a1e text mean 512 bf16 f32 v1";
+    "google/embeddinggemma-2@f9972ac22e696a105c482202646979e33e4b5a1e text mean 512 bf16 f32 v2";
 
 const QUERY: &str = "task: search result | query: ";
 const PASSAGE: &str = "title: none | text: ";

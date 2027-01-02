@@ -1208,15 +1208,15 @@ fn packed_ranges(batch: &[Vec<u32>]) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-/// The sum of the `dim` wide rows, added in their order as the text encoder adds them.
+/// The sum of the `dim` wide rows, added in f64 as the text encoder adds them.
 pub(crate) fn row_sums(states: &[f32], dim: usize) -> Vec<f32> {
-    let mut sums = vec![0f32; dim];
+    let mut sums = vec![0f64; dim];
     for row in states.chunks_exact(dim) {
-        for (sum, v) in sums.iter_mut().zip(row) {
-            *sum += v;
+        for (sum, &v) in sums.iter_mut().zip(row) {
+            *sum += f64::from(v);
         }
     }
-    sums
+    sums.into_iter().map(|sum| sum as f32).collect()
 }
 
 fn l2_normalize(v: &mut [f32]) -> Result<(), InferenceError> {

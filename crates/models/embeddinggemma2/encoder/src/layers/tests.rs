@@ -306,14 +306,25 @@ fn every_width_adds_up_the_same_output_rows() {
     let states = tower.states(&rows, &mut work, &mut || false).unwrap();
     assert_eq!(states.len(), 5 * OUT);
     assert_ne!(states[..OUT], states[OUT..2 * OUT]);
-    let mut added = vec![0.; OUT];
+    let mut added = [0f64; OUT];
     for row in states.chunks_exact(OUT) {
         for (sum, value) in added.iter_mut().zip(row) {
-            *sum += value;
+            *sum += f64::from(*value);
         }
     }
     assert_eq!(bits(&narrow), bits(&wide[..W]));
-    assert_eq!(bits(&wide), bits(&added));
+    assert_eq!(bits(&wide), bits(&added.map(|x| x as f32)));
+}
+
+#[test]
+fn blocks_of_rows_add_up_without_rounding_in_between() {
+    let rows = [16_777_216f32, 1e20, 1., -1e20, -16_777_216., 1.];
+    for cut in [2, 4] {
+        let mut sum = [0.; 2];
+        add_rows(&mut sum, &rows[..cut]);
+        add_rows(&mut sum, &rows[cut..]);
+        assert_eq!(rounded(&sum).unwrap(), [1., 1.]);
+    }
 }
 
 #[test]
