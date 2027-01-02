@@ -7,8 +7,7 @@ Configuration reference for the lattice-serve HTTP server and CLI.
 This table lists the `LATTICE_*` environment variables that only lattice-serve's non-test code under
 `crates/serve/src/` reads. Variables that lattice-serve shares with other crates, such as `LATTICE_MODEL_CACHE`
 and `LATTICE_KV_F16`, keep their single row in [`crates/inference/CONFIG.md`](../inference/CONFIG.md), whose
-"How read" legend applies here too. `crates/inference/tests/env_var_contract.rs` reads both tables as one and
-fails when a variable is listed in both.
+"How read" legend applies here too. A variable is listed in one of the two tables only.
 
 | Variable                        | Crate | Read in                                | How read                                                                                                            | What it changes                   |
 | ------------------------------- | ----- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------- |

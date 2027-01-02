@@ -139,7 +139,7 @@ Qwen3.5 generation uses the separate `forward/metal_qwen35.rs` engine and is not
 
 ## Environment Variables
 
-This table lists every `LATTICE_*` environment variable that non-test code under `crates/*/src/` (every crate, library and `src/bin/` targets) reads or names. Variables used only by tests, benches, examples or `#[cfg(test)]` code are outside the table on purpose, so an absence here says nothing about them. Variables read only by lattice-serve are in [`crates/serve/CONFIG.md`](../serve/CONFIG.md). `tests/env_var_contract.rs` fails when a variable read by that code has no row below, when a row names a variable nothing reads, and when a non-test read tests a variable by presence.
+This table lists every `LATTICE_*` environment variable that non-test code under `crates/*/src/` (every crate, library and `src/bin/` targets) reads or names. Variables used only by tests, benches, examples or `#[cfg(test)]` code are outside the table on purpose, so an absence here says nothing about them. Variables read only by lattice-serve are in [`crates/serve/CONFIG.md`](../serve/CONFIG.md).
 
 How a variable is read, as used in the "How read" column:
 

@@ -13,6 +13,7 @@ pub const QWEN_DIR_ENV: &str = "LATTICE_SERVE_STANDALONE_QWEN_DIR";
 pub const GEMMA_DIR_ENV: &str = "LATTICE_SERVE_STANDALONE_GEMMA_DIR";
 pub const QWEN_Q4_DIR_ENV: &str = "LATTICE_SERVE_CHARACTERIZATION_QWEN_Q4_DIR";
 pub const SKIP_MARKER: &str = "LATTICE_SERVE_CHARACTERIZATION_SKIPPED";
+pub const METAL_TEST_ENFORCE_ENV: &str = "LATTICE_METAL_TEST_ENFORCE";
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(480);
@@ -26,6 +27,8 @@ const SERVER_STARTUP_ENV: &[&str] = &[
     "LATTICE_SERVE_PORT",
     "LATTICE_SERVE_EMBEDDING_MODEL",
     "LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR",
+    // The GPU lock belongs to the test, and the server it starts cannot hold it as well.
+    METAL_TEST_ENFORCE_ENV,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

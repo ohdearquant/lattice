@@ -4,7 +4,7 @@
 use lattice_inference_core::InferenceError;
 use metal::{
     BlitCommandEncoderRef, Buffer, CommandBuffer, CommandBufferRef, CommandQueue, CommandQueueRef,
-    ComputeCommandEncoderRef, Device, MTLCommandBufferStatus, NSRange, foreign_types,
+    ComputeCommandEncoderRef, Device, DeviceRef, MTLCommandBufferStatus, NSRange, foreign_types,
 };
 use objc::runtime::Sel;
 
@@ -52,6 +52,32 @@ where
     Ok(unsafe { T::from_ptr(raw) })
 }
 
+/// A new command queue. There is no GPU work without one, so every queue of lattice comes from here.
+///
+/// # Errors
+///
+/// Returns an error if the device cannot create a queue.
+///
+/// # Panics
+///
+/// In a test run, which sets `LATTICE_METAL_TEST_ENFORCE`, on macOS: panics if this process does not
+/// hold the GPU lock. Two programs on one GPU change each other's times and results.
+pub fn command_queue(device: &DeviceRef) -> Result<CommandQueue, InferenceError> {
+    #[cfg(target_os = "macos")]
+    crate::measurement::require_gpu_lock();
+    // SAFETY: newCommandQueue takes no arguments and returns a nullable owned MTLCommandQueue.
+    // Nil is rejected before its ownership passes to the wrapper.
+    unsafe {
+        let raw: *mut metal::MTLCommandQueue =
+            objc::Message::send_message(device, Sel::register("newCommandQueue"), ())
+                .map_err(|error| runtime(format!("queue creation failed: {error}")))?;
+        if raw.is_null() {
+            return Err(runtime("queue allocation failed".into()));
+        }
+        Ok(<CommandQueue as foreign_types::ForeignType>::from_ptr(raw))
+    }
+}
+
 fn command(queue: &CommandQueueRef) -> Result<&CommandBufferRef, InferenceError> {
     // SAFETY: commandBuffer takes no arguments and returns a nullable, autoreleased
     // MTLCommandBuffer. The callers keep the reference inside their pool.
@@ -90,21 +116,10 @@ impl Context {
     ///
     /// Returns an error if the device cannot create a queue.
     pub fn new(device: &Device) -> Result<Self, InferenceError> {
-        // SAFETY: newCommandQueue takes no arguments and returns a nullable owned MTLCommandQueue.
-        // Nil is rejected before its ownership passes to the wrapper.
-        let queue = || unsafe {
-            let raw: *mut metal::MTLCommandQueue =
-                objc::Message::send_message(&**device, Sel::register("newCommandQueue"), ())
-                    .map_err(|error| runtime(format!("queue creation failed: {error}")))?;
-            if raw.is_null() {
-                return Err(runtime("queue allocation failed".into()));
-            }
-            Ok(<CommandQueue as foreign_types::ForeignType>::from_ptr(raw))
-        };
         Ok(Self {
             device: device.clone(),
-            queue: queue()?,
-            aside: queue()?,
+            queue: command_queue(device)?,
+            aside: command_queue(device)?,
         })
     }
 

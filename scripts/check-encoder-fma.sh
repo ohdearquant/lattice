@@ -1,8 +1,8 @@
 #!/bin/sh
 # On x86-64 the encoder has one forward pass for processors with AVX2 and FMA, and one for all
 # others. A function that is not inlined into the first is built without those features and calls
-# the C library for each fused multiply-add. The results stay the same, so no test fails. This
-# looks in the assembly for such a call outside the pass for other processors.
+# the C library (`fmaf`) for each fused multiply-add. The results stay the same, so no test fails.
+# This builds the crates with the first pass alone and looks for such a call in the assembly.
 set -eu
 
 # The test of the AVX2 tiles returns early on a processor without them, which reads as a pass.
@@ -17,50 +17,48 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Write the assembly of the shared crate and of each model to a new directory.
+build() {
+    dir=$tmp/$1 units=$2 only=$3
+    mkdir "$dir"
+    compile "$dir" lattice_encoder "$root/crates/encoder/src/lib.rs"
+    for model in $models; do
+        case "$model" in
+            lattice-encoder-e5-small) family=bert ;;
+            lattice-encoder-embeddinggemma2) family=embeddinggemma2 ;;
+            *) echo "Unknown encoder $model" >&2; exit 2 ;;
+        esac
+        mkdir "$dir/$model"
+        compile "$dir/$model" "$(echo "$model" | tr - _)" "$root/crates/models/$family/encoder/src/lib.rs" \
+            --extern lattice_encoder="$dir/liblattice_encoder.rmeta"
+    done
+}
+
 compile() {
+    out=$1 name=$2 source=$3
+    shift 3
+    # shellcheck disable=SC2086 # `$only` is empty or two words.
     rustc --edition 2024 --target x86_64-unknown-linux-gnu --crate-type rlib -C opt-level=3 \
-        -C codegen-units="$units" --emit asm,metadata "$@"
+        -C codegen-units="$units" --emit asm,metadata $only --out-dir "$out" --crate-name "$name" "$source" "$@"
 }
 
-# Keep the shared assembly in the scan for unexpected calls. Only the selected model can
-# satisfy its own two instruction counts, even when both models use the same shared build.
-check_model() {
-    case "$model" in
-        lattice-encoder-e5-small) crate=lattice_encoder_e5_small; family=bert ;;
-        lattice-encoder-embeddinggemma2) crate=lattice_encoder_embeddinggemma2; family=embeddinggemma2 ;;
-        *) echo "Unknown encoder $model" >&2; exit 2 ;;
-    esac
-    mkdir "$dir/$model"
-    compile --out-dir "$dir/$model" --crate-name "$crate" \
-        --extern lattice_encoder="$dir/liblattice_encoder.rmeta" \
-        "$root/crates/models/$family/encoder/src/lib.rs"
-    awk -v encoder="$model" -v units="$units" '
-        # A symbol owns the lines from its label to its .size line.
-        FNR == 1 || $1 == ".size" { name = "" }
-        /^[A-Za-z_$][^ \t:]*:/ { name = $1; sub(/:.*/, "", name); sub(/\.llvm\.[0-9]+$/, "", name) }
-        /fmaf/ {
-            if (name !~ /^_[RZ]N.*15lattice_encoder5lanes8dispatch(17h[0-9a-f]+E)?$/) {
-                print encoder " has C library fused multiply-add in " (name ? name : "unknown code: " $0)
-                bad = 1
-            } else if (own) other++
-        }
-        own && $1 ~ /^vfmadd/ && name ~ /^_[RZ]N.*15lattice_encoder5lanes8dispatch5fused(17h[0-9a-f]+E)?$/ { fused++ }
-        END {
-            if (!other || !fused) { print encoder " lacks one or both forward passes"; bad = 1 }
-            if (!bad) print encoder " with AVX2 and FMA, " units " codegen units: " fused " fused instructions, no fmaf outside the pass for other processors"
-            exit bad
-        }' "$dir"/*.s own=1 "$dir/$model"/*.s
-}
+models=${*:-lattice-encoder-e5-small lattice-encoder-embeddinggemma2}
 
-if [ "$#" -eq 0 ]; then
-    set -- lattice-encoder-e5-small lattice-encoder-embeddinggemma2
-fi
+# The complete build holds the pass for other processors, so the search has to find its calls.
+build complete 16 ""
+for model in $models; do
+    grep -q fmaf "$dir/$model"/*.s || { echo "The search for fmaf finds nothing in $model" >&2; exit 1; }
+done
+
 # Inlining depends on how a crate is divided. Check both a single unit and the default 16.
 for units in 1 16; do
-    dir=$tmp/$units
-    mkdir "$dir"
-    compile --out-dir "$dir" --crate-name lattice_encoder "$root/crates/encoder/src/lib.rs"
-    for model do
-        check_model
+    build "$units" "$units" "--cfg encoder_fused_only"
+    if grep -n fmaf "$dir"/*.s "$dir"/*/*.s; then
+        echo "The pass for AVX2 and FMA calls the C library, $units codegen units" >&2
+        exit 1
+    fi
+    for model in $models; do
+        grep -q vfmadd "$dir/$model"/*.s || { echo "$model has no fused instruction" >&2; exit 1; }
+        echo "$model with AVX2 and FMA, $units codegen units: no call of the C library"
     done
 done

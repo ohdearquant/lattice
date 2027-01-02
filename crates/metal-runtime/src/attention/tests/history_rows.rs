@@ -119,7 +119,7 @@ fn history_groups_validate_the_entire_access_before_dispatch() {
     for format in FORMATS {
         let a = kernels(&gpu, format);
         // Even a regression must not submit the deliberately malformed commands.
-        let queue = gpu.device.new_command_queue();
+        let queue = crate::command_queue(&gpu.device).unwrap();
         let cmd = queue.new_command_buffer();
         let enc = cmd.new_compute_command_encoder();
         let run = |x, l, r, y| a.encode_history_rows(enc, &norm, x, l, r, y).is_ok();

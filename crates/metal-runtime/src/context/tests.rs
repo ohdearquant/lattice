@@ -56,6 +56,7 @@ fn parts_run_in_order_until_one_is_refused() {
 
 #[test]
 fn a_buffer_takes_only_what_fits() {
+    let _gpu = gpu_test_lock();
     let Some(Gpu { device, .. }) = Gpu::new("") else {
         return;
     };

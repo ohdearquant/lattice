@@ -332,6 +332,8 @@ async fn pooled_route_precedence_keeps_the_current_refusal_order() {
 
 #[tokio::test]
 async fn pooled_route_uses_the_served_model_and_preserves_mixed_batch_output() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let image_url = tiny_png_data_uri(1);
     let image_bytes = lattice_serve::serve::contract::decode_inline_image(&image_url)
         .expect("fixture image URI must decode");

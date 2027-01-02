@@ -1488,7 +1488,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         let kd = 8u32;
         let vd = 8u32;
@@ -1560,7 +1560,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         let kd = 8u32;
         let vd = 8u32;
@@ -1621,7 +1621,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         let kd = 8u32;
         let vd = 8u32;
@@ -1733,7 +1733,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         let kd = 8u32;
         let vd = 8u32;
@@ -1896,7 +1896,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused_q36");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const KD: u32 = 128;
         const HD: u32 = 5120;
@@ -1961,7 +1961,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused_q36");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const KD: u32 = 128;
         const HD: u32 = 5120;
@@ -1996,7 +1996,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_recurrence_sharded");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const KD: u32 = 128;
         const VD: u32 = 128;
@@ -2136,7 +2136,7 @@ mod gdn_850_failclosed {
         let pipe = device
             .new_compute_pipeline_state_with_function(&pipe_func)
             .expect("build gdn_precompute_keys pipeline");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const KD: u32 = 128;
         const HD: u32 = 5120;
@@ -2349,7 +2349,7 @@ mod gdn_850_failclosed {
         };
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         for case in [
             GdnDecodeCase {
@@ -2484,7 +2484,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_chunk_materialize_c32");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const KD: u32 = 128;
         const HD: u32 = 16;
@@ -2660,7 +2660,7 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let pipe = pipeline_for(&device, &lib, "gdn_chunk_materialize_c32");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const KD: u32 = 128;
         const HD: u32 = 16;
@@ -2756,7 +2756,7 @@ mod gdn_850_failclosed {
             .new_library_with_source(MSL_DECODE_REFERENCE, &opts)
             .expect("MSL_DECODE_REFERENCE must compile");
         let pipe = pipeline_for(&device, &lib, "decode_attention_reference");
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
         const HEAD_DIM: u32 = 8;
         const NUM_Q_HEADS: u32 = 1;

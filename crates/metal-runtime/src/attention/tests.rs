@@ -1078,7 +1078,7 @@ fn a_batch_checks_every_row_before_dispatch() {
     let (query, saved, tmp, output) = (at(&q, 0), at(&scores, 0), at(&parts, 0), at(&out, 0));
 
     // Invalid commands must never run, even if a check is removed.
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let command = queue.new_command_buffer();
     let enc = command.new_compute_command_encoder();
     let heads = |x, l, r: &[[f32; 2]], y| batch.encode_heads(enc, &norm, x, l, r, y);

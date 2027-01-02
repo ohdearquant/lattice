@@ -8,6 +8,14 @@ use lattice_model_embeddinggemma2::test_support as fixture;
 /// Every load holds the text layers in their published size, so one test loads at a time.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The turn of a test that embeds: a build with the GPU path computes there.
+async fn turn() -> impl Sized {
+    let turn = ONE_AT_A_TIME.lock().await;
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let turn = (turn, lattice_metal_runtime::measurement::gpu_test_lock());
+    turn
+}
+
 fn service(dir: &Path, width: Option<usize>, mode: IdentityMode) -> NativeEmbeddingService {
     let config = ModelConfig::try_new(EmbeddingModel::EmbeddingGemma2, width).unwrap();
     let mut service = NativeEmbeddingService::with_model_config(config)
@@ -31,9 +39,7 @@ async fn embed(service: &NativeEmbeddingService, role: EmbeddingRole) -> Identif
 
 #[tokio::test]
 async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
-    let _turn = ONE_AT_A_TIME.lock().await;
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-    let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
+    let _turn = turn().await;
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
     let fresh = || service(dir.path(), Some(32), IdentityMode::Full);
@@ -59,7 +65,7 @@ async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
 
 #[tokio::test]
 async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
@@ -107,7 +113,7 @@ async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
 
 #[tokio::test]
 async fn gemma_full_identity_changes_for_each_consumed_input() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     let baseline_dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(baseline_dir.path()).unwrap();
     let baseline_service = service(baseline_dir.path(), None, IdentityMode::Full);
@@ -159,7 +165,7 @@ async fn gemma_full_identity_changes_for_each_consumed_input() {
 
 #[tokio::test]
 async fn gemma_failed_load_returns_no_identified_batch() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), b"invalid").unwrap();
@@ -262,7 +268,7 @@ fn expected_full_digest(dir: &Path, program: &str, weights: (usize, [u8; 32])) -
 
 #[tokio::test]
 async fn gemma_identified_digest_matches_independent_load_recipe() {
-    let _turn = ONE_AT_A_TIME.lock().await;
+    let _turn = turn().await;
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
     let weights = weight_recipe(dir.path());
@@ -314,9 +320,7 @@ const GEMMA_BACKEND: EmbeddingBackend = if cfg!(all(
 
 #[tokio::test]
 async fn gemma_identified_batch_reports_its_backend_per_vector() {
-    let _turn = ONE_AT_A_TIME.lock().await;
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-    let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
+    let _turn = turn().await;
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);

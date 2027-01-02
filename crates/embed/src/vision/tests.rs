@@ -279,6 +279,7 @@ fn embed_image_matches_raw_inference_primitive() {
 fn embed_image_metal_matches_raw_inference_primitive() {
     use lattice_model_qwen35::vision::pooled_embed::embed_image_from_bytes_f16_metal;
 
+    let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
     let (cfg, weights, vision_weights) = tiny_vlm_fixture();
     let tokenizer = tiny_tokenizer();
     let png = make_test_png(8, 8, 0);

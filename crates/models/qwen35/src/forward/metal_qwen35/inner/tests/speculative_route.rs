@@ -907,6 +907,47 @@ fn speculative_route_batch_gemm_loop_is_marked_excluded_and_never_shared() {
     );
 }
 
+/// The batch-GEMM loop returns as many tokens as were asked for and no more, also when a round
+/// verified more of them than were left (#2487).
+#[test]
+fn speculative_route_batch_gemm_loop_keeps_to_the_number_of_tokens_asked_for() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        eprintln!("SKIP batch length assertions: no Metal device");
+        return;
+    }
+    let tokenizer = single_char_vocab_tokenizer();
+    let (mut cfg, weights) = tiny_metal_qwen35_fixture();
+    cfg.mtp_num_hidden_layers = 1;
+    let run = |pending: usize, n: usize, stop: &[u32]| {
+        let mut state = metal_state_with_constant_zero_draft_mtp_for_test(&weights, &cfg);
+        let mut logits = vec![-1.0f32; cfg.vocab_size];
+        logits[pending] = 100.0;
+        state
+            .generate_greedy_mtp_batch_gemm_legacy(
+                &logits,
+                0,
+                &tokenizer,
+                &greedy_cfg(n, stop, true),
+            )
+            .expect("batch route")
+    };
+    for pending in [0, 3, 5] {
+        let most = run(pending, 7, &[]).token_ids;
+        for n in 0..=7 {
+            let out = run(pending, n, &[]);
+            assert_eq!(out.token_ids, most[..n], "p{pending}/n{n}");
+            assert_eq!(out.generated_tokens, n, "p{pending}/n{n}");
+            assert!(!out.stopped, "p{pending}/n{n}");
+            assert_eq!(out.stop_reason, Some(StopReason::Length), "p{pending}/n{n}");
+        }
+    }
+    // Zero tokens asked for end before the first one is looked at, a stop token included.
+    let out = run(5, 0, &[5]);
+    assert!(out.token_ids.is_empty() && !out.stopped);
+    assert!(run(5, 1, &[5]).stopped);
+}
+
 /// The real Q4 checkpoint with its MTP head, driven through the entry the selectors choose:
 /// `LATTICE_MTP` unset must leave no speculative record, set must record the route the
 /// batch selector implies. Prints the actual output token counts and the route; nothing is

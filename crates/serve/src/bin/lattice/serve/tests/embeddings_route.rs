@@ -306,6 +306,8 @@ async fn a_text_encoder_refuses_what_it_does_not_take() {
 
 #[tokio::test]
 async fn happy_path_image() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let response = router(state_with_embedder())
         .oneshot(post_embeddings(serde_json::json!({
             "input": {"type": "image_url", "image_url": {"url": tiny_png_data_uri(0)}},
@@ -325,6 +327,8 @@ async fn happy_path_image() {
 
 #[tokio::test]
 async fn mixed_batch_preserves_input_order() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let response = router(state_with_embedder())
         .oneshot(post_embeddings(serde_json::json!({
             "input": [

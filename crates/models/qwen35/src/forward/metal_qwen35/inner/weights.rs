@@ -736,7 +736,8 @@ impl MetalQwen35State {
             "Metal GPU initialized for Q4 direct-load forward pass"
         );
 
-        let queue = device.new_command_queue();
+        let queue =
+            lattice_metal_runtime::command_queue(&device).map_err(|error| error.to_string())?;
 
         // Q4 dir always uses Q4_0 format.
         let quant_format = QuantFormat::Q4_0;

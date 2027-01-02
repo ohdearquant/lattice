@@ -253,6 +253,7 @@ fn the_largest_and_smallest_values_keep_their_digits() {
 
 #[test]
 fn only_weights_with_a_half_precision_value_fit() {
+    let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new_apple7(msl::GEMV_Q4) else {
         return;
     };
@@ -318,7 +319,7 @@ fn invalid_ranges_aliases_and_sizes_are_refused() {
     let room = |vectors, columns| HalfInputs::new(&gpu.device, vectors, columns).unwrap();
     let wide = Q4Matrix::new(&gpu.buffer(&[0u32; 20]), 0, 1, 128).unwrap();
     let (wide_input, wide_output) = (gpu.buffer(&[0u32; 256]), gpu.buffer(&[0u32; 2]));
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let enc = queue.new_command_buffer().new_compute_command_encoder();
     let mut seen = Vec::new();
     for (case, x, y, vectors, ok) in [

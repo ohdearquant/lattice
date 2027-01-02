@@ -59,6 +59,7 @@ fn serve(dir: &Path) -> Run {
 fn serve_with(dir: &Path, args: &[&str]) -> Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lattice"));
     command
+        .env_remove(common::METAL_TEST_ENFORCE_ENV)
         .args(["serve", "--host", "127.0.0.1", "--port", "0", "--model"])
         .arg(dir)
         .args(args);
@@ -138,6 +139,7 @@ mod mapped_weights {
         fn serve(&self, home: &Path, args: &[&str]) -> Run {
             let mut command = Command::new(env!("CARGO_BIN_EXE_lattice"));
             command
+                .env_remove(common::METAL_TEST_ENFORCE_ENV)
                 .args(["serve", "--host", "127.0.0.1", "--port", "0", "--model"])
                 .arg(self.path("model"))
                 .arg("--mapped-weights")
@@ -421,6 +423,7 @@ mod live_routes {
         fn spawn(model: &Path) -> Self {
             let port = free_loopback_port();
             let mut child = Command::new(env!("CARGO_BIN_EXE_lattice"))
+                .env_remove(crate::common::METAL_TEST_ENFORCE_ENV)
                 .args(["serve", "--host", "127.0.0.1", "--port"])
                 .arg(port.to_string())
                 .arg("--model")

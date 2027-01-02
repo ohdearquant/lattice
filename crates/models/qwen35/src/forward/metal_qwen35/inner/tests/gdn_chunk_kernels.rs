@@ -51,7 +51,7 @@ fn gdn_chunk_kernels_match_the_recurrence() {
         );
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let library = device
         .new_library_with_source(MSL_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");

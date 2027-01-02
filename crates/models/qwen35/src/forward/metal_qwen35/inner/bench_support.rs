@@ -585,7 +585,7 @@ fn decode_attention_partition_sweep_dispatch(
     }
 
     let device = metal::Device::system_default().ok_or_else(|| "no Metal device".to_string())?;
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).map_err(|error| error.to_string())?;
     let pipelines = build_pipelines(&device, cfg)?;
     let partial = super::dispatch::select_decode_partial(
         kv_f16,

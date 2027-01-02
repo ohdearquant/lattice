@@ -266,7 +266,7 @@ fn invalid_requests_fail_before_encoding() {
     };
     let mode = ExpertOutput::Add;
     matrix.check(x, y, mode).unwrap();
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let reject = |m: PackedMatrix<'_>, input: At<'_>, output: At<'_>, reason: &str| {
         let error = m.check(input, output, mode).unwrap_err().to_string();
         assert!(error.contains(reason), "{error} needs {reason}");

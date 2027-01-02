@@ -20,7 +20,7 @@ fn main() {
 
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
     let device = Device::system_default().unwrap();
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
     let device_ptr = &*device as *const DeviceRef as *const Object as *mut Object;
 
     let m: u64 = 5;

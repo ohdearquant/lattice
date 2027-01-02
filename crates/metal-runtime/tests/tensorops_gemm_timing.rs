@@ -215,7 +215,7 @@ fn tensorops_gemm_timing() {
     let _gpu = gpu_test_lock();
     let device = Device::system_default().expect("Metal device");
     println!("device name={}", device.name());
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
     let q8_tiled = pipeline(&device, Q8_TILED, "gemm_q8_tiled", true).expect("gemm_q8_tiled");
     let f32_sg = pipeline(&device, F32_SG, "gemm_f32_sg", true).expect("gemm_f32_sg");
     let q8_tops = pipeline(&device, Q8_TENSOROPS, "gemm_q8_tensorops_probe", false);

@@ -856,7 +856,7 @@ fn bench_noop_command_buffer(c: &mut Criterion) {
             return;
         };
 
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
 
         let mut group = c.benchmark_group("noop_command_buffer");
         group.sample_size(20);
@@ -945,7 +945,7 @@ fn bench_metal_topk_dispatch_only(c: &mut Criterion) {
             return;
         };
 
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
 
         let src_data = rand_f32_vec(QWEN35_VOCAB_SIZE, 0xCAFE_BABE);
         let logits_buf =
@@ -1328,7 +1328,7 @@ fn bench_metal_topk_plus_readback(c: &mut Criterion) {
             return;
         };
 
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
         let src_data = rand_f32_vec(QWEN35_VOCAB_SIZE, 0xCAFE_BABE);
         let logits_buf =
             device.new_buffer(FULL_READBACK_BYTES, MTLResourceOptions::StorageModeShared);
@@ -1901,7 +1901,7 @@ fn bench_topk_parity(c: &mut Criterion) {
             eprintln!("[topk_parity] select50_merge pipeline failed");
             return;
         };
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
 
         let parity_logits = rand_f32_vec(PARITY_VOCAB_SIZE, 0xFEED_C0DE);
 

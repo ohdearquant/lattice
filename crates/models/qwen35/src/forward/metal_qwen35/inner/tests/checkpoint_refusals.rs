@@ -206,7 +206,7 @@ fn lora_gemv_kernel_matches_cpu_reference() {
     let y_buf = make_buf(&y_init);
     let inter_buf = device.new_buffer((rank as u64) * 4, MTLResourceOptions::StorageModeShared);
 
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let cmd = queue.new_command_buffer();
     let enc = cmd.new_compute_command_encoder();
 

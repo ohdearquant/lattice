@@ -345,18 +345,7 @@ impl MetalErnie45State {
         let device =
             Device::system_default().ok_or_else(|| runtime("no Metal device available"))?;
         let pipelines = Pipelines::new(&device, cfg)?;
-        let queue_selector = objc::runtime::Sel::register("newCommandQueue");
-        // SAFETY: newCommandQueue takes no arguments and returns a nullable owned
-        // MTLCommandQueue. Check nil before transferring its +1 ownership to metal-rs.
-        let queue = unsafe {
-            let raw: *mut metal::MTLCommandQueue =
-                objc::Message::send_message(&*device, queue_selector, ())
-                    .map_err(|error| runtime(format!("queue creation failed: {error}")))?;
-            if raw.is_null() {
-                return Err(runtime("queue allocation failed"));
-            }
-            <CommandQueue as metal::foreign_types::ForeignType>::from_ptr(raw)
-        };
+        let queue = lattice_metal_runtime::command_queue(&device)?;
         let command_buffer_selector = objc::runtime::Sel::register("commandBuffer");
         let compute_encoder_selector = objc::runtime::Sel::register("computeCommandEncoder");
         let q_dim = cfg.num_attention_heads * cfg.head_dim;

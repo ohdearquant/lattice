@@ -422,7 +422,7 @@ fn bench_reference_decode(c: &mut Criterion) {
             );
             std::process::exit(1);
         };
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
 
         let compile_opts = CompileOptions::new();
         eprint!("[decode_attn_bench] Compiling reference kernel...");
@@ -545,7 +545,7 @@ fn bench_flash_decode(c: &mut Criterion) {
             );
             std::process::exit(1);
         };
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
 
         let compile_opts = CompileOptions::new();
 

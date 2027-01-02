@@ -198,7 +198,7 @@ fn prefill_attention_matches_the_reference() {
     let library = device
         .new_library_with_source(MSL_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
     let mut data = random_data();
     // Groups of 3 and 5 leave rows of their g4 and g6 kernels unused.
@@ -279,7 +279,7 @@ fn matrix_attention_matches_the_reference() {
     let library = device
         .new_library_with_source(MSL_ATTENTION_MATRIX_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
     let mut data = random_data();
     for (base, rows) in [
@@ -368,7 +368,7 @@ fn matrix_attention_writes_every_output_once() {
             &CompileOptions::new(),
         )
         .expect("counting Metal source must compile");
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     for block in MATRIX_ATTENTION_ROWS {
         let block = block as usize;
         let name = format!("prefill_attention_matrix_{block}");

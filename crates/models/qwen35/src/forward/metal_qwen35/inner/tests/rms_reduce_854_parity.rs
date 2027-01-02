@@ -615,7 +615,7 @@ fn qwen35_rms_kernels_match_pre_854_oracle_on_finite_input() {
     let live_lib = device
         .new_library_with_source(MSL_SOURCE, &opts)
         .expect("live post-#854 MSL_SOURCE must compile");
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
     // Non-multiple-of-256 dims exercise the strided accumulation loop's
     // tail; includes small/negative/near-zero lanes.

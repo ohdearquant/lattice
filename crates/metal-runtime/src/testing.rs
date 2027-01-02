@@ -59,7 +59,7 @@ impl Gpu {
         };
         Some(Self {
             library: compile_library(&device, source, InferenceError::Inference).unwrap(),
-            queue: device.new_command_queue(),
+            queue: crate::command_queue(&device).unwrap(),
             device,
         })
     }
