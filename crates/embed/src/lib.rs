@@ -19,15 +19,27 @@
 #![warn(missing_docs)]
 #![allow(clippy::clone_on_copy)]
 
+#[cfg(all(
+    feature = "service",
+    not(any(
+        feature = "bert",
+        feature = "embeddinggemma2",
+        feature = "qwen3-embedding"
+    ))
+))]
+compile_error!(
+    "turn on a model family instead of `service`: `embeddinggemma2`, `bert` or `qwen3-embedding`"
+);
+
 mod cache;
-#[cfg(feature = "native")]
+#[cfg(feature = "service")]
 pub mod drift;
 mod error;
 mod model;
 pub mod service;
 pub use lattice_simd as simd;
 pub mod types;
-#[cfg(feature = "native")]
+#[cfg(feature = "qwen35-vision")]
 pub mod vision;
 // Keep this gate aligned with wasm-bindgen's wasm32-only dependency — see docs/design.md.
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
@@ -44,7 +56,7 @@ pub use service::{
 };
 pub use simd::{SimdConfig, simd_config};
 
-#[cfg(feature = "native")]
+#[cfg(feature = "service")]
 pub use service::{CachedEmbeddingService, NativeEmbeddingService};
 
 /// Utility functions for vector operations.

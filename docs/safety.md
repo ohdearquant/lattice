@@ -112,13 +112,13 @@ safety invariant is documented at the call site.
 
 ## Feature Flags That Reduce Unsafe Surface
 
-| Flag                       | Effect                                                     |
-| -------------------------- | ---------------------------------------------------------- |
-| Default (`native`, no GPU) | 30 unsafe blocks in `embed` (SIMD only)                    |
-| Disable `native` feature   | 0 unsafe blocks in `embed` (no inference, remote API only) |
-| No `metal-gpu`             | Removes Metal FFI unsafe blocks in `inference`             |
-| No `f16`                   | Removes f16 bit-cast unsafe in `inference`                 |
-| `lattice-fann` standalone  | 0 unsafe regardless of features                            |
+| Flag                      | Effect                                                     |
+| ------------------------- | ---------------------------------------------------------- |
+| Default (no GPU)          | 30 unsafe blocks in `embed` (SIMD only)                    |
+| No model family           | 0 unsafe blocks in `embed` (no inference, remote API only) |
+| No `metal-gpu`            | Removes Metal FFI unsafe blocks in `inference`             |
+| No `f16`                  | Removes f16 bit-cast unsafe in `inference`                 |
+| `lattice-fann` standalone | 0 unsafe regardless of features                            |
 
 To build with the smallest possible unsafe surface for audit purposes:
 

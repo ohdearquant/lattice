@@ -313,10 +313,9 @@ async fn e5_missing_config_or_report_is_unavailable_and_failed_load_is_error() {
         EmbeddingModel::MultilingualE5Base,
     ] {
         let service = NativeEmbeddingService::with_model(family);
-        let loaded = load_model_sync_with_bert_acquisition(
+        let loaded = load_with_acquisition(
             service.model_config,
             IdentityMode::Full,
-            None,
             |_| BertModel::from_directory(&dir).map_err(|e| e.to_string()),
             identify,
         )
@@ -659,10 +658,9 @@ async fn minilm_missing_config_or_report_is_unavailable_and_failed_load_is_error
     write_checkpoint(&dir).unwrap();
     for (family, _, _) in minilm_cases() {
         let service = NativeEmbeddingService::with_model(family);
-        let loaded = load_model_sync_with_bert_acquisition(
+        let loaded = load_with_acquisition(
             service.model_config,
             IdentityMode::Full,
-            None,
             |_| BertModel::from_directory(&dir).map_err(|e| e.to_string()),
             identify,
         )

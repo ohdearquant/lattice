@@ -321,7 +321,7 @@ impl EmbeddingModel {
     /// is the legacy mean strategy, not this per-model policy.
     ///
     /// See [`docs/model.md`](../docs/model.md#embeddingmodel-source-behavior) for pooling routing.
-    #[cfg(feature = "native")]
+    #[cfg(feature = "service")]
     #[inline]
     pub const fn bert_pooling(&self) -> Option<lattice_compute::pool::BertPooling> {
         match self {

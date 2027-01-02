@@ -4,9 +4,11 @@
 //! a lazy local-inference service and an LRU caching wrapper. See `docs/service.md` for lifecycle,
 //! validation, cache, and contract boundaries.
 
-#[cfg(feature = "native")]
+#[cfg(feature = "service")]
 mod cached;
-#[cfg(feature = "native")]
+#[cfg(any(feature = "service", feature = "qwen35-vision"))]
+mod identity;
+#[cfg(feature = "service")]
 mod native;
 
 #[cfg(test)]
@@ -27,18 +29,17 @@ std::thread_local! {
 }
 
 // Re-exports
-#[cfg(feature = "native")]
+#[cfg(feature = "service")]
 pub use cached::CachedEmbeddingService;
-#[cfg(feature = "native")]
+#[cfg(any(feature = "service", feature = "qwen35-vision"))]
+pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
+#[cfg(feature = "service")]
+pub use native::NativeEmbeddingService;
+#[cfg(feature = "service")]
 #[doc(hidden)]
 pub use native::block_on;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use native::identify_bytes;
-#[cfg(feature = "native")]
-pub use native::{
-    EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode,
-    NativeEmbeddingService,
-};
 
 /// **Stable**: default maximum batch size to prevent OOM.
 ///
@@ -114,12 +115,12 @@ pub(crate) fn validate_texts(texts: &[String]) -> Result<()> {
     validate_texts_bounded(texts, MAX_TEXT_BYTES)
 }
 
-#[cfg(all(test, feature = "native"))]
+#[cfg(all(test, feature = "service"))]
 pub(crate) fn reset_validate_texts_calls() {
     VALIDATE_TEXTS_CALLS.set(0);
 }
 
-#[cfg(all(test, feature = "native"))]
+#[cfg(all(test, feature = "service"))]
 pub(crate) fn validate_texts_calls() -> usize {
     VALIDATE_TEXTS_CALLS.get()
 }
@@ -254,9 +255,9 @@ pub struct EmbeddingsWithIdentity {
 
 enum ValidatedTextBatchInner<'a> {
     // Only native services construct these; the public delegation hook retains their readers.
-    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
     Contiguous(&'a [String]),
-    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
     Borrowed(&'a [&'a str]),
 }
 
@@ -270,7 +271,7 @@ pub struct ValidatedTextBatch<'a> {
 }
 
 impl<'a> ValidatedTextBatch<'a> {
-    #[cfg(feature = "native")]
+    #[cfg(feature = "service")]
     pub(in crate::service) fn new(texts: &'a [String]) -> Result<Self> {
         validate_texts(texts)?;
         Ok(Self {
@@ -278,7 +279,7 @@ impl<'a> ValidatedTextBatch<'a> {
         })
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "service")]
     pub(in crate::service) fn borrowed_subset<'b>(
         &'b self,
         texts: &'b [&'b str],
@@ -311,7 +312,7 @@ impl<'a> ValidatedTextBatch<'a> {
         }
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "service")]
     pub(in crate::service) fn borrowed(&self) -> Option<&'a [&'a str]> {
         match self.inner {
             ValidatedTextBatchInner::Contiguous(_) => None,

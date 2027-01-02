@@ -8,7 +8,8 @@
 # Options:
 #   --out <dir>       Output directory (default: apps/macos/dist/)
 #   --skip-build      Skip `swift build -c release` (use existing .build/release/Lattice)
-#   --skip-cargo      Skip cargo builds (use existing Cargo target binaries)
+#   --skip-cargo      Skip cargo builds (use existing Cargo target binaries;
+#                     `embed` has to be built with `--features native`)
 #   --print-version   Print the workspace-derived app version and exit
 #   --print-target-release
 #                     Print the Cargo output directory of the dist profile and exit
@@ -150,9 +151,11 @@ if [ "$SKIP_CARGO" = false ]; then
     cargo build --profile dist -p lattice-serve --bin lattice_serve \
         --features "f16,metal-gpu" \
         --manifest-path "$REPO_ROOT/Cargo.toml"
-    # lattice-embed: embed CLI (native default features)
-    echo "    cargo build --profile dist -p lattice-embed --bin embed"
+    # lattice-embed: embed CLI. The app selects Qwen3 text models and Qwen3.5 image embeddings, which
+    # are not in the default features.
+    echo "    cargo build --profile dist -p lattice-embed --bin embed --features native"
     cargo build --profile dist -p lattice-embed --bin embed \
+        --features native \
         --manifest-path "$REPO_ROOT/Cargo.toml"
 fi
 

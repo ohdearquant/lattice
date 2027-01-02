@@ -47,6 +47,7 @@ enum LatticeBinary {
         case .evalPerplexity: ["f16", "metal-gpu"]
         case .chatMetal:      ["f16", "metal-gpu"]
         case .latticeServe:   ["f16", "metal-gpu"]
+        case .embed:          ["native"]
         default:              []
         }
     }

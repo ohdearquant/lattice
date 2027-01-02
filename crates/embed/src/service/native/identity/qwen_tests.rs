@@ -48,8 +48,12 @@ async fn ordered_l2_separates_qwen_identities_and_saved_embeddings() {
     assert!(matches!(changed.identity, EmbeddingSpaceIdentity::Known(_)));
     assert!(!ordinary.identity.known_match(&changed.identity));
     let path = |identity| {
-        super::super::saved_embeddings_path(EmbeddingModel::Qwen3Embedding0_6B, 32, &Ok(identity))
-            .unwrap()
+        super::super::qwen::saved_embeddings_path(
+            EmbeddingModel::Qwen3Embedding0_6B,
+            32,
+            &Ok(identity),
+        )
+        .unwrap()
     };
     assert_ne!(path(ordinary.identity), path(changed.identity));
 }
@@ -165,7 +169,7 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
     struct CacheDirectoryGuard(Option<std::path::PathBuf>);
     impl Drop for CacheDirectoryGuard {
         fn drop(&mut self) {
-            super::super::TEST_CACHE_DIRECTORY
+            super::super::qwen::TEST_CACHE_DIRECTORY
                 .with(|directory| *directory.borrow_mut() = self.0.take());
         }
     }
@@ -178,14 +182,14 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
         br#"{"eos_token_id":3,"tokenizer_rev":"fixture-tokenizer"}"#,
     )
     .unwrap();
-    let previous = super::super::TEST_CACHE_DIRECTORY
+    let previous = super::super::qwen::TEST_CACHE_DIRECTORY
         .with(|directory| directory.replace(Some(cache_dir.path().to_path_buf())));
     let cache_guard = CacheDirectoryGuard(previous);
     assert!(cache_guard.0.is_none());
 
     let service = service(checkpoint_dir.path(), IdentityMode::Full);
     let config = service.model_config;
-    let loaded = super::super::load_qwen_model(
+    let loaded = super::super::qwen::load(
         config,
         IdentityMode::Full,
         Some(checkpoint_dir.path()),
@@ -212,7 +216,7 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
             .to_string_lossy()
             .starts_with("embed_qwen3-embedding-0.6b_32d_")
     );
-    let restored = super::super::load_qwen_model(
+    let restored = super::super::qwen::load(
         config,
         IdentityMode::Full,
         Some(checkpoint_dir.path()),

@@ -193,8 +193,10 @@ a mixed request reaches it only for its missing subset.
 
 ## NativeEmbeddingService
 
-`NativeEmbeddingService` is available with the `native` feature, which is enabled by default. It
-uses `lattice-inference` directly, with SIMD-capable local kernels and safetensors model loading;
+`NativeEmbeddingService` is available when at least one text family is in the build. `embeddinggemma2`
+and `bert` are on by default, `qwen3-embedding` is not. Loading a model of a family that is not in the
+build returns an error that names the feature. The service uses the crates of the model families
+directly, with SIMD-capable local kernels and safetensors model loading;
 there is no ONNX runtime, C++ FFI, or external embedding process.
 
 ### Construction and configuration
@@ -375,8 +377,8 @@ received the expected number of new vectors.
 
 ## Optional parts
 
-The `parallel` and `tracing` features are on by default. `default-features = false` with `native`
-alone leaves both out, and `scripts/check-embed-minimal.sh` tests that build. Cargo adds features
+The `parallel` and `tracing` features are on by default. `default-features = false` with the model
+families alone leaves both out, and `scripts/check-embed-minimal.sh` tests that build. Cargo adds features
 up: one dependant that turns a feature on turns it on for every user of these crates in the same
 build, and `cargo tree -e features` shows which one did.
 

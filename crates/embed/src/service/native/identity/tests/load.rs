@@ -467,10 +467,9 @@ async fn cached_identity_is_computed_once_per_loaded_service_and_used_by_concurr
     let service = std::sync::Arc::new(NativeEmbeddingService::with_bge_small_directory(
         directory.path(),
     ));
-    let loaded = load_model_sync_with_bert_acquisition(
+    let loaded = load_with_acquisition(
         service.model_config,
         service.identity_mode,
-        None,
         |_| {
             BertModel::from_directory_with_report(directory.path())
                 .map_err(|error| error.to_string())
@@ -517,10 +516,9 @@ async fn identity_error_is_retained_without_failing_ordinary_embedding() {
     let directory = tempfile::tempdir().unwrap();
     Inputs::new(false, 0).write(directory.path());
     let service = NativeEmbeddingService::with_bge_small_directory(directory.path());
-    let loaded = load_model_sync_with_bert_acquisition(
+    let loaded = load_with_acquisition(
         service.model_config,
         service.identity_mode,
-        None,
         |_| {
             BertModel::from_directory_with_report(directory.path())
                 .map_err(|error| error.to_string())
@@ -564,10 +562,9 @@ async fn concurrent_initialization_publishes_one_identity() {
             scope.spawn(|| {
                 barrier.wait();
                 let loaded = service.model.get_or_init(|| {
-                    load_model_sync_with_bert_acquisition(
+                    load_with_acquisition(
                         service.model_config,
                         service.identity_mode,
-                        None,
                         |_| {
                             BertModel::from_directory_with_report(directory.path())
                                 .map_err(|error| error.to_string())
@@ -595,10 +592,9 @@ async fn service_without_a_load_report_retains_unavailable_identity() {
     let directory = tempfile::tempdir().unwrap();
     Inputs::new(false, 0).write(directory.path());
     let service = NativeEmbeddingService::with_bge_small_directory(directory.path());
-    let loaded = load_model_sync_with_bert_acquisition(
+    let loaded = load_with_acquisition(
         service.model_config,
         service.identity_mode,
-        None,
         |_| BertModel::from_directory(directory.path()).map_err(|error| error.to_string()),
         identify,
     )
