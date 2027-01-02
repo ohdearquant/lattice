@@ -25,13 +25,14 @@ use crate::words::WordTable;
 use lattice_arch::encoder::Normalization;
 use lattice_arch::multimodal::placeholder_scatter::scatter_rows;
 use lattice_compute::forward::cpu::{matmul_bt, matmul_into};
-use lattice_inference_core::InferenceError;
-use lattice_inference_core::pool::prelude::*;
+use lattice_encoder_embeddinggemma2::{MAX_PIECES, extra_workspace};
+use lattice_inference_core::{InferenceError, pool};
 use lattice_tokenizer::common::{EmbeddingTokenCounts, Tokenizer};
 use lattice_tokenizer::gemma_bpe::GemmaBpeTokenizer;
 use lattice_weights::bounded_config::read_config_json_bounded;
 use lattice_weights::f32_weights::SafetensorsFile;
 use lattice_weights::file_text::FileText;
+use pool::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
 use text::TextPass;
@@ -739,18 +740,25 @@ impl EmbeddingGemma2Model {
     }
 
     /// One embedding per token sequence at `width` leading dimensions, each with the bits of
-    /// [`EmbeddingGemma2Model::encode_ids_at_widths`] with that single width. Every sequence runs
-    /// on one thread, and several run at a time.
+    /// [`EmbeddingGemma2Model::encode_ids_at_widths`] with that single width. Several sequences run
+    /// at a time, each on one thread. A processor without a matrix unit runs a few sequences one
+    /// after the other, each on several threads.
     pub fn encode_ids_batch(
         &self,
         batch: &[Vec<u32>],
         width: usize,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.check_widths(&[width])?;
-        batch
-            .par_iter()
-            .map(|ids| self.encode_ids(ids, Some(width)))
-            .collect()
+        let encode = |ids: &Vec<u32>| self.encode_ids(ids, Some(width));
+        let threads = pool::current_num_threads();
+        let shares = |ids: &Vec<u32>| {
+            extra_workspace(ids.len().min(MAX_PIECES), threads)
+                .is_some_and(|extra| extra.helpers > 0)
+        };
+        if 2 * batch.len() <= threads && batch.iter().all(shares) {
+            return batch.iter().map(encode).collect();
+        }
+        batch.par_iter().map(encode).collect()
     }
 
     /// As [`EmbeddingGemma2Model::encode_ids_batch`], on the GPU through `state`, which must have

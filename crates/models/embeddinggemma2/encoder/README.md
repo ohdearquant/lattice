@@ -73,20 +73,22 @@ this way, and its GPU layers read the same matrices.
 same bits as their plain forms. The application implements `Workers`. Its width includes the submitter. A width of one
 keeps all work on the caller. A width of zero stops the request. Up to seven additional threads can help.
 
-On Apple silicon with SME2, each participant checks for the instruction set once per text. Each direct BF16 product
-still checks the current thread's matrix state. For 12 tokens the caller alone runs 241 products. With helpers the
-team divides those products into 3,336 groups of 64 columns.
+A matrix unit does the work of several threads, so on a processor that has one the caller runs each text alone. On any
+other processor the rows of the text are cut into blocks. In every layer each block first makes its queries, keys and
+values. Once all of them are there, each block attends to them and finishes its rows. A thread takes the next block when
+it is done with one. Each sum belongs to one thread, which adds its terms in the order of the plain form.
 
 The host can use `std::thread::Builder::spawn_scoped` to start the borrowed action. Start it on a separate thread and
-return the handle immediately. A refused start leaves work to the caller. A worker claims output columns, keeping
-each sum in order. The threads finish before the next text starts. A panic on a worker is resumed on the submitter.
+return the handle immediately. A refused start leaves work to the caller. The threads finish before the next text
+starts. A panic on a worker is resumed on the submitter.
 
-`running()` must be quick and safe to call concurrently. A false result before a layer or a group of columns stops the
-whole batch. For a deadline shared by several requests, each host can check the same stop flag.
+`running()` must be quick and safe to call concurrently. A false result before a block stops the whole batch. For a
+deadline shared by several requests, each host can check the same stop flag.
+
+`TextLayers::sums_parallel` and `TextLayers::states_parallel` take the same `Workers` for your own rows.
 
 Call `extra_workspace(count, width)` with a wrapped token count. The additional arrays need at most
-`shared + helpers * each` bytes. For 12 tokens the shared arrays need 327,680 bytes and each helper needs 524,288 bytes.
-They are absent at width one. Account separately for the host's thread stacks, scheduling records and allocator
+`shared + helpers * each` bytes, and `helpers` is zero where the caller runs alone. Account separately for the host's thread stacks, scheduling records and allocator
 overhead. Different simultaneous requests have their own working storage and share the one verified model.
 
 ## Convert the model

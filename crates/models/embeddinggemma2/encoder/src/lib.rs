@@ -134,7 +134,8 @@ impl lattice_encoder::Parallel for Text {
         workers: &Self::Workers<'_>,
     ) -> Result<Option<Vec<f32>>, Error> {
         let scaled = scaled_rows(&self.words, ids)?;
-        model_result(self.tower.sum_parallel(&scaled, workers))
+        let sums = self.tower.sum_parallel(&scaled, W, workers, &mut || false);
+        model_result(sums)
     }
 }
 

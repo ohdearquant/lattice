@@ -2,7 +2,7 @@
 //! checkpoint itself or puts other rows, such as image rows, between the words.
 use crate::layers::{F, GAINS, MATRICES, OUT, Tower, W, Workspace, positions};
 use crate::tensors;
-use crate::{Error, model_result};
+use crate::{Error, Workers, model_result};
 use lattice_encoder::kernels::PANEL;
 
 const MEMORY: &str = "wrong length of the memory for the matrices";
@@ -11,8 +11,8 @@ const MEMORY: &str = "wrong length of the memory for the matrices";
 ///
 /// [`StrictEncoder`](crate::StrictEncoder) runs the same layers, so equal rows give equal bits.
 /// Input rows hold 512 values each, already multiplied by the square root of 512. The model is
-/// published for up to 8,192 of them. A call runs on its caller's thread and sets no limit: its
-/// time grows with the square of the length in four of the 24 layers.
+/// published for up to 8,192 of them. A call sets no limit: its time grows with the square of the
+/// length in four of the 24 layers.
 pub struct TextLayers {
     tower: Tower,
 }
@@ -104,17 +104,28 @@ impl TextLayers {
         width: usize,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>, Error> {
-        if !(1..=OUT).contains(&width) {
-            return Err(Error::File("the width of a text vector is 1 to 768"));
-        }
-        let columns = if width <= W { W } else { OUT };
+        let columns = columns(width)?;
         let sums = self
             .tower
             .sum(rows, columns, &mut Workspace::default(), stop);
-        Ok(model_result(sums)?.map(|mut sums| {
-            sums.truncate(width);
-            sums
-        }))
+        first(sums, width)
+    }
+
+    /// As [`TextLayers::sums`], with the threads that `workers` lends where a processor has no
+    /// matrix unit. The bits are the same. The caller's thread asks `stop`, and `None` means that
+    /// it or `workers` stopped the call.
+    ///
+    /// # Errors
+    /// As [`TextLayers::sums`].
+    pub fn sums_parallel(
+        &self,
+        rows: &[f32],
+        width: usize,
+        workers: &dyn Workers,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<f32>>, Error> {
+        let columns = columns(width)?;
+        first(self.tower.sum_parallel(rows, columns, workers, stop), width)
     }
 
     /// Every output row, 768 values each. `None` means that `stop` answered true before a layer.
@@ -128,4 +139,36 @@ impl TextLayers {
     ) -> Result<Option<Vec<f32>>, Error> {
         model_result(self.tower.states(rows, &mut Workspace::default(), stop))
     }
+
+    /// As [`TextLayers::states`], with threads as in [`TextLayers::sums_parallel`].
+    ///
+    /// # Errors
+    /// As [`TextLayers::states`].
+    pub fn states_parallel(
+        &self,
+        rows: &[f32],
+        workers: &dyn Workers,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<f32>>, Error> {
+        model_result(self.tower.states_parallel(rows, workers, stop))
+    }
+}
+
+/// The layers add up 512 or all 768 columns.
+fn columns(width: usize) -> Result<usize, Error> {
+    match width {
+        1..=W => Ok(W),
+        ..=OUT if width > 0 => Ok(OUT),
+        _ => Err(Error::File("the width of a text vector is 1 to 768")),
+    }
+}
+
+fn first(
+    sums: Result<Vec<f32>, crate::layers::Error>,
+    width: usize,
+) -> Result<Option<Vec<f32>>, Error> {
+    Ok(model_result(sums)?.map(|mut sums| {
+        sums.truncate(width);
+        sums
+    }))
 }
