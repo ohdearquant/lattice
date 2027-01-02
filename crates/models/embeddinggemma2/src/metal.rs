@@ -6,7 +6,7 @@
 //!
 //! On a GPU with matrix units a text of 256 to 2,048 tokens takes a quicker way, which gives the units
 //! each f32 operand as two f16 numbers and returns other last bits. In vectors of 512 columns and
-//! length one, no number of a measured text was further than 1.3e-6 from the one of the CPU, and the
+//! length one, no number of a measured text was further than 1.21e-6 from the one of the CPU, and the
 //! limit for text is 2e-6. Vectors of another width come the same way without that limit, and so do
 //! token ids that are no text. A text that mostly repeats one token, and one with a value that f16
 //! cannot hold, get the bits of the CPU.
