@@ -363,7 +363,7 @@ Other tracked files (the README excluded):
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 4     | 28.2 KiB  |
-| `.md`     | 1     | 233 B     |
+| `.md`     | 1     | 465 B     |
 | `.metal`  | 9     | 186.3 KiB |
 | `.toml`   | 1     | 2.0 KiB   |
 
@@ -373,7 +373,7 @@ Other tracked files (the README excluded):
 
 ### In-crate documentation
 
-No Markdown files besides this README.
+- [Changelog](CHANGELOG.md) (`CHANGELOG.md`)
 
 <!-- generated:docs:end -->
 
