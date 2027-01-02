@@ -2219,7 +2219,7 @@ fn identified_partial_metal_policy_uses_full_cpu() {
     let model = QwenModel::from_directory(std::path::Path::new(&dir)).unwrap();
     assert!(model.config.num_hidden_layers > 0);
     let metal = model.metal.as_ref().expect("Metal must initialize");
-    assert!(!metal.lock().unwrap().executes_all_layers());
+    assert!(!metal.pass.run(|pass| pass.executes_all_layers()));
     let (output, backend) = model.encode_identified_uncached("hello").unwrap();
     assert_eq!(backend, QwenEmbeddingBackend::Cpu);
     assert!(!output.is_empty());

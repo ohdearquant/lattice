@@ -44,7 +44,7 @@ use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, rms_norm, silu_inplace};
 use lattice_compute::pool::{last_token_pool, normalize_embedding};
 use lattice_compute::rope::RopeTable;
-use lattice_inference_core::InferenceError;
+use lattice_inference_core::{InferenceError, Turns};
 use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{EmbeddingTokenCounts, TokenizedInput, Tokenizer, load_tokenizer};
 use lattice_weights::{EmbeddingTable, QwenWeights, SafetensorsFile, ShardedSafetensors};
@@ -749,6 +749,21 @@ pub enum QwenEmbeddingBackend {
     Metal,
 }
 
+// A cache hit needs the row limit for packing but must not wait for the GPU.
+struct MetalState {
+    budget: usize,
+    pass: Turns<MetalForwardPass>,
+}
+
+impl From<MetalForwardPass> for MetalState {
+    fn from(pass: MetalForwardPass) -> Self {
+        Self {
+            budget: PACKED_FORWARD_MAX_TOKENS.min(pass.max_seq_len()),
+            pass: Turns::from(pass),
+        }
+    }
+}
+
 /// **Unstable**: Qwen3-Embedding model loaded for inference; internal architecture under active development.
 ///
 /// Uses the same self-referential mmap pattern as BertModel — see BertModel
@@ -767,7 +782,7 @@ pub struct QwenModel {
     cache: Mutex<HashMap<u64, EmbeddingCacheEntry>>,
     /// Optional Metal GPU forward pass. When available, transformer layers run on GPU
     /// while embedding lookup and pooling stay on CPU.
-    metal: Option<Mutex<MetalForwardPass>>,
+    metal: Option<MetalState>,
     // Both fields are `ManuallyDrop` so that `Drop for QwenModel` can enforce
     // explicit drop order: `metal`, then `weights`, then `_storage`. This is independent of
     // field declaration order — a reorder cannot cause use-after-free.
@@ -1176,7 +1191,7 @@ impl QwenModel {
                         max_seq_len = gpu_max_seq_len,
                         "Metal GPU forward pass enabled"
                     );
-                    Some(Mutex::new(m))
+                    Some(m.into())
                 }
                 Err(e) => {
                     lattice_inference_core::debug!("Metal GPU not available, using CPU: {e}");
@@ -1645,15 +1660,10 @@ impl QwenModel {
     /// runs on Metal within the rows its buffers hold, as [`Self::encode`] runs one text,
     /// and on the CPU if the Metal pass refuses it.
     pub fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let budget = match self.metal.as_ref() {
-            Some(metal) => PACKED_FORWARD_MAX_TOKENS.min(
-                metal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .max_seq_len(),
-            ),
-            None => PACKED_FORWARD_MAX_TOKENS,
-        };
+        let budget = self
+            .metal
+            .as_ref()
+            .map_or(PACKED_FORWARD_MAX_TOKENS, |metal| metal.budget);
 
         let mut outputs: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
         // Exact IDs disambiguate pending sequences that share a primary key.
@@ -1830,30 +1840,28 @@ impl QwenModel {
     ) -> (Vec<f32>, QwenEmbeddingBackend) {
         // GPU path: embedding lookup on CPU, transformer layers on Metal GPU.
         // MetalForwardPass validates seq_len <= its max_seq_len internally.
-        if let Some(ref metal_mutex) = self.metal {
-            {
-                let hidden_size = self.config.hidden_size;
-                let mut hidden_input = vec![0.0f32; seq_len * hidden_size];
-                for i in 0..seq_len {
-                    let tok_id = input_ids[i] as usize;
-                    self.weights.embed_tokens().copy_row_into(
-                        tok_id,
-                        &mut hidden_input[i * hidden_size..(i + 1) * hidden_size],
+        if let Some(metal) = &self.metal {
+            let hidden_size = self.config.hidden_size;
+            let mut hidden_input = vec![0.0f32; seq_len * hidden_size];
+            for i in 0..seq_len {
+                let tok_id = input_ids[i] as usize;
+                self.weights.embed_tokens().copy_row_into(
+                    tok_id,
+                    &mut hidden_input[i * hidden_size..(i + 1) * hidden_size],
+                );
+            }
+            let result = metal.pass.run(|pass| {
+                (!require_all_layers || pass.executes_all_layers())
+                    .then(|| pass.forward(&hidden_input, seq_len))
+            });
+            match result {
+                Some(Ok(output)) => return (output, QwenEmbeddingBackend::Metal),
+                Some(Err(e)) => {
+                    lattice_inference_core::warn!(
+                        "Metal forward failed (seq_len={seq_len}), falling back to CPU: {e}"
                     );
                 }
-                let mut metal = metal_mutex
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !require_all_layers || metal.executes_all_layers() {
-                    match metal.forward(&hidden_input, seq_len) {
-                        Ok(output) => return (output, QwenEmbeddingBackend::Metal),
-                        Err(e) => {
-                            lattice_inference_core::warn!(
-                                "Metal forward failed (seq_len={seq_len}), falling back to CPU: {e}"
-                            );
-                        }
-                    }
-                }
+                None => {}
             }
         }
 
@@ -1868,17 +1876,17 @@ impl QwenModel {
     /// or when the pass refuses.
     fn forward_packed(&self, input_ids: &[u32], segments: &[usize]) -> Vec<Vec<f32>> {
         let hidden_size = self.config.hidden_size;
-        if let Some(ref metal_mutex) = self.metal {
+        if let Some(metal) = &self.metal {
             let mut hidden_input = vec![0.0f32; input_ids.len() * hidden_size];
             for (row, &token) in hidden_input.chunks_exact_mut(hidden_size).zip(input_ids) {
                 self.weights
                     .embed_tokens()
                     .copy_row_into(token as usize, row);
             }
-            let mut metal = metal_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match metal.forward_segments(&hidden_input, segments) {
+            match metal
+                .pass
+                .run(|pass| pass.forward_segments(&hidden_input, segments))
+            {
                 Ok(hidden) => {
                     #[cfg(test)]
                     METAL_PACKED_FORWARDS.with(|count| count.set(count.get() + 1));

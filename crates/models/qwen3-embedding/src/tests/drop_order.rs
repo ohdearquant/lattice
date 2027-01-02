@@ -28,7 +28,7 @@ fn drop_releases_the_metal_pass_before_the_storage_it_binds() {
         }
     };
     let mut model = build_cache_test_model(ModelInferenceConfig::default(), config.hidden_size);
-    model.metal = Some(Mutex::new(pass));
+    model.metal = Some(pass.into());
     model._storage = ManuallyDrop::new(Some(owner));
 
     drop_log::take();
