@@ -13,7 +13,6 @@ mod tests {
         let input = ["a b c".to_string(), "d ab".to_string()];
 
         let service = plan_claimed_text_embeddings(dir.path())
-            .unwrap()
             .expect("the model type names this provider")
             .load_identified()
             .unwrap();
@@ -71,7 +70,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_checkpoint(dir.path()).unwrap();
         let error = plan_text_embeddings(dir.path(), Some("cls".to_string()))
-            .unwrap()
             .load()
             .err()
             .expect("another pooling must be refused");

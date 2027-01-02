@@ -63,11 +63,7 @@ fn loader_paths_keep_the_storage_and_owner_borrows() {
 }
 
 #[test]
-fn encoder_and_platform_backend_paths_name_the_family_types() {
-    let _: PhantomData<family::QwenEncoder> =
-        PhantomData::<lattice_inference::encoder::QwenEncoder>;
+fn platform_backend_paths_name_the_family_types() {
     let _: PhantomData<family::metal::MetalForwardPass> =
         PhantomData::<lattice_inference::forward::metal::MetalForwardPass>;
-    fn require_encoder<T: lattice_arch::encoder::Encoder>() {}
-    require_encoder::<lattice_inference::encoder::QwenEncoder>();
 }

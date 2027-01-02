@@ -241,8 +241,7 @@ mod imp {
         pooling: Option<String>,
         identify: bool,
     ) -> Result<Arc<EmbeddingState>, String> {
-        let plan = serving_provider::plan_text_embeddings(directory, pooling)
-            .map_err(|error| error.to_string())?;
+        let plan = serving_provider::plan_text_embeddings(directory, pooling);
         let service = if identify {
             plan.load_identified()?
         } else {

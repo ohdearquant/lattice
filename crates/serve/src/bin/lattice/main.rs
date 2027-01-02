@@ -721,8 +721,7 @@ fn load_pooled_embedder(
     directory: &Path,
     identify: bool,
 ) -> Result<lattice_serve::serving_embeddings::PooledEmbeddingHandle, String> {
-    let plan = lattice_serve::serving_provider::plan_pooled_embeddings(directory)
-        .map_err(|error| error.to_string())?;
+    let plan = lattice_serve::serving_provider::plan_pooled_embeddings(directory);
     let loaded = if identify {
         plan.load_identified()
     } else {
@@ -738,7 +737,6 @@ fn load_pooled_embedder(
 /// pooled decoder of a vision-language checkpoint.
 fn load_embedder(directory: &Path, identify: bool) -> Result<serve::LoadedEmbedder, String> {
     let Some(plan) = lattice_serve::serving_provider::plan_claimed_text_embeddings(directory)
-        .map_err(|error| error.to_string())?
     else {
         return load_pooled_embedder(directory, identify).map(serve::LoadedEmbedder::Pooled);
     };

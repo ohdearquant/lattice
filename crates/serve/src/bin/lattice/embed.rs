@@ -13,9 +13,7 @@ pub(super) struct Args {
 }
 
 pub(super) fn run(args: &Args) -> Result<(), String> {
-    let plan = lattice_serve::serving_provider::plan_text_embeddings(&args.model, None)
-        .map_err(|error| format!("embedding model selection failed: {error}"))?;
-    let model = plan.load()?;
+    let model = lattice_serve::serving_provider::plan_text_embeddings(&args.model, None).load()?;
     let embeddings = model
         .encode_batch(std::slice::from_ref(&args.text))
         .map_err(|error| format!("embedding failed: {error}"))?;

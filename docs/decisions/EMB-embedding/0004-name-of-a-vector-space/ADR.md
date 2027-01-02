@@ -223,6 +223,8 @@ Violated when: a text promises equal bytes across processors for a whole model o
 - A load takes longer: 46 ms for a file of 133 MB, 0.4 s for 1.2 GB
   ([appendix 02](appendix/02-the-cost-of-reading-the-weights-again.md)).
 - A correction of a model moves its name. Stored vectors then have to be computed again, and the release note says so.
+- Version 0.26 retires the in-memory `EncoderIdentity` with the unused adapter (issues 4121 and 4214).
+  Stored vector names use D5 and stay byte-for-byte the same. This removal requires no reindexing.
 
 ## Evidence
 
@@ -262,8 +264,6 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
   Issue 3460.
 - D4: for Qwen3-Embedding no distance is measured, neither between processors nor to the graphics processor. For
   EmbeddingGemma 2 the one between arm64 and x86-64 is open. Issue 4124.
-- D5: `EncoderIdentity` in `lattice-arch` describes the same settings for a model in memory. It is no name for storing.
-  Whether the two become one is not decided. Issue 4121.
 - D6: an image in EmbeddingGemma 2 has no name yet. Issue 4126.
 - D6: a program that calls a model crate directly gets vectors without a name. Issue 4126.
 - D8: the layers on different paths through the processor are not measured, and the graphics processor only for

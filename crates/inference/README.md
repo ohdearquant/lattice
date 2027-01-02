@@ -208,9 +208,9 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `bounded_read.rs`
 - `decoder.rs`: Shared driver observation and family measurement compatibility paths.
 - `download.rs`: Model-file ensure/download flow, canonical model names, checksum verification, and download helper.
-- `encoder.rs`: The text encoder contract of `lattice-arch` (ADR-103 Amendment 21 item 3) and its adapters for the embedding models this crate loads: BERT-family, Qwen3 and EmbeddingGemma 2.
+- `encoder.rs`: Shared embedding normalization settings.
 - `error.rs`: Inference error taxonomy.
-- `family.rs`: The family contract of `lattice-arch` (ADR-103 Amendment 21 item 3) and the descriptors for the model families this crate loads.
+- `family.rs`: Decoder families from `lattice-arch` (ADR-103 Amendment 21 item 3).
 - `family/`
   - `tests.rs`
 - `forecast.rs`: Time-series forecasting: shared context preparation and native forecasting models, re-exported from `lattice-forecast`.
@@ -337,11 +337,11 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 127   | 8896  | 2569    | 949   | 103   | 426         | 1        |
-| `tests/`    | 123   | 42063 | 2641    | 2455  | 599   | 74          | 18       |
+| `src/`      | 127   | 8826  | 2535    | 941   | 100   | 421         | 1        |
+| `tests/`    | 38    | 12078 | 1509    | 1083  | 273   | 29          | 18       |
 | `benches/`  | 28    | 11598 | 1399    | 1120  | 0     | 1           | 28       |
 | `examples/` | 44    | 12507 | 1358    | 1156  | 35    | 0           | 32       |
-| total       | 322   | 75064 | 7967    | 5680  | 737   | 501         | 79       |
+| total       | 237   | 45009 | 6801    | 4300  | 408   | 451         | 79       |
 
 Other tracked files (the README excluded):
 
@@ -351,11 +351,11 @@ Other tracked files (the README excluded):
 | `.f32`    | 6     | 72.0 KiB  |
 | `.jinja`  | 2     | 19.6 KiB  |
 | `.json`   | 49    | 81.7 MiB  |
-| `.md`     | 4     | 96.0 KiB  |
+| `.md`     | 4     | 97.7 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
 | `.toml`   | 2     | 21.3 KiB  |
-| `.txt`    | 2     | 452.9 KiB |
+| `.txt`    | 1     | 445.6 KiB |
 
 <!-- generated:stats:end -->
 
@@ -424,7 +424,7 @@ Default set: `bert`, `download`, `embeddinggemma2`, `ernie45`, `gemma4`, `image`
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `crates/inference/`:
 
 <details>
-<summary>72 ADRs</summary>
+<summary>71 ADRs</summary>
 
 - [ADR-001: Pure Rust Transformer Engine](../../docs/adr/ADR-001-pure-rust-transformer-engine.md)
 - [ADR-003: SafeTensors Weight Loading](../../docs/adr/ADR-003-safetensors-loading.md)
@@ -496,7 +496,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 - [R00 rollout and measurement ledger](../../docs/adr/R00-ROLLOUT.md)
 - [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
 - [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
-- [GEN0002 · Speculative decoding](../../docs/decisions/GEN-generation/0002-speculative-decoding/ADR.md)
 - [KRN0002: Comparing vectors, also compressed ones](../../docs/decisions/KRN-kernels/0002-comparing-vectors/ADR.md)
 
 </details>

@@ -1,6 +1,6 @@
 use super::build_forward_test_model;
-use crate::{FinalRowsObserver, QwenEncoder};
-use lattice_arch::encoder::{Encoder, Normalization};
+use crate::FinalRowsObserver;
+use lattice_arch::encoder::Normalization;
 use lattice_compute::pool::l2_normalize_ordered;
 
 #[test]
@@ -37,11 +37,7 @@ fn ordered_qwen_uses_the_requested_prefix_for_cached_and_uncached_encodes() {
     }
     assert_eq!(model.encode_batch(&["one", "two"]).unwrap(), packed);
     assert_eq!(model.encode("one").unwrap(), packed[0]);
-    let encoder = QwenEncoder::new(std::sync::Arc::new(model)).unwrap();
-    assert_eq!(
-        encoder.identity().normalization(),
-        Normalization::L2OrderedF64V1
-    );
+    assert_eq!(model.normalization(), Normalization::L2OrderedF64V1);
 }
 
 #[test]

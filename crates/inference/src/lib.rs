@@ -122,13 +122,11 @@ pub use decoder::bench_support as decoder_bench_support;
 pub use lattice_model_bert::bert_pooling_fixture;
 /// Model-file cache and conditional download helpers. See [`model`] and [`weights`].
 pub mod download;
-/// The text encoder contract and its adapters for the BERT-family, Qwen3 and EmbeddingGemma 2
-/// embedding models. See [`encoder::Encoder`].
+/// Normalization used by the embedding models.
 pub mod encoder;
 /// Crate error taxonomy; see [`InferenceError`].
 pub mod error;
-/// The family contract: static descriptors naming each family's loaders, a registry built from
-/// them, and the Qwen3.5 CPU decoder they load. See [`family::registry`].
+/// Decoder descriptors and the [`family::registry`] of enabled decoders.
 pub mod family;
 /// Time-series forecasting: context preparation and native forecasting models. See
 /// [`forecast::Reverso`].

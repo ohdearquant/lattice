@@ -147,33 +147,6 @@ impl SelectionError {
     }
 }
 
-/// Why pooled embedding provider selection could not choose one provider.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EmbeddingSelectionError {
-    /// More than one registered provider claimed the checkpoint.
-    Ambiguous {
-        /// Provider names in deterministic sorted order.
-        providers: Vec<&'static str>,
-    },
-}
-
-impl std::fmt::Display for EmbeddingSelectionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ambiguous { providers } => {
-                write!(
-                    formatter,
-                    "ambiguous pooled embedding providers: {}",
-                    providers.join(", ")
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for EmbeddingSelectionError {}
-
 /// A local Qwen3.5 vision-language directory.
 #[doc(hidden)]
 pub struct PooledEmbeddingPlan(PathBuf);
@@ -348,10 +321,8 @@ pub(crate) trait LatticeRoutePlan {
 
 /// Plans a pooled embedding load from a checkpoint directory.
 #[doc(hidden)]
-pub fn plan_pooled_embeddings(
-    directory: &Path,
-) -> Result<PooledEmbeddingPlan, EmbeddingSelectionError> {
-    Ok(PooledEmbeddingPlan(directory.to_owned()))
+pub fn plan_pooled_embeddings(directory: &Path) -> PooledEmbeddingPlan {
+    PooledEmbeddingPlan(directory.to_owned())
 }
 
 /// The text-only entry points retain the BERT loader for older directories without a type.
@@ -359,24 +330,22 @@ pub fn plan_pooled_embeddings(
 pub fn plan_text_embeddings(
     directory: &Path,
     pooling_override: Option<String>,
-) -> Result<TextEmbeddingPlan, EmbeddingSelectionError> {
-    Ok(TextEmbeddingPlan {
+) -> TextEmbeddingPlan {
+    TextEmbeddingPlan {
         directory: directory.to_owned(),
         family: text_family(directory).unwrap_or(TextFamily::Bert),
         pooling_override,
-    })
+    }
 }
 
 /// In the mixed route an unclaimed directory still goes to the Qwen3.5 pooled loader.
 #[doc(hidden)]
-pub fn plan_claimed_text_embeddings(
-    directory: &Path,
-) -> Result<Option<TextEmbeddingPlan>, EmbeddingSelectionError> {
-    Ok(text_family(directory).map(|family| TextEmbeddingPlan {
+pub fn plan_claimed_text_embeddings(directory: &Path) -> Option<TextEmbeddingPlan> {
+    text_family(directory).map(|family| TextEmbeddingPlan {
         directory: directory.to_owned(),
         family,
         pooling_override: None,
-    }))
+    })
 }
 
 /// Presence of standalone flags that a provider may reject.

@@ -1,11 +1,9 @@
-//! The model interface for Lattice inference (ADR-103 Amendment 21): the generation types every
-//! decoder path shares ([`generation::GenerateConfig`], [`generation::GenerateOutput`],
-//! [`generation::TokenLogprob`], [`generation::TopLogprob`], [`stop_reason::StopReason`]) and
-//! [`sampling`]; and the decoder session contract with its shared generation driver
-//! ([`decoder`], ADR-090), which a model family implements and runs; and the text encoder contract
-//! ([`encoder`]), which a loaded embedding model implements and a consumer shares across threads;
-//! and the family contract ([`family`]): static descriptors that name a family's loaders and a
-//! consumer-owned registry that resolves them.
+//! The model interface for Lattice inference (ADR-103 Amendment 21).
+//!
+//! Decoders share [`generation::GenerateConfig`], [`generation::GenerateOutput`],
+//! [`generation::TokenLogprob`], [`generation::TopLogprob`], [`stop_reason::StopReason`],
+//! [`sampling`], the session driver ([`decoder`], ADR-090) and the [`family`] registry.
+//! Embedding models share normalization settings in [`encoder`].
 //!
 //! Until each model family moves to its own crate, this crate also holds the model configurations:
 //! the parsed and validated `config.json` of the Qwen3.5 hybrid models, Gemma 4, EmbeddingGemma 2
@@ -33,7 +31,6 @@ pub mod deepseek_v4_inspection;
 pub mod embedding_space;
 pub mod embeddinggemma2_config;
 pub mod encoder;
-mod encoder_support;
 pub mod family;
 pub mod gemma4_config;
 pub mod generation;
@@ -55,11 +52,6 @@ mod stop_strings;
 #[doc(hidden)]
 pub mod __internal {
     use lattice_inference_core::InferenceError;
-
-    /// Numeric validation shared by encoder adapters.
-    pub mod encoder {
-        pub use crate::encoder_support::{output_dimension, pair, usage};
-    }
 
     pub use crate::decode_budget::decode_cap;
     pub use crate::generation::{

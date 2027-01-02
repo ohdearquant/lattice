@@ -7,8 +7,6 @@
 mod checkpoint;
 pub mod config;
 pub mod embedder;
-pub mod encoder;
-pub mod family;
 pub mod image;
 pub mod metal;
 pub mod model;
@@ -23,8 +21,6 @@ mod words;
 
 #[doc(inline)]
 pub use embedder::EmbeddingGemma2Embedder;
-#[doc(inline)]
-pub use encoder::EmbeddingGemma2Encoder;
 #[doc(inline)]
 pub use model::EmbeddingGemma2Model;
 

@@ -719,7 +719,7 @@ fn the_mixed_route_leaves_unclaimed_directories_to_the_vision_loader() {
         )
         .unwrap();
         assert_eq!(
-            plan_claimed_text_embeddings(root.path()).unwrap().is_some(),
+            plan_claimed_text_embeddings(root.path()).is_some(),
             claimed,
             "{model_type}"
         );
@@ -748,8 +748,8 @@ fn qwen3_generation_weights_are_refused_even_in_an_embedding_directory() {
         };
         write(151_936);
         for plan in [
-            plan_claimed_text_embeddings(&dir).unwrap().unwrap(),
-            plan_text_embeddings(&dir, None).unwrap(),
+            plan_claimed_text_embeddings(&dir).unwrap(),
+            plan_text_embeddings(&dir, None),
         ] {
             let error = plan.load().err().unwrap();
             assert!(error.contains("Qwen3 generation"), "{error}");
@@ -758,9 +758,9 @@ fn qwen3_generation_weights_are_refused_even_in_an_embedding_directory() {
         write(vocab);
         let renamed = root.path().join(format!("local-{layers}"));
         fs::rename(&dir, &renamed).unwrap();
-        let plan = plan_claimed_text_embeddings(&renamed).unwrap().unwrap();
+        let plan = plan_claimed_text_embeddings(&renamed).unwrap();
         assert_eq!(plan.family, TextFamily::Native(model));
-        let wrong = plan_text_embeddings(&renamed, Some("mean".into())).unwrap();
+        let wrong = plan_text_embeddings(&renamed, Some("mean".into()));
         assert_eq!(
             wrong.load().err().unwrap(),
             "invalid --embedding-pooling 'mean'; Qwen3-Embedding takes 'last_token' only"
@@ -799,9 +799,7 @@ fn bert_text_loader_accepts_a_missing_model_type_and_refuses_an_unknown_one() {
         )
         .expect("fixture config must be updated");
 
-        let loaded = plan_text_embeddings(&path, None)
-            .expect("zero claims must use the legacy BERT loader")
-            .load();
+        let loaded = plan_text_embeddings(&path, None).load();
         match model_type {
             None => {
                 let service =

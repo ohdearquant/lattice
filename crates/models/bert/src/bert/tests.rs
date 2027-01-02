@@ -345,8 +345,6 @@ fn assert_batch_matches_solo(model: &BertModel, texts: &[&str], case: &str) {
 
 #[test]
 fn bert_encoder_reports_each_tokenized_row_once() {
-    use crate::BertEncoder;
-    use lattice_arch::encoder::Encoder;
     use std::sync::Arc;
 
     let dir = tiny_bert_checkpoint();
@@ -354,8 +352,7 @@ fn bert_encoder_reports_each_tokenized_row_once() {
     model.limit_input_tokens(8).unwrap();
     model.config.max_position_embeddings = 6;
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let model = Arc::new(model.with_tokenization_trace(Arc::clone(&calls)));
-    let encoder = BertEncoder::new(Arc::clone(&model)).unwrap();
+    let model = model.with_tokenization_trace(Arc::clone(&calls));
     let texts = [
         "hello world foo bar hello world foo",
         "foo",
@@ -372,18 +369,22 @@ fn bert_encoder_reports_each_tokenized_row_once() {
         let previous = std::mem::take(&mut *calls.lock().unwrap());
         assert_eq!(previous.iter().sum::<usize>(), 2 * n);
 
-        let rows = encoder.encode_texts(batch).unwrap();
+        let mut report = Vec::new();
+        let rows = model
+            .encode_batch_reporting(batch, |count| {
+                report.push((count.before_truncation, count.embedded));
+                Ok(())
+            })
+            .unwrap();
         let passes = std::mem::take(&mut *calls.lock().unwrap());
         assert_eq!(passes, if n == 0 { vec![] } else { vec![n] });
         assert_eq!(rows.len(), n);
-        for (i, row) in rows.iter().enumerate() {
-            let usage = row.usage();
-            let pair = (usage.before_truncation(), usage.embedded());
+        assert_eq!(report.len(), n);
+        for (i, (row, pair)) in rows.iter().zip(report).enumerate() {
             assert_eq!(pair, [(9, 6), (3, 3), (4, 4), (3, 3)][i]);
             assert_eq!(pair, (counts[i].before_truncation, counts[i].embedded));
             assert!(
-                row.vector()
-                    .iter()
+                row.iter()
                     .map(|x| x.to_bits())
                     .eq(expected[i].iter().map(|x| x.to_bits()))
             );
@@ -393,7 +394,6 @@ fn bert_encoder_reports_each_tokenized_row_once() {
 
 #[test]
 fn ordered_l2_matches_the_unnormalized_bert_pool_in_single_and_packed_calls() {
-    use lattice_arch::encoder::Encoder;
     use lattice_compute::pool::l2_normalize_ordered;
     let dir = tiny_bert_checkpoint();
     let mut model = BertModel::from_directory(dir.path()).unwrap();
@@ -417,11 +417,7 @@ fn ordered_l2_matches_the_unnormalized_bert_pool_in_single_and_packed_calls() {
     assert_eq!(model.encode("hello").unwrap(), expected);
     let batch = model.encode_batch(&["hello", "foo bar"]).unwrap();
     assert_eq!(batch, [expected.clone(), expected]);
-    let encoder = crate::BertEncoder::new(std::sync::Arc::new(model)).unwrap();
-    assert_eq!(
-        encoder.identity().normalization(),
-        Normalization::L2OrderedF64V1
-    );
+    assert_eq!(model.normalization(), Normalization::L2OrderedF64V1);
 }
 
 #[test]

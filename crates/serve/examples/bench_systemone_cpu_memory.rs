@@ -414,7 +414,7 @@ async fn run(
     {
         return Err("unexpected embedding plan".into());
     }
-    if provider::plan_pooled_embeddings(dir)?.load().is_ok() {
+    if provider::plan_pooled_embeddings(dir).load().is_ok() {
         return Err("unexpected pooled embedder".into());
     }
     if let Some(replay) = replay {

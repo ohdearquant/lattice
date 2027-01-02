@@ -48,6 +48,20 @@ workspace version; the workspace release notes are in
 
 ### Removed
 
+- **Breaking change in embedding APIs (#4214).** Use `lattice_embed::EmbeddingService` for text vectors and
+  `embed_with_report` for counts. `lattice_arch::encoder` and `lattice_inference::encoder` lose `Encoder`,
+  `EncoderCapabilities`, `EncoderIdentity`, `Provenance`, `Pooling`, `TokenUsage` and `EncodedText`.
+  Both still export `Normalization`. The model crates and the inference facade drop `BertEncoder`,
+  `QwenEncoder` and `EmbeddingGemma2Encoder`. Direct model loading and the standalone encoders remain.
+  The internal helpers `__internal::encoder::{output_dimension, pair, usage}` are gone.
+- **Breaking change in family lookup (#4214).** `lattice_arch::family` and its inference re-exports lose
+  `EncoderLoader`, `FamilyDescriptor::{encoder, with_encoder, load_encoder, offers}`, `ModelKind`,
+  `RegistryError::WrongKind` and the `kind` field of `RegistryError::DuplicateClaim`. Decoder consumers call
+  `Registry::resolve(key)`. The BERT and EmbeddingGemma 2 model crates and the facade drop the `BERT` and
+  `EMBEDDING_GEMMA2` descriptors.
+- **Breaking change in serving helpers (#4207).** `lattice_serve::serving_provider` drops
+  `EmbeddingSelectionError`. `plan_pooled_embeddings` and `plan_text_embeddings` now return a plan directly.
+  `plan_claimed_text_embeddings` returns an optional plan. Loading a plan still reports errors.
 - **Breaking:** the 3-bit weight format, re-exported as `lattice_inference::weights::q3_weights`. No checkpoint loader read it and no kernel ran it. Q4 and Q8 weights stay. A program that used the module stays on 0.25.
 - **Breaking:** the paged key/value cache of `lattice-compute`, which `kv_cache` re-exported (`PagedKVCache`, `PagedKVCacheConfig`, `PagePool`, `PageTable`, `CacheType`, `EvictionPolicy`, `PrefixPageCache`, `PrefixPageCacheConfig`, `PrefixKey`, `PrefixEntry` and `SharedPageRef`). Only the batch scheduler used it. `FlatKVCache`, `AdapterId` and the reuse of a conversation's cache between turns stay. A program that used the paged cache stays on 0.25 or takes `FlatKVCache`.
 - **Breaking:** the module `batch`, which re-exported `lattice_compute::batch`. Its documentation named 1.0 as the release that removes it; it goes now because the code behind it goes. The continuous batching engine (`BatchWorker`, `FifoScheduler`, `Sequence`, `SequenceManager` and their settings) was never used by a server or a model of lattice. A program that used it stays on 0.25 or runs the steps of its sequences itself.
