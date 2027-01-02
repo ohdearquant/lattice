@@ -67,8 +67,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 6     | 2833 | 292     | 158   | 18    | 59          | 37       |
-| total  | 6     | 2833 | 292     | 158   | 18    | 59          | 37       |
+| `src/` | 6     | 2879 | 293     | 157   | 17    | 59          | 37       |
+| total  | 6     | 2879 | 293     | 157   | 17    | 59          | 37       |
 
 Other tracked files (the README excluded):
 
