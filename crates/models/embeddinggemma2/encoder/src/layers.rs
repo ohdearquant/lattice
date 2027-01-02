@@ -149,7 +149,7 @@ impl Tower {
             stop,
             sum: &mut sum,
         })?;
-        Ok(sum)
+        rounded(&sum)
     }
 }
 
@@ -381,13 +381,19 @@ impl Cursor<'_, '_> {
     }
 }
 
-/// Adds the output rows in their order, which decides the rounding of the sums.
-fn add_rows(sum: &mut [f32], states: &[f32]) {
+/// Adds the output rows. In f32 the sum of a long text would round away more than the layers do.
+fn add_rows(sum: &mut [f64], states: &[f32]) {
     for row in states.chunks_exact(sum.len()) {
-        for (s, v) in sum.iter_mut().zip(row) {
-            *s += v;
+        for (s, &v) in sum.iter_mut().zip(row) {
+            *s += f64::from(v);
         }
     }
+}
+
+fn rounded(sum: &[f64]) -> Result<Vec<f32>, Error> {
+    let sum: Vec<f32> = sum.iter().map(|&s| s as f32).collect();
+    require(finite(&sum))?;
+    Ok(sum)
 }
 
 fn heads_of(layer: usize) -> Heads {
@@ -411,7 +417,7 @@ enum Encode<'w, 'p> {
         scaled: &'p [f32],
         work: &'p mut Workspace,
         stop: &'p mut dyn FnMut() -> bool,
-        sum: &'p mut [f32],
+        sum: &'p mut [f64],
     },
 }
 
@@ -488,6 +494,6 @@ impl Pass for Encode<'_, '_> {
         let states = &mut first[..m * sum.len()];
         at.output::<L>(h, states, shared)?;
         add_rows(sum, states);
-        require(finite(sum))
+        Ok(())
     }
 }

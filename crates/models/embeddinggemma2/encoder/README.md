@@ -47,8 +47,8 @@ application sees what was left out. A passage that fits gets the same vector as 
 The [reference attention layer](https://github.com/huggingface/transformers/blob/bca8e2bce57fcb10b418a54c37b8585d35449c16/src/transformers/models/embedding_gemma2/modeling_embedding_gemma2.py#L327)
 sets the score scale to 1.0 for both head widths. The converter keeps the original query and key weights.
 
-`embed` takes the mean in f32, keeps the first 512 components and divides by their length, computed in order in f64.
-`means` returns the 512 components before division. An application using `means` must perform this last step once.
+`embed` adds the output rows in f64 and rounds each sum to f32 once. It takes the mean, keeps the first 512 components and
+divides by their length, computed in order in f64. `means` returns the 512 components before division. An application using `means` must perform this last step once.
 Compare the whole `identity()` before mixing rows in an index.
 
 `PrivateFile` reads the entire file to check its digest and keeps the word rows in the file. Prevent changes and

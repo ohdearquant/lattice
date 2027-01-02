@@ -8,7 +8,7 @@
 use super::attention::{Store, WINDOW, keys};
 use super::{
     Cursor, Encode, Error, F, GROUP, H, LAYERS, MAX_TOKENS, OUT, PANEL, Positions, Sme2, TILE,
-    Tower, W, Workspace, add_rows, finite, heads_of, require, slots, space, valid_rows,
+    Tower, W, Workspace, add_rows, finite, heads_of, require, rounded, slots, space, valid_rows,
 };
 use lattice_encoder::lanes::{Lanes, has_matrix_unit, without_matrix};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -396,8 +396,7 @@ impl Tower {
         for rows in self.blocks(scaled, columns, workers, helpers, stop)? {
             add_rows(&mut sum, &rows);
         }
-        require(finite(&sum))?;
-        Ok(sum)
+        rounded(&sum)
     }
 
     fn blocks(
