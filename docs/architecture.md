@@ -281,17 +281,17 @@ Key design: log-domain throughout (never materializes the Gibbs kernel), pre-all
 
 ## When to Use Which Crate
 
-| Use case                                | Crate                          |
-| --------------------------------------- | ------------------------------ |
-| Generate text embeddings in an app      | `lattice-embed`                |
-| Run a tiny classifier (<5ms)            | `lattice-fann`                 |
-| Build a training loop with distillation | `lattice-tune`                 |
-| Measure embedding distribution drift    | `lattice-transport`            |
-| Embed text without outside packages     | `lattice-encoder-e5-small`     |
-| Add a model                             | a crate under `crates/models/` |
-| Serve models over HTTP                  | `lattice-serve`                |
-| Compare or quantize vectors             | `lattice-simd`                 |
-| Forecast time series                    | `lattice-forecast`             |
+| Use case                                | Crate                             |
+| --------------------------------------- | --------------------------------- |
+| Generate text embeddings in an app      | `lattice-embed`                   |
+| Run a tiny classifier (<5ms)            | `lattice-fann`                    |
+| Build a training loop with distillation | `lattice-tune`                    |
+| Measure embedding distribution drift    | `lattice-transport`               |
+| Embed text without outside packages     | `lattice-encoder-embeddinggemma2` |
+| Add a model                             | a crate under `crates/models/`    |
+| Serve models over HTTP                  | `lattice-serve`                   |
+| Compare or quantize vectors             | `lattice-simd`                    |
+| Forecast time series                    | `lattice-forecast`                |
 
 Which focused crate now defines each `lattice-inference` module, and what stays compatible, is in
 [crate-split.md](crate-split.md).
