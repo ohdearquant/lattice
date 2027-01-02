@@ -20,6 +20,15 @@ Make embedding on the processor as fast as it can be made, on Apple silicon, on 
 for many. Use several cores where that helps. Measure before and after, compare with other engines only on equal terms,
 and say which platform a number is from.
 
+This record was changed on 2027-01-02. What changed:
+
+- Every decision says where it comes from.
+- D1: filling up rows is allowed where a measurement shows a gain. What has to hold is the price of a short text.
+- D3: the default for a platform follows from a run of whole encodings. The limit of one buffer for a call no longer rules
+  out the threads of `gemm`.
+- D5: another file or model may take the short step after the same comparison of bits. The step is no longer tied to one
+  file by this record.
+
 ## Context
 
 Almost all the time of an encoder goes into products of matrices: 88 to 96 percent on one core
@@ -54,6 +63,9 @@ The tokens of all texts lie one behind the other, real tokens only, and a list s
 run over all tokens at once. Attention runs for one text at a time, so no text can see another. A single text takes a
 path of its own, because there is nothing to share.
 
+A kernel may fill up rows to its own width, or a batch to one length, where a measurement of the whole encoding shows a
+gain for batches of mixed lengths too.
+
 A vector from a batch is the vector of the text alone, except for rounding: at most 0.0001 in each number, and a cosine
 of at least 0.99999.
 
@@ -76,6 +88,10 @@ Each server works on at most four encoding jobs at once. A request that finds al
 at once adds their memory itself. `BertModel` and its `encode_batch` take any number of texts, so a caller that goes
 past `lattice-embed` sets the limit.
 
+Comes from: a measurement ([appendix 02](appendix/02-the-longest-text-sets-the-price.md)). The 4 GiB, the four places and
+the limits on texts and tokens are choices of this project, and the tests hold them. The limit on one text comes from
+EMB0002.
+
 Violated when: a short text costs more because a long one is in the same batch, a vector depends on the other texts by
 more than these limits, or an entry in the table computes a request above its limit.
 
@@ -93,6 +109,9 @@ starts no thread.
 An application that wants fewer cores gives the pool fewer threads, or calls inside a smaller pool of its own. On macOS
 this does not bind Accelerate, which chooses its number of threads itself.
 
+Comes from: a measurement ([appendix 01](appendix/01-threads-around-the-products.md)). The 117,440,512 is twice the
+smallest product that gained from the split. It was measured before our own product became faster (issue 4151).
+
 Violated when: a parallel loop is put around parallel products without a measurement of the whole encoding on that
 platform that shows a gain.
 
@@ -108,13 +127,20 @@ cores with 32 or more texts at once it took 1.27 to 1.93 times as long, because 
 this one does not. That was the trade-off on this machine in October. Which product is faster for which work now is open
 (issue 4151). For `aarch64-gemm` there is no such measurement (D4).
 
-It does not become the default before it can share out its work. `gemm` has threads of its own, but each of them
-allocates memory in every call, which the inner loop of a model must not do. The version is pinned to 0.18.2, and a test
-counts the allocations. Another version is counted again before the pin moves.
+`gemm` has threads of its own. In an earlier run with eight of them `bge-small-en-v1.5` was 1.64 and 1.83 times as fast
+as with the ordinary product ([appendix 03](appendix/03-one-core-and-eight.md)). They were ruled out, because each of them
+makes a buffer in every call and this project had set a limit of one for a call. That limit no longer decides. What counts
+is the time of the whole encoding and the peak memory, shown side by side (issue 4122).
+
+`gemm` becomes the default for a platform when such a run there shows that it is not slower, with one text and with large
+batches. The version is pinned to 0.18.2, and a test counts the allocations on one thread, so that a new version or a
+build with threads changes them on purpose and not unseen.
 
 The features also reach the language models of this repository. A program that generates text leaves them off.
 
-Violated when: a default build uses `gemm`, or a build with the feature allocates more
+Comes from: a measurement ([appendix 03](appendix/03-one-core-and-eight.md)).
+
+Violated when: a default build uses `gemm` without that measurement, or a build with the feature allocates more
 than [appendix 08](appendix/08-what-a-call-of-gemm-allocates.md) says.
 
 ### D4: What was measured on one kind of processor is switched on there only
@@ -125,6 +151,10 @@ may be the same, because macOS uses Accelerate.
 
 A hosted runner that is shared with others can show that a result is right. It cannot show that it is fast.
 
+Comes from: [appendix 03](appendix/03-one-core-and-eight.md), where the same product wins on one core and loses on eight.
+For arm64 the choice was made without Linux ([appendix 07](appendix/07-candidates-for-linux-on-arm64.md)). A caller may
+turn a feature on to try it.
+
 Violated when: a threshold or a faster way is switched on for a platform without a measurement from it.
 
 ### D5: Work that cannot reach the vector is left out where the bits are proved equal
@@ -133,16 +163,22 @@ Violated when: a threshold or a faster way is switched on for a platform without
 more. For batches of more than 16 texts on Apple silicon, the last feed-forward step therefore computes the first token
 of each text only. That is 4 percent of the time.
 
-The step is taken only if the digests of the configuration, the vocabulary and the weights are those of the published
-file. On x86-64 a row can take another path through the processor when it moves, so the step is not used there.
+The code takes the step if the digests of the configuration, the vocabulary and the weights are those of the published
+file, because that file was compared. Another file, or another model that reads the first token, may take it after the
+same comparison. On x86-64 a row can take another path through the processor when it moves. Whether the bits differ there
+was not tried, so the step is not used there.
 
-Violated when: the short step is taken for a file or a platform on which it was not compared bit by bit with the full
+Comes from: a measurement ([appendix 06](appendix/06-the-last-step-for-the-first-token.md)).
+
+Violated when: the short step is taken for a model or a platform on which it was not compared bit by bit with the full
 one.
 
 ### D6: No call asks the system how many cores there are
 
 That question took 35.5 microseconds on a Linux machine, more than splitting a short text into tokens. The size of the
 pool is used instead. It is fixed when the pool is built.
+
+Comes from: a measurement ([appendix 05](appendix/05-asking-for-the-number-of-cores.md)).
 
 Violated when: a path that runs for each text or each batch calls `available_parallelism`.
 
@@ -154,6 +190,9 @@ stored vectors are not made again to let a change pass. The name of the vector s
 fast and a slow build may be compared.
 
 Arithmetic with fewer bits does not meet this. It is a decision of its own.
+
+Comes from: EMB0004, where a name stays as long as the same calculation only rounds differently. The limit of 0.001 is a
+choice of this record. It finds a fault and does not replace the comparison of a model with the published one (EMB0003).
 
 Violated when: a change for speed moves a vector past the limit, or stored vectors are replaced in the same change.
 
@@ -173,6 +212,8 @@ gets a row of its own, which answers another question. Numbers from a busy machi
 A claim names the model, the machine and the cases that were measured, and holds for those only. ADR-070 allowed a
 general claim once lattice was not slower for one text and for batches of 8, 32 and 64. That rule ends here: four rows
 do not carry a sentence about all others.
+
+Comes from: the instruction.
 
 Violated when: a text claims a place against another engine without the run behind it, claims more than the cases that
 were run, or leaves out the rows that were lost.
@@ -237,8 +278,8 @@ weights. Without them they are skipped.
   several cores there is not measured. Issue 4123.
 - D3: the ratios against `gemm` are from before our own product became twice as fast. The gain on one core is probably
   smaller now, and nobody measured by how much. Issue 4151.
-- D3: `gemm` that shares out its work without allocating in each thread. Until then there is no default for Linux that
-  is best for both kinds of work. Issue 4122.
+- D3: a run with the threads of `gemm` against the product of today, with the peak memory beside it. Until then there is
+  no default for Linux that is best for both kinds of work. Issue 4122.
 - D4: neither the splits nor `gemm` were measured on Linux on arm64. Three limits were written down for it before any
   number existed ([appendix 07](appendix/07-candidates-for-linux-on-arm64.md)). Issue 4125.
 - D5: the step for the first token works for one model only. Issue 4136.
