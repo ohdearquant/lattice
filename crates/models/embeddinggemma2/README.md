@@ -85,10 +85,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 30    | 10658 | 892     | 734   | 145   | 87          | 7        |
+| `src/`      | 30    | 10901 | 898     | 751   | 147   | 87          | 7        |
 | `tests/`    | 1     | 371   | 6       | 13    | 6     | 0           | 0        |
 | `examples/` | 1     | 67    | 1       | 4     | 0     | 0           | 0        |
-| total       | 32    | 11096 | 899     | 751   | 151   | 87          | 7        |
+| total       | 32    | 11339 | 905     | 768   | 153   | 87          | 7        |
 
 Other tracked files (the README excluded):
 
