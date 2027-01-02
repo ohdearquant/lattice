@@ -47,6 +47,7 @@ workspace version; the workspace release notes are in
 
 ### Removed
 
+- **Breaking:** the 3-bit weight format, re-exported as `lattice_inference::weights::q3_weights`. No checkpoint loader read it and no kernel ran it. Q4 and Q8 weights stay. A program that used the module stays on 0.25.
 - **Breaking:** the paged key/value cache of `lattice-compute`, which `kv_cache` re-exported (`PagedKVCache`, `PagedKVCacheConfig`, `PagePool`, `PageTable`, `CacheType`, `EvictionPolicy`, `PrefixPageCache`, `PrefixPageCacheConfig`, `PrefixKey`, `PrefixEntry` and `SharedPageRef`). Only the batch scheduler used it. `FlatKVCache`, `AdapterId` and the reuse of a conversation's cache between turns stay. A program that used the paged cache stays on 0.25 or takes `FlatKVCache`.
 - **Breaking:** the module `batch`, which re-exported `lattice_compute::batch`. Its documentation named 1.0 as the release that removes it; it goes now because the code behind it goes. The continuous batching engine (`BatchWorker`, `FifoScheduler`, `Sequence`, `SequenceManager` and their settings) was never used by a server or a model of lattice. A program that used it stays on 0.25 or runs the steps of its sequences itself.
 

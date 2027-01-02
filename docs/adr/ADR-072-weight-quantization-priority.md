@@ -250,3 +250,7 @@ activation step rather than the already-built kernels.
 assignment dispatched against the closed lane, and #1014 itself) establish this as a pattern:
 build lanes must verify the governing issue state and the ADR's amendments at launch time, not
 the queue entry that scheduled them.
+
+**0.26 update.** This release supersedes the retention decision by removing both stages,
+including the required `gemv_q3_decode` pipeline and the optional `gemm_q3_tiled` pipeline. The
+engine ran neither.

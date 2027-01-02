@@ -1,4 +1,4 @@
-//! Weight storage for Lattice inference: safetensors parsing and validation, the f16, f32, q3, q4 and
+//! Weight storage for Lattice inference: safetensors parsing and validation, the f16, f32, q4 and
 //! q8 weight formats, trusted memory mapping, bounded file reads, and model-directory format detection.
 //!
 //! `lattice-inference` re-exports the supported items at their original `lattice_inference::weights`
@@ -41,7 +41,6 @@ pub mod nvfp4;
 pub mod prepared_safetensors;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod prepared_safetensors_inventory;
-pub mod q3_weights;
 pub mod q4_weights;
 pub mod q8_weights;
 pub mod safetensors_layout;

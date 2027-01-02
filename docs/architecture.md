@@ -40,7 +40,7 @@ The workspace has 32 crates. "Published" means the crate is on crates.io.
 | ----------------------------------------------------- | --------------------------------------------------------------------------------------------- | --------- |
 | [`lattice-arch`](../crates/arch/)                     | Model interface: generation types, sampling, decode rules and validated `config.json` parsing | yes       |
 | [`lattice-compute`](../crates/compute/)               | CPU kernels, attention, position tables, KV caches and LoRA hooks                             | yes       |
-| [`lattice-weights`](../crates/weights/)               | Safetensors loading, f32, f16, Q3, Q4 and Q8 storage, model-directory detection               | yes       |
+| [`lattice-weights`](../crates/weights/)               | Safetensors loading, f32, f16, Q4 and Q8 storage, model-directory detection                   | yes       |
 | [`lattice-quant`](../crates/quant/)                   | Q4 manifests, Hadamard rotations and QuaRot conversion                                        | yes       |
 | [`lattice-tokenizer`](../crates/tokenizer/)           | WordPiece, SentencePiece, byte-level BPE and Gemma BPE                                        | yes       |
 | [`lattice-grammar`](../crates/grammar/)               | JSON Schema and GBNF constrained decoding                                                     | yes       |
@@ -132,7 +132,7 @@ forwarded by the facade feature of the same name.
 
 ### lattice-weights
 
-Weight storage and conversion for f32, f16, Q3, Q4 and Q8, safetensors loading for
+Weight storage and conversion for f32, f16, Q4 and Q8, safetensors loading for
 single-file and sharded checkpoints, and model-directory format detection. Its only
 internal runtime dependency is `lattice-inference-core`. The facade retains the
 existing `lattice_inference::weights::...` and `lattice_inference::model_format::...`

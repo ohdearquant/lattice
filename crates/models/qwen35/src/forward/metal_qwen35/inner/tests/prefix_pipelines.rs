@@ -52,8 +52,7 @@ impl Inputs {
             && p.gdn_recurrence_sharded.is_some()
             && p.gdn_norm_silu.is_some()
             && (!self.apple7
-                || (p.gemm_q3_tiled.is_some()
-                    && p.gemm_q4_tiled.is_some()
+                || (p.gemm_q4_tiled.is_some()
                     && p.gemm_q4_short.is_some()
                     && p.gemm_q8_tiled.is_some()
                     && p.gemm_q8_short.is_some()

@@ -764,7 +764,7 @@ fn load_q4_file_rejects_a_fifo_without_blocking() {
     std::thread::spawn(move || {
         // `Box<dyn Error>` is not `Send` (no `+ Send` bound), so it
         // cannot cross this channel -- map to its `Display` text first,
-        // same as the `.f16`/`.q3` siblings below.
+        // as for the `.f16` test below.
         let result = load_q4_file(&probe_path).map_err(|e| e.to_string());
         let _ = tx.send(result);
     });

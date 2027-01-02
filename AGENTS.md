@@ -201,7 +201,6 @@ forwarded by the facade.
 | ----------------- | -------------------------------- | ------------------------------------------------ |
 | `f32_weights.rs`  | Safetensors loading and tensors  | `SafetensorsFile`, `TensorSource`, `BertWeights` |
 | `f16_weights.rs`  | Half-precision weight storage    | `F16`, `F16ModelWeights`                         |
-| `q3_weights.rs`   | Q3 storage and conversion        | `Q3Tensor`, `Q3Block`                            |
 | `q4_weights.rs`   | Q4 storage and conversion        | `Q4Tensor`, `Q4Block`                            |
 | `q8_weights.rs`   | Q8 storage and conversion        | `Q8Matrix`, `quantize_matrix`                    |
 | `model_format.rs` | Model-directory format detection | `ModelFormat`, `ModelFamily`, `inspect_format`   |

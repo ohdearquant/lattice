@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Weight storage for Lattice inference: safetensors parsing and validation, q3/q4/q8/f16 weight formats, trusted mmap"
+description = "Weight storage for Lattice inference: safetensors parsing and validation, q4/q8/f16 weight formats, trusted mmap"
 keywords = ["safetensors", "quantization", "weights", "inference", "mmap"]
 categories = ["science", "encoding", "filesystem"]
 # Real MLX checkpoint headers used only by the detection tests.
