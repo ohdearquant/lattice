@@ -259,8 +259,7 @@ deprecated generation aliases in `model::qwen35_config` stay in inference.
 | -------------------------- | -------------------------------------------------------------- | --------------------------------------------------- |
 | `rope.rs`                  | Rotary position embedding sin/cos tables                       | `RopeTable`                                         |
 | `kv_cache/flat.rs`         | Contiguous half-precision KV storage                           | `FlatKVCache`, `FlatKVCacheConfig`                  |
-| `kv_cache/paged.rs`        | Paged storage, allocation and eviction                         | `PagePool`, `PagedKVCache`, `PagedKVCacheConfig`    |
-| `kv_cache/prefix.rs`       | Shared prefix pages and cache                                  | `AdapterId`, `PrefixPageCache`                      |
+| `kv_cache/prefix.rs`       | Adapter identity for prefix reuse                              | `AdapterId`                                         |
 | `kv_cache/cross_turn.rs`   | Cross-turn prefix reuse planning                               | `CrossTurnPrefixEntry`, `plan_prefix_reuse`         |
 | `lora_hook.rs`             | LoRA projection geometry, hook and row application             | `LoraHook`, `NoopLoraHook`, `apply_lora_rows`       |
 | `gemma_rope.rs`            | Gemma 4 text and vision RoPE tables                            | `gemma4_rope_cos_sin`, `vision_axial_rope_inv_freq` |
@@ -271,8 +270,8 @@ deprecated generation aliases in `model::qwen35_config` stay in inference.
 
 Its internal runtime dependencies are `inference-core` for the shared error type,
 `arch` for Qwen3.5 geometry in the LoRA hook contract, `tokenizer` for
-option scoring and `weights` for the F16 storage type in the CPU F16 matmul. Flat and
-paged storage, prefix sharing and cross-turn planning are available under
+option scoring and `weights` for the F16 storage type in the CPU F16 matmul. Flat
+storage and cross-turn planning are available under
 `kv_cache`; pooling and sampling move here in later changes. The inference facade retains the `lattice_inference::rope::RopeTable`,
 `lattice_inference::kv_cache::*` and `lattice_inference::lora_hook::*` public
 paths through named re-exports.
@@ -301,7 +300,7 @@ path through a named re-export.
 | `quant/`          | Quantization orchestration and primitive re-exports | `Q4Manifest`, `RandomizedHadamard`, `BlockHadamard`                               |
 | `attention/`      | Attention mechanisms                                | `flash_attention`, `gqa_attention`, `GatedDeltaNetState`                          |
 | `forward/`        | Compute backends                                    | `cpu/`, `metal_qwen35.rs` (Metal MSL), NEON/AVX2 kernels                          |
-| `kv_cache/`       | KV cache for generation                             | `FlatKVCache`, `PagedKVCache`                                                     |
+| `kv_cache/`       | KV cache for generation                             | `FlatKVCache`, `CrossTurnPrefixEntry`                                             |
 | `speculative.rs`  | Speculative decoding                                | `NgramSpeculator`, `MtpVerifier`                                                  |
 | `lora_hook.rs`    | LoRA adapter injection trait                        | `LoraHook`, `NoopLoraHook`                                                        |
 | `rope.rs`         | Rotary positional encoding                          | `RopeTable`                                                                       |

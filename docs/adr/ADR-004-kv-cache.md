@@ -4,6 +4,9 @@
 **Date**: 2026-05-13\
 **Crate**: `lattice-inference`
 
+**Since 0.26**: `PagedKVCache` is gone, see [ADR-047](ADR-047-paged-kv-cache.md). What this record says about
+`FlatKVCache` stays.
+
 ## Amendment (2026-06-24)
 
 Two facts in this ADR no longer match the implementation:

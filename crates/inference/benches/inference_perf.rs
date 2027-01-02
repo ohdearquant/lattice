@@ -1,9 +1,8 @@
-//! Criterion baselines for the top 5 inference hot paths (Round 0 measurements).
+//! Criterion baselines for inference hot paths.
 //!
 //! Covers:
 //!   OPT-002: Sampler allocation (vocab-scale clone + sort per token)
 //!   OPT-003: NEON Q8_0 GEMV (decode matvec allocations)
-//!   OPT-004: Paged KV cache append and gather
 //!   OPT-005: BPE tokenizer allocation churn
 //!
 //! OPT-001 (Metal forward_step logits redundant readback) requires the
@@ -32,7 +31,6 @@ use lattice_inference::forward::cpu::{elementwise_mul, rms_norm, silu_inplace};
 use lattice_inference::forward::neon::{
     matmul_q8_neon, matvec_q8_scalar, pack_weights_q8, quantize_vec_q8,
 };
-use lattice_inference::kv_cache::{EvictionPolicy, PageTable, PagedKVCache, PagedKVCacheConfig};
 #[cfg(feature = "bench-internals")]
 use lattice_inference::kv_cache::{FlatKVCache, FlatKVCacheConfig};
 #[cfg(feature = "bench-internals")]
@@ -209,184 +207,6 @@ fn bench_simd_q8_neon_matvec(c: &mut Criterion) {
             },
         );
     }
-
-    group.finish();
-}
-
-// ---------------------------------------------------------------------------
-// OPT-004: Paged KV cache append and gather
-//
-// The two hot sub-operations per decode step:
-//   append_kv_layer: one token written per layer (includes O(num_pages) LRU scan)
-//   gather_k / gather_v: full-sequence read for attention (one copy per token)
-//
-// Synthetic config: num_kv_heads=1, head_dim=128 → kv_dim=128.
-// Real Qwen3.5-0.5B: 24 layers, 8 KV heads, head_dim=64, kv_dim=512.
-// Algorithmic patterns (LRU linear scan, per-token table resolve) are identical;
-// absolute numbers scale linearly with kv_dim.
-// ---------------------------------------------------------------------------
-
-const KV_DIM: usize = 128;
-const PAGE_SIZE: usize = 128;
-
-fn paged_config(seq_capacity: usize, num_layers: usize) -> PagedKVCacheConfig {
-    let max_pages = seq_capacity / PAGE_SIZE + 4;
-    PagedKVCacheConfig {
-        page_size: PAGE_SIZE,
-        max_pages,
-        num_layers,
-        num_kv_heads: 1,
-        head_dim: KV_DIM,
-        eviction: EvictionPolicy::None,
-    }
-}
-
-fn prefilled_cache_1layer(seq_len: usize) -> PagedKVCache {
-    let k_tok = rand_f32_vec(KV_DIM, 0xBBBB_0001);
-    let v_tok = rand_f32_vec(KV_DIM, 0xBBBB_0002);
-    let mut cache = PagedKVCache::try_new(paged_config(seq_len, 1))
-        .expect("valid paged bench config must succeed");
-    for _ in 0..seq_len {
-        cache.append_kv_layer(0, &k_tok, &v_tok);
-        cache.advance();
-    }
-    cache
-}
-
-fn bench_page_table_front_eviction(c: &mut Criterion) {
-    let mut group = c.benchmark_group("page_table_front_eviction");
-    for pages in [4096usize, 16384] {
-        group.throughput(Throughput::Elements(pages as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(pages), &pages, |b, &pages| {
-            b.iter_batched(
-                || {
-                    let mut table = PageTable::new(1);
-                    for page in 0..pages {
-                        table.push_page(page);
-                    }
-                    table.set_seq_len(pages);
-                    table
-                },
-                |mut table| {
-                    for _ in 0..pages {
-                        black_box(table.pop_front_page());
-                    }
-                    black_box(table)
-                },
-                BatchSize::LargeInput,
-            );
-        });
-    }
-    group.finish();
-}
-
-fn bench_kv_cache_paged(c: &mut Criterion) {
-    let mut group = c.benchmark_group("kv_cache_paged");
-    group.sample_size(20);
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(5));
-
-    let k_tok = rand_f32_vec(KV_DIM, 0xAAAA_0001);
-    let v_tok = rand_f32_vec(KV_DIM, 0xAAAA_0002);
-
-    // --- kv_append_f32: cost of appending one token to a pre-seeded f32 cache ---
-    // Throughput unit: 1 token per iteration (tok/s via Throughput::Elements(1)).
-    // Setup builds a warm cache at each context length outside the timing loop.
-    // Also prints static memory accounting to stderr before the first run.
-    for &seq_len in &[1024usize, 4096, 16384] {
-        {
-            let warm = prefilled_cache_1layer(seq_len);
-            eprintln!(
-                "\nkv_cache_paged/f32/seq{seq_len}: total_memory_bytes={} used_memory_bytes={} logical_pages={}",
-                warm.total_memory_bytes(),
-                warm.used_memory_bytes(),
-                warm.num_pages(),
-            );
-        }
-
-        group.throughput(Throughput::Elements(1));
-        group.bench_function(
-            BenchmarkId::new("kv_append_f32", format!("seq{seq_len}")),
-            |b| {
-                b.iter_batched(
-                    || prefilled_cache_1layer(seq_len),
-                    |mut cache| {
-                        cache.append_kv_layer(0, black_box(&k_tok), black_box(&v_tok));
-                        cache.advance();
-                        black_box(cache);
-                    },
-                    BatchSize::LargeInput,
-                );
-            },
-        );
-    }
-
-    // TODO(#808): kv_append_q8/seq{N} — identical harness with cache_type_k=CacheType::Q8
-    //   and cache_type_v=CacheType::Q8.  Uncomment once paged.rs has CacheType + Q8 PagePool.
-    //
-    // for &seq_len in &[1024usize, 4096, 16384] {
-    //     group.throughput(Throughput::Elements(1));
-    //     group.bench_function(
-    //         BenchmarkId::new("kv_append_q8", format!("seq{seq_len}")),
-    //         |b| {
-    //             b.iter_batched(
-    //                 || prefilled_cache_1layer_q8(seq_len),
-    //                 |mut cache| {
-    //                     cache.append_kv_layer(0, black_box(&k_tok), black_box(&v_tok));
-    //                     cache.advance();
-    //                     black_box(cache);
-    //                 },
-    //                 BatchSize::LargeInput,
-    //             );
-    //         },
-    //     );
-    // }
-
-    // --- kv_gather_f32: full-sequence K+V gather from a pre-filled f32 cache ---
-    // Throughput unit: bytes transferred (K output + V output) per iteration.
-    // Measures the cost of the existing token-at-a-time copy loop in gather_k/gather_v.
-    for &seq_len in &[1024usize, 4096, 16384] {
-        let cache = prefilled_cache_1layer(seq_len);
-        let mut k_dst = vec![0.0f32; seq_len * KV_DIM];
-        let mut v_dst = vec![0.0f32; seq_len * KV_DIM];
-        // K bytes + V bytes written to caller buffers per iteration.
-        let bytes = (seq_len * KV_DIM * std::mem::size_of::<f32>() * 2) as u64;
-
-        group.throughput(Throughput::Bytes(bytes));
-        group.bench_function(
-            BenchmarkId::new("kv_gather_f32", format!("seq{seq_len}")),
-            |b| {
-                b.iter(|| {
-                    cache.gather_k(0, black_box(k_dst.as_mut_slice()));
-                    cache.gather_v(0, black_box(v_dst.as_mut_slice()));
-                    black_box(&k_dst);
-                    black_box(&v_dst);
-                });
-            },
-        );
-    }
-
-    // TODO(#808): kv_gather_q8/seq{N} — identical harness with Q8 cache; dst is f32
-    //   (dequantized on gather). Throughput bytes = same K+V f32 output size.
-    //
-    // for &seq_len in &[1024usize, 4096, 16384] {
-    //     let cache = prefilled_cache_1layer_q8(seq_len);
-    //     let mut k_dst = vec![0.0f32; seq_len * KV_DIM];
-    //     let mut v_dst = vec![0.0f32; seq_len * KV_DIM];
-    //     let bytes = (seq_len * KV_DIM * std::mem::size_of::<f32>() * 2) as u64;
-    //     group.throughput(Throughput::Bytes(bytes));
-    //     group.bench_function(
-    //         BenchmarkId::new("kv_gather_q8", format!("seq{seq_len}")),
-    //         |b| {
-    //             b.iter(|| {
-    //                 cache.gather_k(0, black_box(k_dst.as_mut_slice()));
-    //                 cache.gather_v(0, black_box(v_dst.as_mut_slice()));
-    //                 black_box(&k_dst);
-    //                 black_box(&v_dst);
-    //             });
-    //         },
-    //     );
-    // }
 
     group.finish();
 }
@@ -1763,10 +1583,6 @@ fn bench_forward_with_cache(c: &mut Criterion) {
         // Throughput unit: 1 token per iteration (tok/s via Throughput::Elements(1)).
         // Uses the same forward_scratch_decode (0-alloc warm path) as scratch_dispatch.
         // Context lengths: seq1024, seq4096, seq16384.
-        //
-        // TODO(#808): decode_q8/seq{N} — same structure with PagedKVCache + CacheType::Q8.
-        //   Requires: q8 page storage in paged.rs, gather dequant kernels, and
-        //   apply_gqa_attention_paged in gqa.rs wired through forward_scratch_decode.
         let decode_contexts: &[(&str, usize)] =
             &[("seq1024", 1024), ("seq4096", 4096), ("seq16384", 16384)];
 
@@ -1879,8 +1695,6 @@ criterion_group!(
     targets =
         bench_sampler_allocation,
         bench_simd_q8_neon_matvec,
-        bench_kv_cache_paged,
-        bench_page_table_front_eviction,
         bench_tokenizer_bpe,
         bench_q8_neon_forward,
         bench_q8_neon_forward_allocations,

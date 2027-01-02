@@ -1586,26 +1586,6 @@ mod compute_parity {
             PhantomData::<extracted::kv_cache::prefix::AdapterId>,
         );
         same_type(
-            PhantomData::<lattice_inference::kv_cache::PrefixKey>,
-            PhantomData::<extracted::kv_cache::prefix::PrefixKey>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::SharedPageRef>,
-            PhantomData::<extracted::kv_cache::prefix::SharedPageRef>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PrefixPageCacheConfig>,
-            PhantomData::<extracted::kv_cache::prefix::PrefixPageCacheConfig>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PrefixEntry>,
-            PhantomData::<extracted::kv_cache::prefix::PrefixEntry>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PrefixPageCache>,
-            PhantomData::<extracted::kv_cache::prefix::PrefixPageCache>,
-        );
-        same_type(
             PhantomData::<lattice_inference::kv_cache::CrossTurnSlotId>,
             PhantomData::<extracted::kv_cache::cross_turn::CrossTurnSlotId>,
         );
@@ -1656,34 +1636,6 @@ mod compute_parity {
         same_type(
             PhantomData::<lattice_inference::kv_cache::FlatKVCacheConfig>,
             PhantomData::<extracted::kv_cache::flat::FlatKVCacheConfig>,
-        );
-    }
-
-    #[test]
-    fn paged_cache_types_are_the_same_type_at_both_paths() {
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::CacheType>,
-            PhantomData::<extracted::kv_cache::paged::CacheType>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::EvictionPolicy>,
-            PhantomData::<extracted::kv_cache::paged::EvictionPolicy>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PagePool>,
-            PhantomData::<extracted::kv_cache::paged::PagePool>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PageTable>,
-            PhantomData::<extracted::kv_cache::paged::PageTable>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PagedKVCache>,
-            PhantomData::<extracted::kv_cache::paged::PagedKVCache>,
-        );
-        same_type(
-            PhantomData::<lattice_inference::kv_cache::PagedKVCacheConfig>,
-            PhantomData::<extracted::kv_cache::paged::PagedKVCacheConfig>,
         );
     }
 }
