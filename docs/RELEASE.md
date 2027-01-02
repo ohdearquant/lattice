@@ -60,7 +60,7 @@ git status  # must be clean
 # 2. Version already bumped? Verify:
 grep '^version' Cargo.toml               # should show {VERSION}
 grep 'version = "' crates/*/Cargo.toml crates/models/*/Cargo.toml   # internal path deps match
-grep -nE 'lattice-embed = ' README.md docs/getting-started.md       # major.minor of this release
+grep -nE 'lattice-embed = ' README.md docs/getting-started.md crates/embed/README.md   # major.minor of this release
 
 # 3. Full CI
 make ci  # fmt + clippy + doc lint + test + release build
