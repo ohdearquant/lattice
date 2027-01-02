@@ -252,4 +252,5 @@ build lanes must verify the governing issue state and the ADR's amendments at la
 the queue entry that scheduled them.
 
 **0.26 update.** This release supersedes the retention decision by removing both stages,
-including `gemv_q3_decode` and `gemm_q3_tiled`, which every engine compiled and none ran.
+including the required `gemv_q3_decode` pipeline and the optional `gemm_q3_tiled` pipeline. The
+engine ran neither.
