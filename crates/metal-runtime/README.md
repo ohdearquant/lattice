@@ -82,6 +82,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `gemm.rs`: Host checks and dispatch shared by the two packed prompt products.
 - `gemm/`
   - `tests.rs`: Grouped products at both tile sizes against single-vector Metal and independent FP64 sums.
+- `gpu_timing.rs`: Internal completed-command-buffer GPU timing.
 - `half.rs`: Grouped products with both factors rounded to half precision.
 - `half/`
   - `tests.rs`: Products on the matrix units against exact and FP64 sums.
@@ -89,7 +90,6 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `measurement.rs`: Internal support for tests and measurement targets.
 - `measurement/`
   - `device_memory.rs`: Internal reading of the memory Metal has allocated for this process.
-  - `gpu_timing.rs`: Internal completed-command-buffer GPU timing.
   - `lock_file_refresh_tests.rs`
   - `tests.rs`
 - `mixture.rs`: Several queries over the same RMS-normalized states.
@@ -123,16 +123,16 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`   | 46    | 14336 | 1537    | 845   | 128   | 260         | 57       |
+| `src/`   | 46    | 14341 | 1538    | 845   | 128   | 261         | 57       |
 | `tests/` | 1     | 345   | 31      | 18    | 1     | 0           | 2        |
-| total    | 47    | 14681 | 1568    | 863   | 129   | 260         | 59       |
+| total    | 47    | 14686 | 1569    | 863   | 129   | 261         | 59       |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.metal`  | 24    | 130.2 KiB |
-| `.toml`   | 1     | 1.8 KiB   |
+| `.toml`   | 1     | 1.9 KiB   |
 
 <!-- generated:stats:end -->
 
