@@ -706,6 +706,10 @@ impl MetalEmbeddingGemma2State {
         self.text.quick_sums(Input::Words(rows), lengths, width)
     }
 
+    pub(crate) fn finish_text(&mut self, peak: usize) {
+        self.text.finish_request(peak);
+    }
+
     /// The least length of a text that is faster alone than in a pass with others.
     pub(crate) fn quick_from(&self) -> usize {
         self.text.quick_from()

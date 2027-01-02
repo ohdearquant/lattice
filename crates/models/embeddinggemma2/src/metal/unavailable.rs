@@ -40,6 +40,8 @@ impl MetalEmbeddingGemma2State {
         Err(unavailable())
     }
 
+    pub(crate) fn finish_text(&mut self, _peak: usize) {}
+
     pub(crate) fn quick_from(&self) -> usize {
         usize::MAX
     }
