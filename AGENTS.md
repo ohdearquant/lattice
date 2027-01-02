@@ -108,7 +108,7 @@ fn similarity(query: &[f32], docs: &[Vec<f32>]) -> Vec<f32> {
 ## Crate Structure
 
 ```
-lora   transport (5.4K)   simd   encoder   inference-core   ← leaf, zero internal deps
+lora   simd   encoder   inference-core   ← leaf, zero internal deps
   |
 fann (7.7K)                                      ← depends on lora (LoRA descriptor re-exported at lattice_fann::lora)
                                        |
@@ -393,16 +393,6 @@ In `crates/models/bert/encoder`. Its only dependency is `lattice-encoder`, and i
 | `tokenizer.rs` | Unigram word pieces from the file's tables | internal                   |
 | `forward.rs`   | The layers, for one text                   | internal                   |
 | `write.rs`     | Writing a model file (the feature `write`) | `write::write`, `Parts`    |
-
-### lattice-transport — Optimal transport
-
-| Module            | Purpose                  | Key Exports                                           |
-| ----------------- | ------------------------ | ----------------------------------------------------- |
-| `sinkhorn.rs`     | Balanced OT solver       | `SinkhornSolver`, `SinkhornConfig`, `SinkhornResult`  |
-| `sinkhorn_log.rs` | Log-domain solver        | `LogDomainSinkhornSolver`                             |
-| `cost.rs`         | Cost matrix abstractions | `CostMatrix`, `DenseCostMatrix`, `PointSet`           |
-| `barycenter.rs`   | Wasserstein barycenters  | `fixed_support_barycenter`, `free_support_barycenter` |
-| `divergence.rs`   | Sinkhorn divergence      | `SinkhornDivergence`                                  |
 
 ## Design Principles
 

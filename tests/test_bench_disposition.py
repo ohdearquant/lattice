@@ -73,7 +73,7 @@ class BenchEvidenceWorkflow(unittest.TestCase):
 
     def test_perf_sensitive_crate_filter_matches_dependency_boundary(self):
         # Mutation-sensitive: removing `fann` from the shipping ERE fails its
-        # required fixture; widening it to either downstream/fixture-only crate
+        # required fixture; widening it to either downstream crate
         # fails the corresponding exclusion fixture.
         required = (
             "crates/inference/src/lib.rs",
@@ -81,7 +81,7 @@ class BenchEvidenceWorkflow(unittest.TestCase):
             "crates/fann/src/network.rs",
         )
         excluded = (
-            "crates/transport/src/lib.rs",
+            "crates/serve/src/lib.rs",
             "crates/tune/Cargo.toml",
         )
 

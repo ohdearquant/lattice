@@ -1,6 +1,6 @@
 # ADR-038: Wasserstein Barycenters
 
-**Status**: Accepted
+**Status**: Retired. Lattice has no `lattice-transport` crate after 0.25.0. Its code is in [0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/crates/transport).
 **Date**: 2026-05-13
 **Crate**: lattice-transport
 
@@ -135,7 +135,7 @@ outer iteration (points move), so only owned data structures are appropriate.
 
 ## References
 
-- [`crates/transport/src/barycenter.rs`](../../crates/transport/src/barycenter.rs) — both barycenter algorithms
-- [`crates/transport/src/logsumexp.rs`](../../crates/transport/src/logsumexp.rs) — `OnlineLogSumExp`, `max_abs_diff`, `normalize_log_weights`
-- [`crates/transport/src/sinkhorn.rs`](../../crates/transport/src/sinkhorn.rs) — `SinkhornSolver` used as inner loop
+- [`crates/transport/src/barycenter.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/barycenter.rs) — both barycenter algorithms
+- [`crates/transport/src/logsumexp.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/logsumexp.rs) — `OnlineLogSumExp`, `max_abs_diff`, `normalize_log_weights`
+- [`crates/transport/src/sinkhorn.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/sinkhorn.rs) — `SinkhornSolver` used as inner loop
 - Cuturi & Doucet, "Fast Computation of Wasserstein Barycenters", ICML 2014

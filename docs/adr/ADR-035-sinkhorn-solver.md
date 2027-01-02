@@ -1,6 +1,6 @@
 # ADR-035: Sinkhorn-Knopp Balanced OT Solver
 
-**Status**: Accepted
+**Status**: Retired. Lattice has no `lattice-transport` crate after 0.25.0. Its code is in [0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/crates/transport).
 **Date**: 2026-05-13
 **Crate**: lattice-transport
 
@@ -119,6 +119,6 @@ whether to retry with more iterations or a larger epsilon.
 
 ## References
 
-- [`crates/transport/src/sinkhorn.rs`](../../crates/transport/src/sinkhorn.rs) — full solver implementation
-- [`crates/transport/src/logsumexp.rs`](../../crates/transport/src/logsumexp.rs) — `OnlineLogSumExp`, `safe_ln`, `safe_exp`, `logaddexp`
+- [`crates/transport/src/sinkhorn.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/sinkhorn.rs) — full solver implementation
+- [`crates/transport/src/logsumexp.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/logsumexp.rs) — `OnlineLogSumExp`, `safe_ln`, `safe_exp`, `logaddexp`
 - Cuturi, "Sinkhorn Distances: Lightspeed Computation of Optimal Transport", NeurIPS 2013

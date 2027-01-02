@@ -21,7 +21,7 @@ REAL_HEALTHY = FIXTURES / "real-arm-a-healthy.txt"
 REAL_ZERO = FIXTURES / "real-arm-b-zero.txt"
 REAL_ANSI_ZERO = FIXTURES / "ci-log-ansi-zero.txt"
 
-_CRATES = ("fann", "transport", "inference", "embed", "tune")
+_CRATES = ("fann", "inference", "embed", "tune", "serve")
 
 
 def _healthy_fixture() -> str:
@@ -161,7 +161,7 @@ class SemverChecksDiscloseTests(unittest.TestCase):
             self.assertNotIn("version transition unavailable", text)
 
     def test_zero_disclosure_names_its_own_observed_scope(self) -> None:
-        # ci.yml's capture re-run now checks one crate (lattice-transport),
+        # ci.yml's capture re-run now checks one crate (lattice-fann),
         # not all five, because every workspace crate shares one
         # `[workspace.package] version` — a bump voids the gate for all of
         # them at once through that shared value. The disclosure text is the
@@ -172,12 +172,12 @@ class SemverChecksDiscloseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             result, summary = _run(
-                _zero_fixture(), root, observed_package="lattice-transport"
+                _zero_fixture(), root, observed_package="lattice-fann"
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(summary.exists())
             text = summary.read_text()
-            self.assertIn("lattice-transport", text)
+            self.assertIn("lattice-fann", text)
             self.assertIn("inferred", text)
             self.assertIn("[workspace.package] version", text)
 
@@ -290,7 +290,7 @@ class SemverChecksDiscloseTests(unittest.TestCase):
         self.assertEqual(len(capture_steps), 1)
         run = capture_steps[0]["run"]
         self.assertEqual(run.count("-p lattice-"), 1, run)
-        self.assertIn("-p lattice-transport", run)
+        self.assertIn("-p lattice-fann", run)
 
     def test_disclosure_step_passes_the_observed_package_it_checked(self) -> None:
         with open(CI_WORKFLOW) as fh:
@@ -301,7 +301,7 @@ class SemverChecksDiscloseTests(unittest.TestCase):
         ]
         self.assertEqual(len(disclose_steps), 1)
         self.assertIn(
-            "--observed-package lattice-transport", disclose_steps[0]["run"]
+            "--observed-package lattice-fann", disclose_steps[0]["run"]
         )
 
     def test_capture_step_disables_ansi_color(self) -> None:

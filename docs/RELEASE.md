@@ -10,7 +10,7 @@ document and the script ever disagree, derive the order from the path dependenci
 `scripts/publish.sh` holds the order, and `make publish` runs it. A crate is published after every
 crate it depends on, and the script waits for crates.io to index each tier:
 
-1. `lattice-lora`, `lattice-transport`, `lattice-simd`, `lattice-encoder`, `lattice-inference-core`
+1. `lattice-lora`, `lattice-simd`, `lattice-encoder`, `lattice-inference-core`
 2. `lattice-fann`, `lattice-encoder-embeddinggemma2`, `lattice-tokenizer`, `lattice-weights`, then
    `lattice-grammar`, `lattice-metal-runtime`, `lattice-model-io`
 3. `lattice-arch`
@@ -19,7 +19,7 @@ crate it depends on, and the script waits for crates.io to index each tier:
 6. `lattice-inference`
 7. `lattice-embed`, `lattice-tune`, `lattice-serve`
 
-That is 29 crates. Crates with `publish = false` stay in the repository. When a crate gains a
+That is 28 crates. Crates with `publish = false` stay in the repository. When a crate gains a
 dependency on another crate of the workspace, derive the order again from the manifests.
 
 ## Pre-release
@@ -72,7 +72,7 @@ make publish-dry
 scripts/package-size-check.sh
 ```
 
-`make publish-dry` only validates the leaf tier (`lattice-lora`, `lattice-transport`, `lattice-simd`,
+`make publish-dry` only validates the leaf tier (`lattice-lora`, `lattice-simd`, `lattice-encoder`,
 `lattice-inference-core`). Cargo cannot dry-run a crate whose internal dependencies are not yet live
 on the registry, so no later tier is covered by the dry run.
 
@@ -196,7 +196,7 @@ need a new version.
 
 - [ ] Verify on GitHub: the `release-binaries` run for `v{VERSION}` succeeded, and the published
       release carries the `lattice` CLI archives for every target and the macOS app.
-- [ ] Verify on crates.io: all 29 crates named in `scripts/publish.sh` show `v{VERSION}`.
+- [ ] Verify on crates.io: all 28 crates named in `scripts/publish.sh` show `v{VERSION}`.
 - [ ] Verify on npm: the main package, the wasm package and every platform package are at `{VERSION}`.
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project.
 - [ ] Close the relevant milestone/issues.

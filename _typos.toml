@@ -34,7 +34,7 @@ extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", '(
 
 [default.extend-words]
 # Domain vocabulary and established abbreviations, not misspellings:
-ot = "ot"       # optimal transport (crates/transport, ADR-035/036/038/039/055)
+ot = "ot"       # optimal transport (ADR-035/036/038/039/055)
 wht = "wht"     # Walsh-Hadamard Transform (QuaRot rotation)
 sme = "sme"     # Scalable Matrix Extension, the Arm matrix unit (crates/encoder)
 nax = "nax"     # MLX's own `_nax` GEMM dispatch suffix, quoted in docs/mlx_kernel_study.md

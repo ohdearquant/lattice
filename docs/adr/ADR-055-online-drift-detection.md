@@ -1,6 +1,6 @@
 # ADR-055: Online Distribution Drift Detection via Sinkhorn Divergence
 
-**Status**: Accepted
+**Status**: Retired. Lattice has no `lattice-transport` crate after 0.25.0. Its code is in [0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/crates/transport).
 **Date**: 2026-05-19
 **Crate**: `lattice-transport` + `lattice-inference`
 

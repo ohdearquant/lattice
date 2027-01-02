@@ -10,11 +10,7 @@ use std::sync::OnceLock;
 pub fn is_extracted(name: &str) -> bool {
     !matches!(
         name,
-        "lattice-inference"
-            | "lattice-embed"
-            | "lattice-tune"
-            | "lattice-fann"
-            | "lattice-transport"
+        "lattice-inference" | "lattice-embed" | "lattice-tune" | "lattice-fann"
     )
 }
 

@@ -283,19 +283,6 @@ Benchmarks in `crates/inference/benches/`:
 - `e2e_bench.rs` — end-to-end embedding latency (requires downloaded models, marked `#[ignore]`)
 - `topk_readback.rs` — top-k sampling readback from GPU
 
-### Optimal transport benchmarks
-
-```sh
-cargo bench -p lattice-transport
-```
-
-Benchmarks in `crates/transport/benches/round0_transport.rs`:
-
-- Sinkhorn convergence at varying problem sizes (n=10 to n=500)
-- Log-domain vs. direct Sinkhorn stability comparison
-- Barycenter computation throughput
-- Unbalanced transport (KL-relaxed) vs. balanced
-
 ### End-to-end example benchmarks
 
 These require model weights to be already cached:
@@ -330,9 +317,6 @@ differ.
 
 **Tokenizer throughput**: Tokenization is often overlooked as a bottleneck. The tokenizer
 benchmark measures tokens/second for all three tokenizer implementations.
-
-**Optimal transport**: Sinkhorn iteration count to convergence and wall-clock time at
-realistic problem sizes (n=50 to n=200 source/target points is typical for drift detection).
 
 ## SIMD Dispatch
 

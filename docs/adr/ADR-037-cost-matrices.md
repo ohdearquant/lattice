@@ -1,6 +1,6 @@
 # ADR-037: Cost Matrix Abstractions
 
-**Status**: Accepted
+**Status**: Retired. Lattice has no `lattice-transport` crate after 0.25.0. Its code is in [0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/crates/transport).
 **Date**: 2026-05-13
 **Crate**: lattice-transport
 
@@ -123,5 +123,5 @@ Before building any cost matrix from point sets, `validate_point_set` checks: no
 
 ## References
 
-- [`crates/transport/src/cost.rs`](../../crates/transport/src/cost.rs) — all cost matrix types and metrics
-- [`crates/transport/src/divergence.rs`](../../crates/transport/src/divergence.rs) — 16 MB dense/lazy selection logic
+- [`crates/transport/src/cost.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/cost.rs) — all cost matrix types and metrics
+- [`crates/transport/src/divergence.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/divergence.rs) — 16 MB dense/lazy selection logic
