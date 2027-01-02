@@ -398,7 +398,7 @@ fn gqa4_partial_matches_generic_and_cpu_reference() {
         return;
     };
     let _gpu_guard = gpu_test_lock();
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let library = device
         .new_library_with_source(MSL_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");
@@ -668,10 +668,11 @@ fn assert_decode_attention_parity_case(
 /// Strict parity gate: required matrix {128,512,2048} × {8Q/2KV,16Q/2KV}, tolerance 1e-4.
 #[test]
 fn test_decode_attention_parity_required_matrix() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some(pipes) = build_parity_pipelines(&device) else {
         return;
     };
@@ -694,10 +695,11 @@ fn test_decode_attention_parity_required_matrix() {
 
 #[test]
 fn test_decode_attention_parity_8q2kv_512() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -711,10 +713,11 @@ fn test_decode_attention_parity_8q2kv_512() {
 
 #[test]
 fn test_decode_attention_parity_8q2kv_4096() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -729,10 +732,11 @@ fn test_decode_attention_parity_8q2kv_4096() {
 #[test]
 #[ignore = "slow: reference kernel ~721ms at cache_len=32768; run with --include-ignored"]
 fn test_decode_attention_parity_8q2kv_32768() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -746,10 +750,11 @@ fn test_decode_attention_parity_8q2kv_32768() {
 
 #[test]
 fn test_decode_attention_parity_16q2kv_512() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -763,10 +768,11 @@ fn test_decode_attention_parity_16q2kv_512() {
 
 #[test]
 fn test_decode_attention_parity_16q2kv_4096() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -781,10 +787,11 @@ fn test_decode_attention_parity_16q2kv_4096() {
 #[test]
 #[ignore = "slow: reference kernel ~723ms at cache_len=32768; run with --include-ignored"]
 fn test_decode_attention_parity_16q2kv_32768() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -802,10 +809,11 @@ fn test_decode_attention_parity_16q2kv_32768() {
 /// so flash output must equal the old reference exactly (same f32 arithmetic).
 #[test]
 fn test_decode_attention_edge_cache_len_1() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -826,10 +834,11 @@ fn test_decode_attention_edge_cache_len_1() {
 /// cache_len=257: crosses the 256-token TILE_TOKENS boundary.
 #[test]
 fn test_decode_attention_edge_cache_len_257() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -844,10 +853,11 @@ fn test_decode_attention_edge_cache_len_257() {
 /// cache_len=513: partitioned, with a one-token last partition.
 #[test]
 fn test_decode_attention_edge_cache_len_513() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -862,10 +872,11 @@ fn test_decode_attention_edge_cache_len_513() {
 /// cache_len=1025: partitioned, with a one-token last partition.
 #[test]
 fn test_decode_attention_edge_cache_len_1025() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some((pr, pf, pp, prr)) = build_parity_pipelines(&device) else {
         return;
     };
@@ -885,10 +896,11 @@ fn test_decode_attention_edge_cache_len_1025() {
 /// the tile edges and the long lengths are fixed.
 #[test]
 fn test_decode_attention_parity_partition_boundaries() {
+    let _gpu_guard = gpu_test_lock();
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let Some(pipes) = build_parity_pipelines(&device) else {
         return;
     };
@@ -1357,7 +1369,7 @@ fn test_gpu_argmax_parity_k1() {
     let Some(device) = Device::system_default() else {
         return;
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let opts = CompileOptions::new();
     let library = device
         .new_library_with_source(MSL_SOURCE, &opts)

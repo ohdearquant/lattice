@@ -403,7 +403,7 @@ fn test_gemv_decode_numerical() {
         .new_compute_pipeline_state_with_function(&gemv_fn)
         .expect("test setup: gemv_decode_m1 pipeline builds");
 
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
 
     // A[1, 128], B[64, 128] -> C[1, 64]
     let m = 1u32;

@@ -190,6 +190,8 @@ missing_safety_doc = "warn"
 # SIMD/unsafe — allow in unsafe fns (edition 2024 strictness)
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "allow"
+# Set by `scripts/check-encoder-fma.sh` alone.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(encoder_fused_only)"] }
 
 # The test suites run the CPU kernels, tokenization, Metal runtime checks, weight files and
 # hashes of these packages; unoptimized, they dominate test time. Debug assertions and overflow checks stay on.

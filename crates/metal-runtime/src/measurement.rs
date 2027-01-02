@@ -22,7 +22,8 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const GPU_MACHINE_LOCK_PATH: &str = "/tmp/lion-metal-gpu-test.lock";
@@ -54,11 +55,19 @@ pub use device_memory::device_allocated_bytes;
 mod lock_file_refresh_tests;
 
 static GPU_LOCK: Mutex<()> = Mutex::new(());
+/// Whether a guard of this process is alive. Written only under `GPU_LOCK`.
+static HELD: AtomicBool = AtomicBool::new(false);
 
 struct GpuTestGuard {
     _process: MutexGuard<'static, ()>,
     // Explicit unlock on drop would also release the supervisor's shared lock.
     _machine: File,
+}
+
+impl Drop for GpuTestGuard {
+    fn drop(&mut self) {
+        HELD.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -103,6 +112,31 @@ pub fn gpu_test_lock() -> impl Sized {
     )
 }
 
+/// Refuse, in a test run, to work on the GPU without the lock of [`gpu_test_lock`].
+///
+/// A test run sets `LATTICE_METAL_TEST_ENFORCE`; without it this does nothing. It asks whether this
+/// process holds the lock, because a model may load on a thread of its own. So the guard of another
+/// test hides a missing one; `--test-threads=1` finds every test without the lock.
+/// A program that a test starts cannot hold the lock of the test: remove the variable for it.
+///
+/// # Panics
+///
+/// Panics if the variable is set and no guard of this process is alive.
+#[cfg_attr(
+    not(feature = "metal-gpu"),
+    expect(dead_code, reason = "only command queues ask")
+)]
+pub(crate) fn require_gpu_lock() {
+    static ENFORCE: OnceLock<bool> = OnceLock::new();
+    if *ENFORCE.get_or_init(|| std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_some()) {
+        assert!(
+            HELD.load(Ordering::Acquire),
+            "a command queue was created without the GPU lock: hold the guard of \
+             `measurement::gpu_test_lock()` for the whole GPU work of a test or measurement"
+        );
+    }
+}
+
 fn gpu_test_lock_for_path(
     lock_path: &Path,
     handoff_signals: [Option<OsString>; 3],
@@ -124,6 +158,7 @@ fn gpu_test_lock_for_path(
         ),
     };
 
+    HELD.store(true, Ordering::Release);
     GpuTestGuard {
         _process: process,
         _machine: file,

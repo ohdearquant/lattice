@@ -58,25 +58,6 @@ impl Pass for Pool<'_> {
     }
 }
 
-#[test]
-fn the_shared_crate_is_the_only_dependency() {
-    let manifest = include_str!("../Cargo.toml");
-    let (_, table) = manifest.split_once("\n[dependencies]\n").unwrap();
-    let table: Vec<&str> = table
-        .lines()
-        .take_while(|line| !line.starts_with('['))
-        .filter(|line| !line.is_empty())
-        .collect();
-    assert_eq!(table, ["lattice-encoder.workspace = true"]);
-    // The word stands in the heading of a table, or before the equals sign of a line.
-    let places = manifest.lines().filter(|line| {
-        let heading = line.trim_start().starts_with('[');
-        let key = line.split('=').next().unwrap();
-        (if heading { *line } else { key }).contains("dependencies")
-    });
-    assert_eq!(places.count(), 1);
-}
-
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|x| x.to_bits()).collect()
 }

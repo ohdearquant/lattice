@@ -202,6 +202,10 @@ above; once it does land, those controls are required in that same PR. Before th
 built, what ADR-087's and ADR-090's existing guards already measure of this boundary must be stated,
 and stated before it is built rather than after.
 
+**Since 0.26:** the `pipeline_boundary_contract` target is gone. It read source text and recorded the names it found,
+so it changed with every move and found no failure. The execution controls above are the evidence. The rest of this
+section describes the target as it was proposed.
+
 Add a dedicated `pipeline_boundary_contract` integration target. Proposed commands, **not run
 and not yet implemented**, are:
 

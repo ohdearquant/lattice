@@ -207,6 +207,8 @@ fn embed_items_accepted_prompt_tokens_matches_the_count_actually_embedded_when_t
 
 #[test]
 fn embed_items_happy_path_image() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let model = tiny_embedding_model();
     let items = normalize_embedding_items(vec![EmbeddingInputItem::Image {
         url: tiny_png_data_uri(0),
@@ -220,6 +222,8 @@ fn embed_items_happy_path_image() {
 
 #[test]
 fn embed_items_image_usage_matches_scaffold_token_formula() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let model = tiny_embedding_model();
     let data_uri = tiny_png_data_uri(2);
     let image_bytes = decode_inline_image(&data_uri).unwrap();
@@ -326,6 +330,8 @@ fn route_image_count_admits_an_image_over_the_chat_patch_budget() {
 
 #[test]
 fn embed_items_mixed_batch_preserves_input_order() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let model = tiny_embedding_model();
     let items = normalize_embedding_items(vec![
         EmbeddingInputItem::Text("a".to_string()),

@@ -451,8 +451,6 @@ fn heads_of(layer: usize) -> Heads {
     }
 }
 
-// Keep the two roles in one dispatch. On x86 the smaller pass alone can inline the
-// fallback into the thread closure, hiding its boundary from the FMA check.
 enum Encode<'w, 'p> {
     Blocks {
         team: &'p team::Team<'w>,

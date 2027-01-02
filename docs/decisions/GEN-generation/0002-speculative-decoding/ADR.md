@@ -281,7 +281,7 @@ and the rest of the reply separately when choosing a route.
 - D3 test `crates/models/qwen35/src/speculative/tests.rs::stateful_speculation_stops_before_forwarding_eos_and_propagates_step_errors`
 - D4 test `crates/arch/src/decoder/speculative/tests.rs::a_stop_the_limit_cannot_reach_is_a_length_stop`
 - D4 test `crates/arch/src/decoder/speculative/tests.rs::a_full_cache_outranks_the_length_limit`
-- D4 test `crates/inference/tests/mtp_batch_total_cap_contract.rs::batch_mtp_binds_effective_cap_and_guards_zero_before_sampling`
+- D4 test `crates/models/qwen35/src/forward/metal_qwen35/inner/tests/speculative_route.rs::speculative_route_batch_gemm_loop_keeps_to_the_number_of_tokens_asked_for`
 - D4 test `crates/models/qwen35/src/forward/metal_qwen35/inner/tests/self_spec.rs::self_spec_accepted_stop_restores_committed_kv_and_gdn_state`
 - D4 test `crates/models/qwen35/src/forward/metal_qwen35/inner/tests/speculative_route.rs::sequential_mtp_forwards_only_agreed_rows_without_checkpoints`
 - D4 test `crates/models/qwen35/src/forward/metal_qwen35/inner/tests/self_spec.rs::self_spec_round_respects_room_and_returns_next_at_committed_boundary`

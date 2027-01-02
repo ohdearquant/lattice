@@ -718,7 +718,7 @@ fn short_and_overlapping_buffers_and_the_wrong_workspace_are_refused() {
         inner: &scratch,
         output: &y,
     };
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let enc = queue.new_command_buffer().new_compute_command_encoder();
     let mut trials = Vec::new();
     let mode = ExpertOutput::Replace;

@@ -386,7 +386,7 @@ fn sizes_and_vectors_that_do_not_fit_are_refused() {
 
     // Check both ends of the scores beyond the chosen product. Never submit
     // these commands, even if a missing check would accept an overlap.
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let scratch = zeros(512);
     for up in [true, false] {
         for offset in [128, 256, 260] {

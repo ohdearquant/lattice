@@ -106,7 +106,7 @@ fn gemm_q8_tensorops_model_free_probe() {
         options.is_fast_math_enabled(),
         tiled_options.is_fast_math_enabled(),
     );
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     let shapes = [
         (1usize, 63usize, 32usize),
         (1, 65, 64),
@@ -268,7 +268,7 @@ fn q8_projection_staging_precision() {
     let device = Device::system_default().expect("Metal device required");
     let pipelines = build_pipelines(&device, &Qwen35Config::qwen35_0_8b()).unwrap();
     let tiled = pipelines.gemm_q8_tiled.as_ref().expect("tiled Q8 required");
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).unwrap();
     eprintln!(
         "q8_projection device={} scratch={} width={} max_threads={}",
         device.name(),

@@ -1,0 +1,6 @@
+# Every command queue comes from `lattice_metal_runtime::command_queue`, which in a test run refuses
+# to create one without the GPU lock. Two programs on one GPU gave false test failures (#628, #629).
+disallowed-methods = [
+    { path = "metal::DeviceRef::new_command_queue", reason = "use lattice_metal_runtime::command_queue", allow-invalid = true },
+    { path = "metal::DeviceRef::new_command_queue_with_max_command_buffer_count", reason = "use lattice_metal_runtime::command_queue", allow-invalid = true },
+]

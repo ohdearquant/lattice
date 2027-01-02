@@ -93,7 +93,7 @@ fn run() -> Result<(), String> {
     }
 
     let device = Device::system_default().ok_or("no Metal device available")?;
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
     println!("PREFILL_ATTENTION device={:?}", device.name());
     let allocate = |bytes: usize| -> Buffer {
         device.new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared)

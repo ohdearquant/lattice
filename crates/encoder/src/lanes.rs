@@ -104,7 +104,8 @@ pub fn dispatch<P: Pass>(pass: P) -> P::Out {
     #[cfg(target_arch = "x86_64")]
     {
         // A function or closure that is not inlined here is built without these two features and
-        // calls the C library for each `mul_add`. `scripts/check-encoder-fma.sh` looks for one.
+        // calls the C library for each `mul_add`. `scripts/check-encoder-fma.sh` looks for one in a
+        // build that leaves out the other pass.
         #[target_feature(enable = "avx2,fma")]
         fn fused<P: Pass>(pass: P) -> P::Out {
             pass.run::<array::Quad<true>>()
@@ -113,7 +114,12 @@ pub fn dispatch<P: Pass>(pass: P) -> P::Out {
             // SAFETY: the processor has both features.
             unsafe { fused(pass) }
         } else {
-            pass.run::<Plain>()
+            #[cfg(not(encoder_fused_only))]
+            {
+                pass.run::<Plain>()
+            }
+            #[cfg(encoder_fused_only)]
+            unreachable!("built for the search in the assembly alone")
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

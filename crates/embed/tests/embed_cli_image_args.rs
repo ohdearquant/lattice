@@ -11,7 +11,10 @@ use limits::{INPUT_JSON_BYTES, INPUT_JSON_MIB};
 mod limits;
 
 fn embed_cmd() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_embed"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_embed"));
+    // The GPU lock belongs to the test, and the program it starts cannot hold it as well.
+    command.env_remove("LATTICE_METAL_TEST_ENFORCE");
+    command
 }
 
 fn json_stdin(bytes: &[u8]) -> std::fs::File {
@@ -689,6 +692,8 @@ mod images {
             return;
         }
 
+        #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+        let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
         let model = EmbeddingModel::EmbeddingGemma2;
         let texts = ["a b c".to_string(), "c b a".to_string()];
         let direct = NativeEmbeddingService::with_model(model)

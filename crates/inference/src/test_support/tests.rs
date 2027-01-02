@@ -5,17 +5,12 @@ use std::path::{Path, PathBuf};
 // A unit test has full filesystem access at run time, so it CAN see a
 // lexical pattern across the crate's own checked-out source: it just has
 // to read the files. `CARGO_MANIFEST_DIR` is a compile-time absolute path
-// to this crate's root regardless of the process's CWD (the same
-// guarantee `crates/inference/tests/metal_measurement_lock_contract.rs`
-// already relies on for its own cross-file construction-site scan), so
+// to this crate's root regardless of the process's CWD, so
 // this is not a best-effort heuristic scoped to wherever `cargo test`
 // happened to be invoked from.
 //
 // What it cannot do is stop a bad site from compiling in the first place;
-// it catches reintroduction the next time this test suite runs, which is
-// the same guarantee the rest of this crate's lexical-contract tests
-// (`stop_token_contract`, `metal_measurement_lock_contract`) already rely
-// on.
+// it catches reintroduction the next time this test suite runs.
 
 /// 1-based line numbers of `env::var(` calls whose immediately following
 /// line returns without saying anything -- the shape this module exists

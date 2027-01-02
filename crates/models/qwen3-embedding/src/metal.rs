@@ -540,7 +540,8 @@ mod inner {
                 "Metal GPU initialized for Qwen3 forward pass"
             );
 
-            let queue = device.new_command_queue();
+            let queue =
+                lattice_metal_runtime::command_queue(&device).map_err(|error| error.to_string())?;
 
             // Validate model shape and extract GQA group count before shader compilation.
             let gqa_groups = validate_fused_kernel_shape(config)?;
@@ -2056,7 +2057,7 @@ kernel void rms_norm_pre_854_oracle(
                     .unwrap_or_else(|e| panic!("pipeline for {kernel_name} failed: {e}"));
                 let x_buf = f32_buf(device, x);
                 let gamma_buf = f32_buf(device, gamma);
-                let queue = device.new_command_queue();
+                let queue = lattice_metal_runtime::command_queue(device).unwrap();
                 let cmd = queue.new_command_buffer();
                 let enc = cmd.new_compute_command_encoder();
                 enc.set_compute_pipeline_state(&pipe);

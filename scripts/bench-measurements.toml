@@ -188,15 +188,15 @@ reason = "Checkpoint identity probe: loads a cross-encoder directory and prints 
 
 [[non_measurement_surface]]
 path = "crates/inference/src/bin/chat_metal.rs"
-reason = "Long-running interactive product process; process-lifetime, not a finite measurement harness (see metal_measurement_lock_contract.rs long-running exemptions)."
+reason = "Long-running interactive product process; process-lifetime, not a finite measurement harness."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/main.rs"
-reason = "Product CLI for interactive chat, one-shot responses, serving and model inspection; it emits no timed measurements (see metal_measurement_lock_contract.rs product-process exemptions)."
+reason = "Product CLI for interactive chat, one-shot responses, serving and model inspection; it emits no timed measurements."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/chat.rs"
-reason = "`lattice chat` product subcommand for interactive or one-shot generation; response text and token counts are not timed measurements (see metal_measurement_lock_contract.rs product-process exemptions)."
+reason = "`lattice chat` product subcommand for interactive or one-shot generation; response text and token counts are not timed measurements."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/diagnostics.rs"
@@ -204,7 +204,7 @@ reason = "Formats and escapes product CLI diagnostics. It performs no timing or 
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/serve.rs"
-reason = "`lattice serve` subcommand module of the long-running product CLI process; process-lifetime, not a finite measurement harness (see metal_measurement_lock_contract.rs long-running exemptions)."
+reason = "`lattice serve` subcommand module of the long-running product CLI process; process-lifetime, not a finite measurement harness."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/serve_cpu_panic_tests.rs"
@@ -212,7 +212,7 @@ reason = "Test-only CPU generation panic, HTTP/SSE and admission correctness con
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/doctor.rs"
-reason = "`lattice doctor` subcommand module of the long-running product CLI process; process-lifetime, not a finite measurement harness (see metal_measurement_lock_contract.rs long-running exemptions)."
+reason = "`lattice doctor` subcommand module of the long-running product CLI process; process-lifetime, not a finite measurement harness."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/list.rs"
@@ -228,7 +228,7 @@ reason = "`lattice forecast` product subcommand: reads series as JSON lines, wri
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/prune_score.rs"
-reason = "`lattice prune-score` subcommand module of the long-running product CLI process; process-lifetime, not a finite measurement harness (see metal_measurement_lock_contract.rs long-running exemptions)."
+reason = "`lattice prune-score` subcommand module of the long-running product CLI process; process-lifetime, not a finite measurement harness."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/router.rs"
@@ -244,7 +244,7 @@ reason = "`lattice score` product subcommand: scores fixed choices after each pr
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice_serve/main.rs"
-reason = "Long-running server process; process-lifetime, not a finite measurement harness (see metal_measurement_lock_contract.rs long-running exemptions)."
+reason = "Long-running server process; process-lifetime, not a finite measurement harness."
 
 [[non_measurement_surface]]
 path = "crates/inference/src/bin/dump_quarot_q4_golden.rs"

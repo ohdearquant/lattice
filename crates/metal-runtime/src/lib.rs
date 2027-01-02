@@ -57,6 +57,8 @@ mod testing;
 pub mod u8_blocks;
 
 #[cfg(feature = "metal-gpu")]
+pub use context::command_queue;
+#[cfg(feature = "metal-gpu")]
 pub use gemm::GemmGroup;
 #[cfg(feature = "metal-gpu")]
 #[doc(hidden)]

@@ -427,7 +427,8 @@ impl MetalQwen35Engine {
             "Metal GPU initialized for forward pass"
         );
 
-        let queue = device.new_command_queue();
+        let queue =
+            lattice_metal_runtime::command_queue(&device).map_err(|error| error.to_string())?;
 
         let quant_format = QuantFormat::resolve(cfg);
         lattice_inference_core::info!(

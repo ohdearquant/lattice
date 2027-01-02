@@ -210,7 +210,7 @@ fn compare(
         products.push(("expert", group));
     }
     let grouped: Vec<_> = products.iter().map(|_| gpu.buffer(&empty)).collect();
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let command = queue.new_command_buffer();
     let enc = command.new_compute_command_encoder();
     let result = products
@@ -425,7 +425,7 @@ fn invalid_ranges_aliases_and_formats_are_refused() {
     let half = dense(DenseFormat::Bf16);
     let full = dense(DenseFormat::F32);
     let group = GemmGroup::tiled(2, 8).unwrap();
-    let queue = gpu.device.new_command_queue();
+    let queue = crate::command_queue(&gpu.device).unwrap();
     let enc = queue.new_command_buffer().new_compute_command_encoder();
     let accepted = bf16.encode(enc, &full, &io, at(&io, 24), group).is_ok();
     let mut seen = vec![("BF16", "F32 weights", accepted, false)];

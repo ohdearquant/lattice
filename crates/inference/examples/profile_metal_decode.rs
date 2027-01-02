@@ -430,7 +430,7 @@ kernel void decode_attention_flash_reduce_bench(
         eprintln!("No Metal device");
         std::process::exit(1);
     };
-    let queue = device.new_command_queue();
+    let queue = lattice_metal_runtime::command_queue(&device).expect("command queue");
     eprintln!("[bench] device: {}", device.name());
 
     let compile = |src: &str| -> Library {

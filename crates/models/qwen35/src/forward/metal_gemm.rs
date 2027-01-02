@@ -34,7 +34,7 @@ mod gpu {
             "Metal GPU initialized for GEMM acceleration"
         );
 
-        let queue = device.new_command_queue();
+        let queue = lattice_metal_runtime::command_queue(&device).ok()?;
 
         let opts = CompileOptions::new();
         let library = device.new_library_with_source(SHADER_SOURCE, &opts).ok()?;

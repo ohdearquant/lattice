@@ -191,6 +191,10 @@ The work lands as two pull requests in order: the harness preparation of item 4,
    GPU test lock stays in `lattice-inference`. Neither example nor binary is admitted to GPU handoff today and the move
    admits nothing.
 
+   **Since 0.26:** `metal_measurement_lock_contract.rs`, `pipeline_boundary_contract.rs` and `env_var_contract.rs` are gone. The GPU lock is
+   checked while the program runs, where a command queue is built (`lattice_metal_runtime::command_queue`). The
+   measurement inventory and its checker stay.
+
 5. **D8.** `lattice-serve` publishes in its own tier after `lattice-inference`, in the same release whenever
    `serving-support` changed. The name returned 404 on crates.io at 2026-10-24T21:16:11Z beside a 200 control read for
    serde (receipt kept with the probe); D8.3's owner check runs again before the first upload.
