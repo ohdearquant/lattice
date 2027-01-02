@@ -8,9 +8,11 @@ fn test_max_batch_size_constant() {
     assert_eq!(DEFAULT_MAX_BATCH_SIZE, 1000);
 }
 
+/// No token of EmbeddingGemma 2 is longer than 93 bytes, so its 8,192 tokens hold
+/// at most 761,856 bytes. A lower limit refuses texts that the model reads whole.
 #[test]
-fn test_max_text_bytes_constant() {
-    assert_eq!(MAX_TEXT_BYTES, 32768);
+fn the_text_limit_admits_every_text_the_longest_model_reads_whole() {
+    assert!(MAX_TEXT_BYTES >= EmbeddingModel::EmbeddingGemma2.max_input_tokens() * 93);
 }
 
 #[test]
@@ -364,9 +366,8 @@ mod native_tests {
     /// have caught the bug — kept alongside the multibyte case for coverage.
     #[tokio::test]
     async fn test_native_service_ascii_text_too_long_reports_bytes() {
-        let text = "a".repeat(36_556);
-        assert_eq!(text.len(), 36_556);
-        assert_eq!(text.chars().count(), 36_556);
+        let length = MAX_TEXT_BYTES + 3_788;
+        let text = "a".repeat(length);
 
         let service = NativeEmbeddingService::default();
         let texts = vec![text];
@@ -375,34 +376,37 @@ mod native_tests {
             .await
             .expect_err("text over MAX_TEXT_BYTES must be rejected");
         let msg = err.to_string();
-        assert!(msg.contains("36556"), "got: {msg}");
+        assert!(msg.contains(&length.to_string()), "got: {msg}");
         assert!(msg.contains("bytes"), "got: {msg}");
     }
 
-    /// #1010 repro shape 2 (discriminating case): 32,768 chars / 32,846 bytes —
-    /// under char count, this is exactly at the limit and would be ADMITTED;
+    /// #1010 repro shape 2 (discriminating case): as many chars as the limit has
+    /// bytes, and 78 bytes more than the limit. Under char count, this is exactly at
+    /// the limit and would be ADMITTED;
     /// under byte count (the guard's actual behavior), it exceeds the limit
     /// and must be REJECTED. If the guard is ever switched to `chars().count()`,
     /// this test fails.
     #[tokio::test]
     async fn test_native_service_multibyte_text_too_long_uses_byte_count() {
-        // 78 two-byte chars + 32,690 one-byte chars = 32,768 chars / 32,846 bytes.
-        let text = format!("{}{}", "é".repeat(78), "a".repeat(32_690));
-        assert_eq!(text.chars().count(), 32_768);
-        assert_eq!(text.len(), 32_846);
+        let text = over_in_bytes_only();
 
         let service = NativeEmbeddingService::default();
         let texts = vec![text];
         let err = service
             .embed(&texts, EmbeddingModel::BgeSmallEnV15)
             .await
-            .expect_err("32846-byte text must be rejected under byte semantics");
-        let msg = err.to_string();
-        assert!(msg.contains("32846"), "got: {msg}");
+            .expect_err("a text over the limit in bytes must be rejected");
         assert!(
-            !msg.contains("32768 bytes exceeds") && !msg.contains("32768 chars exceeds"),
-            "reported length must be the byte count (32846), not the char count: {msg}"
+            matches!(err, EmbedError::TextTooLong { length, .. } if length == MAX_TEXT_BYTES + 78),
+            "reported length must be the byte count, not the char count: {err}"
         );
+    }
+
+    /// `MAX_TEXT_BYTES` chars, 78 of them two bytes long.
+    fn over_in_bytes_only() -> String {
+        let text = format!("{}{}", "é".repeat(78), "a".repeat(MAX_TEXT_BYTES - 78));
+        assert_eq!(text.chars().count(), MAX_TEXT_BYTES);
+        text
     }
 
     /// Same discriminating shape, through the `CachedEmbeddingService` wrapper —
@@ -412,9 +416,7 @@ mod native_tests {
         use crate::service::CachedEmbeddingService;
         use std::sync::Arc;
 
-        let text = format!("{}{}", "é".repeat(78), "a".repeat(32_690));
-        assert_eq!(text.chars().count(), 32_768);
-        assert_eq!(text.len(), 32_846);
+        let text = over_in_bytes_only();
 
         let service =
             CachedEmbeddingService::with_default_cache(Arc::new(NativeEmbeddingService::default()));
@@ -422,9 +424,11 @@ mod native_tests {
         let err = service
             .embed(&texts, EmbeddingModel::BgeSmallEnV15)
             .await
-            .expect_err("32846-byte text must be rejected under byte semantics");
-        let msg = err.to_string();
-        assert!(msg.contains("32846"), "got: {msg}");
+            .expect_err("a text over the limit in bytes must be rejected");
+        assert!(
+            matches!(err, EmbedError::TextTooLong { length, .. } if length == MAX_TEXT_BYTES + 78),
+            "got: {err}"
+        );
     }
 
     fn isolated_model() -> (tempfile::TempDir, NativeEmbeddingService) {

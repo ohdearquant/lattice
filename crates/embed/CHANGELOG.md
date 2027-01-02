@@ -27,6 +27,7 @@ workspace version; the workspace release notes are in
 
 ### Changed
 
+- A text may have 1,048,576 bytes instead of 32,768. The old limit refused English prose above about 5,930 tokens, and EmbeddingGemma 2 reads 8,192. `MAX_TEXT_BYTES` has the new value. A text within it that is longer than the model reads is cut, and `embed_with_report` says so.
 - **Breaking for stored vectors:** EmbeddingGemma 2 text runs on the CPU through `lattice-encoder-embeddinggemma2`, and its vectors belong to the space `embeddinggemma2-native-text-v2`. Stored vectors of `embeddinggemma2-native-text-v1` have to be computed again. The CPU path takes the published shape of the model only and refuses any other checkpoint (#4203). The mean of the output rows is summed in `f64` and rounded once, on the CPU and on Metal. In `f32` that sum alone moved single components of a long, repetitive text by up to 9.3e-6.
 - **Breaking for stored vectors:** vectors of the BERT-family models belong to `bert-native-output-v3`. Stored vectors of `bert-native-output-v2` have to be computed again.
 - `EmbedError` and `SimdError` now implement the standard error traits directly. Both crates drop `thiserror` while preserving error messages and conversions.

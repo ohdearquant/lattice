@@ -48,12 +48,14 @@ pub const DEFAULT_MAX_BATCH_SIZE: usize = 1000;
 
 /// **Stable**: maximum allowed text length in UTF-8 bytes.
 ///
-/// This limit prevents OOM attacks via extremely large input texts.
-/// 32KB is sufficient for most embedding use cases while preventing abuse.
+/// EmbeddingGemma 2 reads the longest inputs, 8,192 tokens, and no token of it is
+/// longer than 93 bytes, so a text that it reads whole has at most 761,856 bytes.
+/// The limit is the next power of two. A longer text is refused before it is
+/// tokenized.
 ///
 /// Multibyte text can exceed this limit well before its `chars()` count does;
 /// the guard checks `str::len()` (bytes), not character count.
-pub const MAX_TEXT_BYTES: usize = 32768;
+pub const MAX_TEXT_BYTES: usize = 1 << 20;
 
 /// Deprecated alias for [`MAX_TEXT_BYTES`] — the old name implied character
 /// count, but the guard has always counted UTF-8 bytes.

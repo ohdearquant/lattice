@@ -22,11 +22,11 @@ const MINILM_DIR = join(MODELS_DIR, 'all-minilm-l6-v2')
 const BGE_DIR = join(MODELS_DIR, 'bge-small-en-v1.5')
 
 // Input-size guardrails mirror crates/embed/src/service/mod.rs's
-// MAX_TEXT_BYTES (32768, measured as UTF-8 byte length -- see
+// MAX_TEXT_BYTES (1 MiB, measured as UTF-8 byte length -- see
 // src/lib.rs's validate_text) and DEFAULT_MAX_BATCH_SIZE (1000), enforced
 // at the native binding boundary in validate_text/validate_texts BEFORE
 // tokenization or model execution.
-const MAX_TEXT_BYTES = 32768
+const MAX_TEXT_BYTES = 1048576
 const DEFAULT_MAX_BATCH_SIZE = 1000
 
 const minilm = loadModelSync({ modelPath: MINILM_DIR })

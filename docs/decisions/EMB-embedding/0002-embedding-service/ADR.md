@@ -26,6 +26,13 @@ What changed:
 - D8: saved vectors are read back only by a model with the same files and settings. Before, equal revision labels were
   enough.
 
+It was changed again on 2027-01-02. What changed:
+
+- D1 to D7: each now says where it comes from.
+- D2: a text may have 1 MiB instead of 32,768 bytes. The old limit refused texts that EmbeddingGemma 2 reads whole.
+- D6: the decision is a power of two parts. The number 16 is the value today.
+- D8: what the full name of a large model costs at load.
+
 ## Context
 
 An application that searches by meaning embeds many short texts, and many of them more than once: names, questions,
@@ -57,20 +64,34 @@ the texts, or the call returns an error. A wrapper counts the vectors it gets be
 service cannot answer, such as counting tokens, returns `Unsupported` with the name of the service and the method. It
 does not guess.
 
+Comes from: the first design of the service in May 2026 (ADR-014, now part of this record). A batch that comes back
+short without an error gives every later text the vector of another one.
+
 Violated when: a batch comes back short without an error, or a new method without a default breaks a service outside
 this repository.
 
 ### D2: The limits are checked once, on the text of the caller
 
-A batch holds 1 to 1,000 texts, and a text at most 32,768 bytes of UTF-8. The check runs before the cache is asked and
-before an instruction is added, so a caller is not charged for bytes that the service adds.
+A batch holds 1 to 1,000 texts, and a text at most 1,048,576 bytes of UTF-8. The check runs before the cache is asked
+and before an instruction is added, so a caller is not charged for bytes that the service adds.
+
+The limit of a text follows from the longest input a model here reads, the 8,192 tokens of EmbeddingGemma 2. Its longest
+token has 93 bytes, so a text that it reads whole has at most 761,856 bytes, and the limit is the next power of two. Cutting
+the longest text into tokens takes up to half a second on an Apple M6 ([appendix 05](appendix/05-length-of-a-text.md)). The
+limit says nothing about tokens: a text within it can be longer than the model reads, and is then cut and reported.
+
+The number 1,000 is a choice of this record. No measurement stands behind it.
 
 A cache that hands texts on has checked them already. It passes them in a `ValidatedTextBatch`, which only this crate can
 make, and the built-in services do not look again. A service from outside still gets its own `embed_with_role` called,
 and it may check again. Checking twice cost 6.7 microseconds for 64 texts of 4,096 bytes
 ([appendix 02](appendix/02-check-a-text-once.md)).
 
-Violated when: a text within the limit is refused because of the instruction, or a text above it reaches the cache.
+Comes from: the first design for a limit at all, and appendix 02 for checking once. The limit until 0.25 was 32,768
+bytes, a number without a reason. In English prose that is about 5,930 tokens, so a longer text was refused although
+EmbeddingGemma 2 reads 8,192.
+
+Violated when: a text is refused that a supported model reads whole, a text within the limit is refused because of the instruction, or a text above it reaches the cache.
 
 ### D3: One service, one model, one load
 
@@ -84,6 +105,9 @@ holds when the system gives no thread.
 
 A caller that stops waiting does not stop the load. Callers that arrive during a load wait for the one that runs.
 
+Comes from: a fault. Requests with a short time limit gave up during the load, and each of them threw the load away for
+the next one (ADR-015, now part of this record).
+
 Violated when: two loads of one service run at the same time, or a caller that gives up makes the next one start over.
 
 ### D4: The load has a thread of its own, the encoding has not
@@ -95,6 +119,9 @@ not end there awaits `ensure_loaded` first.
 The encoding holds the thread that polls the future until the batch is done. With the feature `parallel`, large matrix
 products also use the threads of Rayon, and the polling thread waits for them. An async program that has other work on
 that thread moves the call to a thread that may block.
+
+Comes from: a fault. Until 0.23 the load used the pool of Tokio, and an application without that runtime panicked at its
+first request ([appendix 03](appendix/03-a-thread-for-the-load.md)).
 
 Violated when: the crate needs a runtime to be entered, or a build without `parallel` encodes on a thread that the
 caller did not give it.
@@ -110,20 +137,27 @@ cache cannot notice a mistake here.
 
 A key is not for keeping. Its form may change in any release, so nobody stores one.
 
+Comes from: the first design of the cache (ADR-017, now part of this record). The role is in the key because the same
+text as a question and as a passage gives two vectors.
+
 Violated when: two requests that give different vectors from the same files have equal keys.
 
-### D6: Sixteen parts, each with its own lock and its own order of use
+### D6: A power of two parts, each with its own lock and its own order of use
 
 A lookup moves an entry to the front, so it writes, and one lock for all would put every lookup in a line. The first
-byte of the key picks one of 16 parts. Each part has a lock from the standard library, an order of use and two counters.
-When a part is full it drops the entry that was not used for the longest time.
+byte of the key picks the part, and with a power of two that is one masking. There are 16 parts by default. Another
+power of two up to 256 needs no change of this record. Each part has a lock from the standard library, an order of use
+and two counters. When a part is full it drops the entry that was not used for the longest time.
 
-The capacity counts vectors and is divided over the parts and rounded up, so a cache can hold up to 15 more than it was
-asked for. The default is 4,000, which is about 6 MB of numbers at 384 dimensions. A capacity of zero turns the cache
+The capacity counts vectors and is divided over the parts and rounded up, so with 16 parts a cache can hold up to 15
+more than it was asked for. The default is 4,000, which is about 6 MB of numbers at 384 dimensions. A capacity of zero turns the cache
 off: requests go straight to the service behind it, and no key is computed.
 
 A lock that was left by a panic is entered as if nothing had happened. Nothing inside it can leave an entry half
 written.
+
+Comes from: a measurement for the kind of lock ([appendix 01](appendix/01-the-lock-of-a-shard.md)). The number 16 is an
+estimate for eight cores and was not compared with others.
 
 Violated when: a lookup in one part waits for another part, or a panic in one thread makes the cache unusable.
 
@@ -140,6 +174,9 @@ The promise covers a vector that is in the cache when the cache looks for it. A 
 moment is computed again. Two requests that miss the same text at the same time both compute it, and joining them is the
 work of the application.
 
+Comes from: the first design of the cache (ADR-017). That the cache asks nobody who the caller is follows from it and is
+written down here so that an application checks before it.
+
 Violated when: a text that was found is computed again, or a request that was answered in part returns in another order.
 
 ### D8: Saved vectors of Qwen3-Embedding are a second cache, and can be turned off
@@ -150,6 +187,10 @@ tokenizer and the settings. A load reads the file of its own space and no other.
 name saves nothing and reads nothing back. A file that fails its check is logged and ignored.
 
 `without_saved_embeddings` turns the reading off. It has to be called before the load starts.
+
+The full name costs one pass over the weights at load. For files of 8.04 GB, the size of Qwen3-Embedding-4B, that took
+3.1 seconds on an Apple M6 with the files in memory, and 51 seconds the first time, when they came from the disk. The
+short name takes 2 milliseconds and saves nothing ([appendix 06](appendix/06-cost-of-the-full-name.md)).
 
 Comes from: a fault in the version before. It compared the revisions of the model and the tokenizer, which are labels
 that somebody wrote or a sample of the file, so changed weights under an old label got the old vectors back.
@@ -195,7 +236,9 @@ Paths are relative to `crates/embed/src`.
 - D2 test `service/tests.rs::cached_wrapper_preserves_external_role_override`
 - D2 test `service/cached/tests.rs::miss_validates_once_and_delegates_only_uncached_texts`
 - D2 test `service/cached/tests.rs::nested_cache_delegate_preserves_single_validation`
+- D2 test `service/tests.rs::the_text_limit_admits_every_text_the_longest_model_reads_whole`
 - D2 appendix 02
+- D2 appendix 05
 - D3 test `service/tests.rs::test_native_service_embed_wrong_model_returns_error`
 - D3 test `service/native/loading.rs::callers_during_a_load_share_it_and_a_later_one_starts_again`
 - D3 test `service/native/loading.rs::a_dropped_waiter_leaves_nothing_behind_and_does_not_stop_the_load`
@@ -216,6 +259,7 @@ Paths are relative to `crates/embed/src`.
 - D8 test `service/native.rs::saved_embeddings_path_needs_a_full_identity_and_names_all_that_decides_a_vector`
 - D8 test `service/native/identity/qwen_tests.rs::ordered_l2_separates_qwen_identities_and_saved_embeddings`
 - D8 test `service/native.rs::saved_embeddings_freeze_after_cancelled_load`
+- D8 appendix 06
 
 ## Open
 
@@ -233,3 +277,5 @@ Paths are relative to `crates/embed/src`.
 | 02  | [02-check-a-text-once.md](appendix/02-check-a-text-once.md)         | evidence | What a second check of the same texts cost              |
 | 03  | [03-a-thread-for-the-load.md](appendix/03-a-thread-for-the-load.md) | evidence | The load without Tokio                                  |
 | 04  | [04-lock-timings.csv](appendix/04-lock-timings.csv)                 | evidence | Every timing behind appendix 01                         |
+| 05  | [05-length-of-a-text.md](appendix/05-length-of-a-text.md)           | evidence | Time and memory of the tokenizers up to 1 MiB           |
+| 06  | [06-cost-of-the-full-name.md](appendix/06-cost-of-the-full-name.md) | evidence | Reading every byte of the weights at load               |

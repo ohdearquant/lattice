@@ -176,10 +176,10 @@ Sharded LRU cache for computed embeddings. Keys are SHA-256 hashes of the input 
 
 **Source**: `foundation/embed/src/service/mod.rs`
 
-| Constant                 | Value   | Source              | Why                                                                                                                                                                                                   |
-| ------------------------ | ------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DEFAULT_MAX_BATCH_SIZE` | `1000`  | `service/mod.rs:25` | Prevents OOM from unbounded batch requests. 1000 × 512 tokens × 384 dims ≈ 750 MB peak memory — acceptable on modern hardware                                                                         |
-| `MAX_TEXT_BYTES`         | `32768` | `service/mod.rs:31` | UTF-8 byte length (`str::len()`), ~8K tokens at 4 bytes/token. Inputs beyond this are rejected (return `EmbedError`). Covers EmbeddingGemma 2's 8192-token limit with margin for instruction prefixes |
+| Constant                 | Value     | Source              | Why                                                                                                                                                                                 |
+| ------------------------ | --------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DEFAULT_MAX_BATCH_SIZE` | `1000`    | `service/mod.rs:25` | Prevents OOM from unbounded batch requests. 1000 × 512 tokens × 384 dims ≈ 750 MB peak memory — acceptable on modern hardware                                                       |
+| `MAX_TEXT_BYTES`         | `1048576` | `service/mod.rs:57` | UTF-8 byte length (`str::len()`). EmbeddingGemma 2 reads 8,192 tokens of at most 93 bytes each, so every text it reads whole fits. Longer inputs are rejected (return `EmbedError`) |
 
 Both are enforced in `NativeEmbeddingService::embed()` and `CachedEmbeddingService::embed()`.
 

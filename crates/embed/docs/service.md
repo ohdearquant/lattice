@@ -171,15 +171,15 @@ matches its configured model. When the wrapper delegates, an opaque internal cap
 caller bounds were already checked; the native service skips only that identical scan and retains
 its configured-model check and prepared-text memory backstop.
 
-| Rule                                                                                                        | Failure                    |
-| ----------------------------------------------------------------------------------------------------------- | -------------------------- |
-| Batch must contain at least one text                                                                        | `EmbedError::InvalidInput` |
-| Batch may contain at most `DEFAULT_MAX_BATCH_SIZE` (1,000) texts                                            | `EmbedError::InvalidInput` |
-| Each text must be at most `MAX_TEXT_BYTES` (32,768) according to the implementation's `String::len()` check | `EmbedError::TextTooLong`  |
-| Native request model must equal that service's configured model                                             | `EmbedError::InvalidInput` |
+| Rule                                                                                                           | Failure                    |
+| -------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Batch must contain at least one text                                                                           | `EmbedError::InvalidInput` |
+| Batch may contain at most `DEFAULT_MAX_BATCH_SIZE` (1,000) texts                                               | `EmbedError::InvalidInput` |
+| Each text must be at most `MAX_TEXT_BYTES` (1,048,576) according to the implementation's `String::len()` check | `EmbedError::TextTooLong`  |
+| Native request model must equal that service's configured model                                                | `EmbedError::InvalidInput` |
 
 `String::len()` measures UTF-8 bytes, so the present implementation can reject fewer than
-32,768 non-ASCII characters. Role-specific calls validate caller text before adding an instruction.
+1,048,576 non-ASCII characters. Role-specific calls validate caller text before adding an instruction.
 The prepared-text backstop admits the caller allowance plus the model's longest instruction, so
 service-added prefix bytes do not reduce the published caller limit. A caller that needs a
 character-based product limit should enforce that separately before calling the service.
