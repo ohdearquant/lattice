@@ -104,15 +104,21 @@ result is wrong by half and more ([appendix 03](appendix/03-the-mean-of-a-row.md
 What counts is the result: for rows of equal and of nearly equal numbers it agrees with the same calculation in 64 bits,
 also where the mean is a number that 32 bits cannot hold. Each kernel may take its own way.
 
+The calculation in 64 bits takes the mean of the row, the mean of the squared distances from it, adds the small constant
+of the layer, and divides each distance by the root. Then it multiplies by the scale of the layer and adds its offset. A
+row of equal numbers gives exactly the offset. In every other row a result may be off by 0.00001 plus 0.0001 of its
+value, as long as 32 bits can hold the spread of the row. If they cannot, the spread counts as infinite and the result is
+the offset.
+
 Today the sum is kept in 64 bits. What is lost when the mean is rounded to 32 bits is kept as well, and taken out of the
 spread and of each number. All forms in `lattice-compute` do this: plain, NEON and AVX2, alone and together with the
-addition before it. `lattice-encoder` has another way: it adds up in 32 bits, adds up what is left over in a second
-pass, and takes that out.
+addition before it, and their tests hold the limit. `lattice-encoder-e5-small` has another way: it adds up in 32 bits,
+adds up what is left over in a second pass, and takes that out.
 
-Comes from: a measurement (appendix 03).
+Comes from: a measurement (appendix 03). The limit is a choice of this record.
 
-Violated when: a row of equal numbers gives something other than the offset of the layer, or a row of nearly equal
-numbers is further from the calculation in 64 bits than its test allows.
+Violated when: a row of equal numbers gives something other than the offset of the layer, or a result in another row is
+off by more than 0.00001 plus 0.0001 of its value.
 
 ### D4: Two tables that have to be equal come from one function, or a test compares them
 
@@ -222,7 +228,8 @@ Paths are relative to `crates/compute/src`, if nothing else is said.
   `::fast_tanh_simd_matches_scalar_and_f64` and `::gelu_matches_f64_tanh_form_over_minus8_to_8`
 - D2 constant `COS_SIM_MIN_F32` in `crates/embed/tests/embed_parity_vs_hf.rs`, and appendix 02
 - D3 tests `forward/cpu/norm.rs::public_constant_rows_preserve_positive_beta`,
-  `::rounded_mean_simd_plain_matches_analytic` and `::rounded_mean_overflow_keeps_infinite_variance`
+  `::rounded_mean_simd_plain_matches_analytic`, `::rounded_mean_issue_rows_preserve_equivalence`,
+  `::rounded_mean_ordinary_rows_preserve_equivalence` and `::rounded_mean_overflow_keeps_infinite_variance`
 - D4 test `crates/models/ernie45/src/model/ernie45.rs::mrope_table_equals_1d_rope_when_rows_agree`
 - D5 the shared code in `attention/softmax_row.rs`
 - D5 tests `forward/cpu/softmax/tests.rs::scalar_nan_lane_zeros_whole_row`, `::neon_nan_in_tail_zeros_whole_row`,
@@ -246,7 +253,9 @@ Paths are relative to `crates/compute/src`, if nothing else is said.
 
 - D2: models compute the gate of attention exactly and one number at a time. A fast and exact enough form is missing,
   and the coarse one should go. Issue 4160.
-- D4: the block form of reading a prompt with Gemma 4 builds its tables without the shared function. Issue 4162.
+- D3: no test compares the layer norm of `lattice-encoder-e5-small` alone with the calculation in 64 bits. Issue 4280.
+- D4: the block form of reading a prompt with Gemma 4 builds its tables without the shared function, and no test compares
+  them with the tables of the other form. Issue 4162.
 - D4: the shared function costs a quarter to a third more for a small table. Issue 2523.
 - D5: whether a call should report that a row became zeros because of a bad number. Issue 4169.
 - D6: the product with the older 8-bit form of weights turns a NaN into a finite number. Issue 4156.
