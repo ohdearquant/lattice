@@ -189,8 +189,9 @@ forwards to this crate's.
 
 A facade over the model crates and the crates below them. Stability tier: Experimental. The code
 lives in the crates that own it, and most paths here are re-exports kept so that code written before
-the split still compiles. They will be removed at 1.0, so new code should import from the owning
-crate. [crate-split.md](crate-split.md) says where each module went.
+the split still compiles. They will be removed at 1.0, or earlier together with the code behind
+them, so new code should import from the owning crate. [crate-split.md](crate-split.md) says where
+each module went.
 
 ### Model crates
 

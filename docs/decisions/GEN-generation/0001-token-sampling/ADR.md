@@ -205,8 +205,7 @@ Violated when: a request without these switches chooses from a row the GPU has c
   belongs in the release notes. D8, D9 and D11 change only time and memory, and each can be taken out alone.
 - On rows where most words are likely, the sampler keeps a list of the whole vocabulary, 8 bytes per word,
   about 2 MB per thread for Qwen3.5.
-- The callers are the CPU and Metal decoders of Qwen3.5, Gemma 4, Inkling 2 and the batch worker in
-  `lattice-compute`.
+- The callers include the CPU and Metal decoders of Qwen3.5, Gemma 4 and Inkling 2.
 
 ## Evidence
 
@@ -257,8 +256,6 @@ Violated when: a request without these switches chooses from a row the GPU has c
   `lattice-model-qwen35`.
 - D8: for scores that lie close together, today's sampler was never timed against a complete sort on one
   machine. `lattice-arch`.
-- D10: a request to the batch worker has no field for a seed, so its text cannot be repeated.
-  `lattice-compute`.
 - D12: the extra switch for `top_p` below 1 may not be needed, because D2 applies top-p to what top-k left on
   the CPU as well. No test compares the two. `lattice-model-qwen35`.
 - D12: the measurement behind A1 is from an M2 Max and its raw log is not in the repository. It has not been

@@ -1,6 +1,6 @@
 # ADR-048: Continuous Batching with Disaggregated Prefill/Decode
 
-**Status**: Accepted (Phase 2 GPU-worker ownership superseded by ADR-063)
+**Status**: Retired in 0.26. The server does not use this scheduler. The design below records the earlier plan.
 **Date**: 2026-05-19
 **Crate**: `lattice-inference`
 **Depends on**: ADR-004 (KV Cache), ADR-008 (LoRA Injection), ADR-047 (Paged KV Cache)

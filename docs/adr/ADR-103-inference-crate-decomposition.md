@@ -940,7 +940,9 @@ exist. Each is its own change. Changed:
    `wgpu-gpu` feature with optional `wgpu`, `pollster` and `tracing`; `lattice-inference`'s `wgpu-gpu` forwards to
    it.
 5. **D1.** Every moved public path stays in `lattice-inference` as a re-export under its old feature gate, marked in
-   its module documentation as removed at 1.0; the removal list is tracked in one issue.
+   its module documentation as removed at 1.0; the removal list is tracked in one issue. Changed in 0.26: when
+   the code behind a path is removed from the workspace, the path goes with it in that breaking release, and the
+   changelog names it. The first is `batch`.
 6. **D6.1.** Tests move with their code. Tests that ran only under a facade feature no CI step selects (the 44
    backward tests under `train-backward`) now run in the workspace test run as members of a crate with no gate on
    them. Shader validation tests move with the shaders. A compile-only test per move pins each facade path to its

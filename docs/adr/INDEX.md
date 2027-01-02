@@ -28,7 +28,7 @@ successor below and in its old file.
 | [045](ADR-045-quarot-lora-composition.md)      | QuaRot + LoRA Composition                                                                       |
 | [046](ADR-046-structured-output.md)            | Structured Output (JSON Schema Constrained Decoding)                                            |
 | [047](ADR-047-paged-kv-cache.md)               | Paged KV Cache                                                                                  |
-| [048](ADR-048-continuous-batching.md)          | Continuous Batching with Disaggregated Prefill/Decode                                           |
+| [048](ADR-048-continuous-batching.md)          | Continuous Batching with Disaggregated Prefill/Decode (retired in 0.26)                         |
 | [049](ADR-049-vision-encoder.md)               | Vision Encoder                                                                                  |
 | [050](ADR-050-rejection-sampling.md)           | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                |
 | [051](ADR-051-quarot-mtp-rotation.md)          | Moved to [GEN0002](../decisions/GEN-generation/0002-speculative-decoding/ADR.md)                |

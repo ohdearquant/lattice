@@ -4,7 +4,7 @@ The workspace split inference functionality into smaller crates. The first split
 
 ## Summary
 
-- Old facade paths are kept through compatibility re-exports until 1.0. The one area removed on purpose is serving, described below. These paths are experimental and are not a stable API. New code should import from the owning crate.
+- Old facade paths are kept through compatibility re-exports until 1.0, or until the code behind a path is removed: that happens in a breaking release, and the changelog names the path. `batch` went this way in 0.26. Serving moved to another crate without re-exports, as described below. These paths are experimental and are not a stable API. New code should import from the owning crate.
 - `lattice-embed` depends on `lattice-inference-core`; its `lattice-inference` dependency is for development tests. Embedding applications can depend on `lattice-embed`.
 - HTTP serving and the `lattice` and `lattice_serve` binaries belong to `lattice-serve`. They are not re-exported by `lattice-inference`.
 - The `serve` feature of `lattice-inference`, on by default in 0.14.0, no longer exists. A manifest that enables it fails to resolve; depend on `lattice-serve` instead.
@@ -33,7 +33,7 @@ The paths in the first column are facade paths that remain re-exported by `latti
 | `quant::q4_manifest`, `quant::quarot::*`                                                      | `lattice-quant`                 | 0.15.0        |
 | `model::{qwen_config, qwen35_config, gemma4_config, embeddinggemma2_config, bitnet_config}`   | `lattice-arch`                  | 0.15.0        |
 | `generation::{GenerateConfig, GenerateOutput}`, `sampling`, `stop_reason`                     | `lattice-arch`                  | 0.15.0        |
-| `attention` shared APIs, `kv_cache::*`, `batch::*`, `pool::*`                                 | `lattice-compute`               | 0.15.0        |
+| `attention` shared APIs, `kv_cache::*`, `pool::*`                                             | `lattice-compute`               | 0.15.0        |
 | `model::qwen::QwenModel`                                                                      | `lattice-model-qwen3-embedding` | 0.15.0        |
 | `model::qwen35::Qwen35Model`                                                                  | `lattice-model-qwen35`          | 0.15.0        |
 | `model::bert::BertModel`, `model::cross_encoder::CrossEncoderModel`                           | `lattice-model-bert`            | 0.15.0        |
@@ -64,4 +64,4 @@ Configuration modules are in `lattice-arch`. There is no `lattice-model-config` 
 - `crates/inference/tests/facade_api_parity.rs` imports selected items through facade and owning-crate paths and compares their identities.
 - `scripts/public-api-listing.py` reads rustdoc JSON and emits a public item listing, resolving re-exports across workspace crates.
 
-`lattice-inference` is experimental. Its compatibility re-exports are removed at 1.0 and are not a stable API.
+`lattice-inference` is experimental. Its compatibility re-exports are not a stable API. They are removed at 1.0, or earlier together with the code behind them.

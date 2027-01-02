@@ -12,6 +12,8 @@
 //! and the `lattice-model-*` crates, among others. Most module paths this crate still exposes
 //! are re-exports kept so that code written against the pre-split `lattice-inference` keeps
 //! compiling. They are not a stable API, and these low-level re-exports will be removed at 1.0.
+//! A path goes earlier, in a breaking release, when the code behind it is removed; the changelog
+//! names it.
 //! New code should import from the owning crate. Each compatibility module says so in its own
 //! documentation, and the removal list is tracked in
 //! <https://github.com/ohdearquant/lattice/issues/2333>.
@@ -62,9 +64,6 @@ pub mod vision;
 pub mod weights;
 
 // Standalone modules
-/// Continuous batching and scheduler support for multi-sequence inference. See [`kv_cache`]
-/// and [`model`].
-pub mod batch;
 #[cfg(test)]
 mod bounded_config;
 #[cfg(test)]

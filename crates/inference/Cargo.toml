@@ -595,7 +595,3 @@ required-features = ["qwen35"]
 name = "quality_dump"
 path = "src/bin/quality_dump.rs"
 required-features = ["qwen35"]
-
-[[bench]]
-name = "batch_worker_fifo"
-harness = false
