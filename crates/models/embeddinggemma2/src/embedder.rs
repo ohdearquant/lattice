@@ -2,9 +2,9 @@
 
 use crate::metal::MetalEmbeddingGemma2State;
 use crate::model::EmbeddingGemma2Model;
+use crate::turns::Turns;
 use lattice_arch::family::Backend;
 use lattice_inference_core::{InferenceError, warn};
-use std::sync::{Mutex, PoisonError};
 
 /// A loaded model together with the processor that runs its text layers.
 ///
@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 /// This API is unstable and can change in a minor version.
 pub struct EmbeddingGemma2Embedder {
     model: EmbeddingGemma2Model,
-    metal: Option<Box<Mutex<MetalEmbeddingGemma2State>>>,
+    metal: Option<Box<Turns<MetalEmbeddingGemma2State>>>,
 }
 
 impl EmbeddingGemma2Embedder {
@@ -39,7 +39,8 @@ impl EmbeddingGemma2Embedder {
     }
 
     /// One embedding per token sequence at `width` leading dimensions, and the backend that
-    /// computed all of them. A batch that fails on the GPU is logged and runs again on the CPU.
+    /// computed all of them. Calls from several threads use the GPU in the order in which they
+    /// came. A batch that fails on the GPU is logged and runs again on the CPU.
     ///
     /// # Errors
     ///
@@ -50,8 +51,7 @@ impl EmbeddingGemma2Embedder {
         width: usize,
     ) -> Result<(Vec<Vec<f32>>, Backend), InferenceError> {
         if let Some(metal) = &self.metal {
-            let mut state = metal.lock().unwrap_or_else(PoisonError::into_inner);
-            match self.model.encode_ids_batch_metal(&mut state, batch, width) {
+            match metal.run(|state| self.model.encode_ids_batch_metal(state, batch, width)) {
                 Ok(embeddings) => return Ok((embeddings, Backend::Metal)),
                 Err(e) => warn!("EmbeddingGemma 2 Metal batch failed, running it on the CPU: {e}"),
             }
@@ -79,9 +79,9 @@ impl EmbeddingGemma2Embedder {
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn metal_state(model: &EmbeddingGemma2Model) -> Option<Box<Mutex<MetalEmbeddingGemma2State>>> {
+fn metal_state(model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingGemma2State>>> {
     match MetalEmbeddingGemma2State::new(model) {
-        Ok(state) => Some(Box::new(Mutex::new(state))),
+        Ok(state) => Some(Box::new(Turns::from(state))),
         Err(e) => {
             warn!("EmbeddingGemma 2 Metal state unavailable, using the CPU: {e}");
             None
@@ -90,6 +90,6 @@ fn metal_state(model: &EmbeddingGemma2Model) -> Option<Box<Mutex<MetalEmbeddingG
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
-fn metal_state(_model: &EmbeddingGemma2Model) -> Option<Box<Mutex<MetalEmbeddingGemma2State>>> {
+fn metal_state(_model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingGemma2State>>> {
     None
 }

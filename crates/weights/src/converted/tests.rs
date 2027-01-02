@@ -283,6 +283,22 @@ fn a_tensor_that_is_not_packed_keeps_its_bytes_at_a_page() {
 }
 
 #[test]
+fn a_finished_conversion_is_unlocked_while_a_copy_of_its_lock_is_open() {
+    let (root, outputs) = small();
+    let (layout, out) = (layout(&outputs), root.path().join("out"));
+    convert(&layout, root.path(), &out).unwrap();
+    for open in [Destination::open, Destination::published] {
+        let first = open(&out, &layout).unwrap();
+        // What a child process has between its fork and its exec.
+        let copy = first.lock.try_clone().unwrap();
+        assert!(Destination::open(&out, &layout).is_err());
+        drop(first);
+        Destination::open(&out, &layout).unwrap();
+        drop(copy);
+    }
+}
+
+#[test]
 fn a_wrong_layout_is_refused_before_anything_is_written() {
     let (root, good) = small();
     let out = root.path().join("out");
