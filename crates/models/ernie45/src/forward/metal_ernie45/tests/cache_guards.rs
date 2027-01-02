@@ -543,3 +543,78 @@ fn metal_ernie45_guard_finite_positions() {
     );
     eprintln!("[METAL_ERNIE45_GUARD_FINITE_POSITIONS] executed=true admission_refusal=true");
 }
+
+#[test]
+fn metal_ernie45_logits_grow_only_for_multi_token_id_prefill() {
+    let _gpu_guard = gpu_test_lock();
+    if metal::Device::system_default().is_none() {
+        assert!(!super::enforce(), "Metal device required under enforcement");
+        eprintln!("SKIP metal_ernie45 logits capacity: Metal device missing");
+        return;
+    }
+    let (cfg, mut weights) = fixture();
+    // Preserve the embedding signs through the residuals to distinguish the two rows.
+    let h = cfg.hidden_size;
+    weights.embed_tokens[..h].fill(-0.25);
+    weights.layers[0].o_proj.fill(0.0);
+    weights.layers[0].down_proj.fill(0.0);
+    let mut state = MetalErnie45State::new(&cfg, &weights, STATE_CAPACITY).unwrap();
+    let mut cache = state.new_kv_cache(STATE_CAPACITY).unwrap();
+    let bytes = (VOCAB * size_of::<f32>()) as u64;
+    assert_eq!(state.logits_bytes(), bytes);
+
+    let mut row = [f32::NAN; VOCAB];
+    state
+        .kv_prefill(
+            &weights.embed_tokens[..2 * h],
+            &[[0; 3], [1; 3]],
+            &mut cache,
+            &mut row,
+        )
+        .unwrap();
+    assert!(row.iter().all(|&x| x > 0.0));
+    state
+        .kv_decode_step(&weights.embed_tokens[..h], [2; 3], &mut cache, &mut row)
+        .unwrap();
+    assert!(row.iter().all(|&x| x < 0.0));
+    let before = snapshot(&cache);
+    state.prefill(&[0], &mut row).unwrap();
+
+    let mut all = [SENTINEL; STATE_CAPACITY * VOCAB];
+    assert_invalid(
+        state.prefill(&[0, 1], &mut all[..2 * VOCAB - 1]),
+        "logits must have the exact [seq_len,vocab_size] shape",
+        "short logits slice",
+    );
+    assert_invalid(
+        state.prefill(&[0, VOCAB as u32], &mut all[..2 * VOCAB]),
+        "token ID is outside the vocabulary",
+        "invalid multi-token input",
+    );
+    assert!(all.iter().all(|v| v.to_bits() == SENTINEL.to_bits()));
+    assert_eq!(state.logits_bytes(), bytes);
+    state.prefill(&[0, 1], &mut all[..2 * VOCAB]).unwrap();
+    assert!(all[..VOCAB].iter().all(|&x| x < 0.0));
+    assert!(all[VOCAB..2 * VOCAB].iter().all(|&x| x > 0.0));
+    assert_eq!(state.logits_bytes(), STATE_CAPACITY as u64 * bytes);
+    state.prefill(&[1, 0, 1, 0], &mut all).unwrap();
+    for (i, values) in all.chunks_exact(VOCAB).enumerate() {
+        assert!(values.iter().all(|&x| if i.is_multiple_of(2) {
+            x > 0.0
+        } else {
+            x < 0.0
+        }));
+    }
+    assert_eq!(snapshot(&cache), before);
+    state
+        .kv_decode_step(
+            &weights.embed_tokens[h..2 * h],
+            [3; 3],
+            &mut cache,
+            &mut row,
+        )
+        .unwrap();
+    assert_eq!(cache.len(), STATE_CAPACITY);
+    assert!(row.iter().all(|&x| x > 0.0));
+    assert_eq!(state.logits_bytes(), STATE_CAPACITY as u64 * bytes);
+}
