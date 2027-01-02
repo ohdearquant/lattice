@@ -133,6 +133,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-grammar` or `cra
 - [ADR-046: XGrammar Structured Output Engine](../../docs/adr/ADR-046-structured-output.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-ALIGNMENT-AUDIT: ADR Set Classification as of 2026-06-30](../../docs/adr/ADR-ALIGNMENT-AUDIT.md)
+- [KRN0004: Accuracy and bad numbers in the kernels](../../docs/decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md)
 
 <!-- generated:adrs:end -->
 

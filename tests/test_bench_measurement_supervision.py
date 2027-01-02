@@ -30,6 +30,11 @@ SPECIAL_ENTRYPOINTS = {
     "scripts/perf_governor.py",
 }
 INTERNAL_OR_TEST = {
+    # Private stdin protocol. Only bench_embedding_cpu.py admits timed work.
+    "scripts/embedding_cpu/graph.py",
+    "scripts/embedding_cpu/openvino_cpu.py",
+    "scripts/embedding_cpu/ort.py",
+    "scripts/embedding_cpu/torch_cpu.py",
     "scripts/ensure-noindex-marker-selftest.sh",
     "scripts/lib/bench-compare-impl.sh",
     # These typed helpers require the frozen plan and private owner service.
@@ -129,6 +134,12 @@ EXPLICIT_SCRIPT_EXCLUSIONS = frozenset(
         "scripts/bench_evidence/pr882/report_ctx512.json",
         "scripts/bench_expected_cells.toml",
         "scripts/cross-encoder-checkpoint.json",
+        # Build inputs of the CPU comparison, outside Cargo's declared targets.
+        "scripts/embedding_cpu/common.rs",
+        "scripts/embedding_cpu/embed.rs",
+        "scripts/embedding_cpu/encoder.rs",
+        "scripts/embedding_cpu/llama.cpp",
+        "scripts/embedding_cpu/requirements.txt",
         "scripts/fixtures/quality_compare/candidate.json",
         "scripts/fixtures/quality_compare/reference.json",
         "scripts/lib/bench-host-id.py",
@@ -1106,6 +1117,36 @@ class InventoryContract(unittest.TestCase):
                     self.assertIn("GPU handoff measurement launch", evidence[path])
                 self.assertEqual(entries[path]["role"], "measurement")
                 self.assertEqual(entries[path]["supervision"], supervision)
+
+    def test_embedding_cpu_compares_whole_calls(self):
+        """Only the synthetic workers run here. No model, timer or dependency is needed."""
+        import subprocess
+
+        run = subprocess.run(
+            [sys.executable, "-IB", str(REPO / "scripts/bench_embedding_cpu.py"), "--self-test"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Synthetic sweep", run.stdout)
+
+    def test_embedding_cpu_llama_packing(self):
+        source = (REPO / "scripts/embedding_cpu/llama.cpp").read_text()
+
+        def respects_cap(text):
+            return all(fragment in text for fragment in (
+                "end - start < limit && end - start < llama_n_seq_max(ctx)",
+                "total + ids[end].size() <= cap",
+                'pack == "-serial" ? 1 : pack == "-four" ? 4 : llama_n_seq_max(ctx.get())',
+                "prepare(ctx.get(), ids, cap, limit)",
+                "prepare(ctx.get(), parsed, cap, limit)",
+            ))
+
+        self.assertTrue(respects_cap(source))
+        self.assertFalse(respects_cap(source.replace("end - start < limit && ", "")))
+        self.assertFalse(respects_cap(source.replace("parsed, cap, limit", "parsed, cap, 64")))
 
     def test_decode_worker_source_contract(self):
         """Static checks see launch grammar, worker ordering, and the MLX import boundary."""

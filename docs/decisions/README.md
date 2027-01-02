@@ -29,3 +29,4 @@ successor.
 | ------------------------------- | ----------------------------------------------- |
 | [GEN](GEN-generation/README.md) | Choosing the next token and ending a generation |
 | [EMB](EMB-embedding/README.md)  | Turning a text into a vector                    |
+| [KRN](KRN-kernels/README.md)    | The innermost loops on the processor            |

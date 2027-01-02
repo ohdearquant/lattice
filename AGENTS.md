@@ -27,8 +27,9 @@ Pure Rust inference engine. MIT OR Apache-2.0. github.com/ohdearquant/lattice
 
 ## Common Rules
 
-- Do not add CUDA support. Lattice targets CPU (AVX2/NEON) + Metal (Apple
-  Silicon) + WGPU fallback.
+- Do not add CUDA support to inference. It targets CPU (AVX2/NEON) + Metal
+  (Apple Silicon) + WGPU fallback. Pretraining may have an optional CUDA
+  backend in `lattice-tune`, off by default (ADR-115).
 - Do not add external ML runtime dependencies (ONNX, PyTorch, TensorFlow).
 - Do not add `unsafe` blocks outside of SIMD intrinsics and raw pointer
   arithmetic in hot paths. The only additional exception for new blocks is

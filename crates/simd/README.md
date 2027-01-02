@@ -98,7 +98,7 @@ Other tracked files (the README excluded):
 
 | Extension | Files | Size     |
 | --------- | ----- | -------- |
-| `.md`     | 1     | 27.5 KiB |
+| `.md`     | 1     | 27.6 KiB |
 | `.toml`   | 1     | 551 B    |
 
 <!-- generated:stats:end -->
@@ -132,7 +132,10 @@ The manifest declares no features.
 
 ### Architecture decisions
 
-No ADR under `docs/adr/` or `docs/decisions/` names `lattice-simd` or `crates/simd/`.
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-simd` or `crates/simd/`:
+
+- [KRN0001: Which kernel runs on which processor](../../docs/decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)
+- [KRN0002: Comparing vectors, also compressed ones](../../docs/decisions/KRN-kernels/0002-comparing-vectors/ADR.md)
 
 <!-- generated:adrs:end -->
 
