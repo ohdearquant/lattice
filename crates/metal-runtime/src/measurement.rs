@@ -46,11 +46,9 @@ const HANDOFF_ENV: [&str; 3] = [
 #[cfg(feature = "metal-gpu")]
 mod device_memory;
 #[cfg(feature = "metal-gpu")]
-mod gpu_timing;
+pub use crate::gpu_timing::completed_command_buffer_gpu_ms;
 #[cfg(feature = "metal-gpu")]
 pub use device_memory::device_allocated_bytes;
-#[cfg(feature = "metal-gpu")]
-pub use gpu_timing::completed_command_buffer_gpu_ms;
 
 #[cfg(test)]
 mod lock_file_refresh_tests;

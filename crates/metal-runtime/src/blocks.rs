@@ -244,5 +244,5 @@ impl<F: BlockFormat> GemmBlocks<F> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

@@ -1,6 +1,6 @@
 //! Shared Metal buffers, command encoding, pipeline construction and shader sources.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 #![warn(missing_docs)]
 
 #[cfg(feature = "metal-gpu")]
@@ -29,13 +29,16 @@ pub mod experts;
 #[cfg(feature = "metal-gpu")]
 mod gemm;
 #[cfg(feature = "metal-gpu")]
+mod gpu_timing;
+#[cfg(feature = "metal-gpu")]
 pub mod half;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
 /// This module is hidden from generated documentation and is not a supported
 /// production API. It is exported because Cargo builds integration tests, benches,
 /// examples, and binaries as separate crates, here and in the crates above this one.
-#[cfg(feature = "measurement")]
+/// It needs a lock file under `/tmp`, so it exists on macOS alone.
+#[cfg(all(target_os = "macos", feature = "measurement"))]
 #[doc(hidden)]
 pub mod measurement;
 #[cfg(feature = "metal-gpu")]
@@ -48,13 +51,16 @@ pub mod norm;
 pub mod packed;
 #[cfg(feature = "metal-gpu")]
 pub mod q4;
-#[cfg(all(test, feature = "metal-gpu"))]
+#[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
 mod testing;
 #[cfg(feature = "metal-gpu")]
 pub mod u8_blocks;
 
 #[cfg(feature = "metal-gpu")]
 pub use gemm::GemmGroup;
+#[cfg(feature = "metal-gpu")]
+#[doc(hidden)]
+pub use gpu_timing::completed_command_buffer_gpu_ms;
 
 /// Threads per group for elementwise dispatch.
 #[cfg(feature = "metal-gpu")]
@@ -606,6 +612,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_last_metal_reference_keeps_the_mapping() {
         let _lock = crate::measurement::gpu_test_lock();
@@ -671,6 +678,7 @@ mod tests {
 
     /// A nil answer from Metal comes back as an error, never as a buffer. An empty region
     /// is a request Metal answers with nil.
+    #[cfg(target_os = "macos")]
     #[test]
     fn wrap_no_copy_turns_a_nil_answer_into_an_error() {
         let _lock = crate::measurement::gpu_test_lock();

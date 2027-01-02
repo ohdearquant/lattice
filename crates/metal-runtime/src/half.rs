@@ -241,5 +241,5 @@ impl HalfGemmQ4 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

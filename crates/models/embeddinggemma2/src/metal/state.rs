@@ -5,6 +5,7 @@ use metal::{
     MTLCommandBufferStatus, MTLGPUFamily, MTLSize,
 };
 
+use super::VisionTimings;
 use super::text::{Input, TextState};
 use crate::model::EmbeddingGemma2Model;
 use crate::words::WordRows;
@@ -14,12 +15,9 @@ use lattice_metal_runtime::{
     element_dispatch, scalar,
 };
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod vision;
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-pub use vision::VisionTimings;
 
 const COMMON_SHADERS: &str = metal_runtime::concat_msl!(
     metal_runtime::msl::RMS_REDUCE,
@@ -143,7 +141,7 @@ impl Context {
                 )));
             }
             Ok(gpu_seconds_or_zero(
-                metal_runtime::measurement::completed_command_buffer_gpu_ms(command),
+                metal_runtime::completed_command_buffer_gpu_ms(command),
             ))
         })
     }
@@ -231,7 +229,7 @@ pub(super) fn write_at(
 }
 
 /// Copies the first `count` elements of a shared buffer after its GPU work has completed.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn read_f32(buffer: &Buffer, count: usize) -> Result<Vec<f32>, InferenceError> {
     check_view_len(buffer, count)?;
     // SAFETY: the length check above proves the buffer holds at least count aligned f32
@@ -579,8 +577,8 @@ impl Pipelines {
 /// model, through its methods whose names end in `_metal`. The text layers read the matrices of the
 /// model in place, so a state adds little to its memory. They return the same bits as on the CPU,
 /// but for a text of 256 to 2,048 tokens on a GPU with matrix units, as [`crate::metal`] says.
-/// The input rows, the mean and the normalization are computed on the host. The caller holds the
-/// machine GPU lock for the whole call when measuring or testing.
+/// Input rows, the mean and normalization are computed on the host. On macOS, hold the machine
+/// GPU lock for the whole call when measuring or testing.
 pub struct MetalEmbeddingGemma2State {
     text: TextState,
     /// Built with the first image.
@@ -718,7 +716,7 @@ impl MetalEmbeddingGemma2State {
         self.text.states(Input::Words(rows))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn row_states(&mut self, rows: &[f32]) -> Result<Vec<f32>, InferenceError> {
         self.text.states(Input::Values(rows))
     }

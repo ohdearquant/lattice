@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod split;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
 
 use split::Split;

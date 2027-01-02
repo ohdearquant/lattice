@@ -17,6 +17,7 @@ workspace version; the workspace release notes are in
 ### Added
 
 - The README says how to turn on the GPU for EmbeddingGemma 2 and Qwen3-Embedding on a Mac (`features = ["metal-gpu"]`) and why the feature is off by default (#4217).
+- With `metal-gpu`, the GPU path of EmbeddingGemma 2 also builds for iOS (`aarch64-apple-ios`). It compiles and was not run on a device yet (#4197).
 
 ### Fixed
 

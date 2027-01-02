@@ -14,12 +14,15 @@
 
 use metal::Buffer;
 
-use super::{Context, Pipelines, allocate, as_f32, elements, invalid, runtime, upload, write_f32};
+use super::{
+    Context, Pipelines, VisionTimings, allocate, as_f32, elements, invalid, runtime, upload,
+    write_f32,
+};
 use crate::vision::{VisionConfig, VisionLayerWeights, VisionStages, VisionWeights};
 use lattice_compute::gemma_ops::vision_axial_rope_inv_freq;
 use lattice_inference_core::InferenceError;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
 
 fn vision_error(message: impl Into<String>) -> InferenceError {
@@ -294,39 +297,6 @@ struct VisionScratch {
     up: Buffer,
 }
 
-/// Per-segment wall time of one tower pass, in microseconds.
-///
-/// The two GPU fields are the sum of their command buffers' `GPUStartTime`/`GPUEndTime` spans,
-/// the two CPU fields are host wall time measured around the host work beside them, and
-/// `tower_us` is the whole pass, handoffs included. Not a stable API: `#[doc(hidden)]` is a convention for the
-/// `dump_embeddinggemma2_vision` example, which reports the segments of a measured run.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct VisionTimings {
-    /// Sum of the attention-block command buffers' GPU spans.
-    pub attention_gpu_us: u64,
-    /// Sum of the MLP command buffers' GPU spans.
-    pub mlp_gpu_us: u64,
-    /// Host time before the attention block: writing the patch rows and their grid positions
-    /// into the shared buffers, on the first layer only.
-    pub cpu_pre_attention_us: u64,
-    /// Host time after the attention block: reading layer 0's q/k stage captures back.
-    pub cpu_post_attention_us: u64,
-    /// Wall time of the whole tower pass, handoffs included.
-    pub tower_us: u64,
-}
-
-impl VisionTimings {
-    /// Folds one image part's pass into an accumulating total.
-    pub(crate) fn add(&mut self, other: &VisionTimings) {
-        self.attention_gpu_us += other.attention_gpu_us;
-        self.mlp_gpu_us += other.mlp_gpu_us;
-        self.cpu_pre_attention_us += other.cpu_pre_attention_us;
-        self.cpu_post_attention_us += other.cpu_post_attention_us;
-        self.tower_us += other.tower_us;
-    }
-}
-
 fn micros(seconds: f64) -> u64 {
     (seconds * 1e6).max(0.0).round().min(u64::MAX as f64) as u64
 }
@@ -341,8 +311,7 @@ fn stage_is_captured(index: usize) -> bool {
 /// Build it once from a loaded model's vision weights with
 /// [`MetalEmbeddingGemma2VisionState::new`] and run it through
 /// `EmbeddingGemma2Model::encode_parts_at_widths_metal`. The patch embed, pooling and bridge stay
-/// on the host in this step; only the tower layers are split. The caller holds the machine GPU
-/// lock for the whole GPU operation.
+/// on the host. On macOS, the caller holds the machine GPU lock for the whole GPU operation.
 ///
 /// The reference stage captures (the layer-0 q/k after the norm and after RoPE, and the stream
 /// after layers 0, 8 and 15) are filled exactly as the CPU tower fills them, so a dump of the

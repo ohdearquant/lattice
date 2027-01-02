@@ -11,8 +11,8 @@ const CPU_SLOTS: usize = 2;
 
 /// A loaded model together with the processor that runs its text layers.
 ///
-/// On macOS with the `metal-gpu` feature the layers prefer the GPU. Where the GPU state does not
-/// build, and in every other build, they run on the CPU.
+/// The `metal-gpu` feature builds the GPU path on macOS and iOS. Without it, or when the
+/// GPU state cannot be built, the layers run on the CPU.
 ///
 /// This API is unstable and can change in a minor version.
 pub struct EmbeddingGemma2Embedder {
@@ -124,8 +124,13 @@ impl EmbeddingGemma2Embedder {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn metal_state(model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingGemma2State>>> {
+    if !cfg!(all(
+        any(target_os = "macos", target_os = "ios"),
+        feature = "metal-gpu"
+    )) {
+        return None;
+    }
     match MetalEmbeddingGemma2State::new(model) {
         Ok(state) => Some(Box::new(Turns::from(state))),
         Err(e) => {
@@ -133,11 +138,6 @@ fn metal_state(model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingG
             None
         }
     }
-}
-
-#[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
-fn metal_state(_model: &EmbeddingGemma2Model) -> Option<Box<Turns<MetalEmbeddingGemma2State>>> {
-    None
 }
 
 // A 2,048-token GPU pass took 122 ms. For a 12-token CPU query alongside it, the

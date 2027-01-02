@@ -1,8 +1,8 @@
 # lattice-metal-runtime
 
-Shared Metal buffer allocation, upload, command encoding and pipeline construction
-for Lattice. The API is available on macOS with the opt-in `metal-gpu` feature.
-The crate exposes no API on other targets. On macOS the internal `measurement` feature also exposes the hidden shared GPU measurement guard without enabling Metal helpers.
+The opt-in `metal-gpu` feature builds the buffer, command and pipeline helpers for macOS and
+iOS. The shared GPU test lock is specific to macOS. There, `measurement` also builds
+the lock without the Metal helpers.
 
 ```toml
 lattice-metal-runtime = { version = "0.14.0", features = ["metal-gpu"] }

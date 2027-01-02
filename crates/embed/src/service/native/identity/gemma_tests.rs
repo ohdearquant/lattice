@@ -303,7 +303,10 @@ fn gemma_descriptor_rejects_backend_key_in_witness() {
 }
 
 /// The backend a Gemma batch runs on in this build: Metal when the build has it, else the CPU.
-const GEMMA_BACKEND: EmbeddingBackend = if cfg!(all(target_os = "macos", feature = "metal-gpu")) {
+const GEMMA_BACKEND: EmbeddingBackend = if cfg!(all(
+    any(target_os = "macos", target_os = "ios"),
+    feature = "metal-gpu"
+)) {
     EmbeddingBackend::Metal
 } else {
     EmbeddingBackend::Cpu
@@ -332,7 +335,7 @@ async fn gemma_identified_batch_reports_its_backend_per_vector() {
             .all(|value| value.is_finite())
     );
     assert_eq!(output.backends, vec![Some(GEMMA_BACKEND); 2]);
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
     {
         use super::super::block_on;
         use crate::service::EmbeddingService;

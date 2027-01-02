@@ -30,7 +30,7 @@
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 mod mtp_weights;
 
-#[cfg(any(test, feature = "metal-gpu"))]
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 mod q4_embed_lookup;
 
 // -----------------------------------------------------------------------------

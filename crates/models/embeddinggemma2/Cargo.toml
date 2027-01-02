@@ -32,7 +32,7 @@ image = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 metal = { workspace = true, optional = true }
 objc = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
