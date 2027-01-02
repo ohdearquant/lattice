@@ -39,18 +39,18 @@ kernel void tensor_project(device bfloat *matrix [[buffer(0)]],
 
 // `Block`, `scores` and `mix` of eg2_text.metal. A tile has EG2_BLOCK_ROWS query rows, and
 // EG2_BLOCK_COLUMNS keys or columns of a head.
-struct Block { uint d, rows, from, first, count; };
+struct Block { uint d, rows, from, first, count, q, q_pitch, kv_pitch; };
 
 kernel void tensor_scores(device float *packed [[buffer(0)]],
                           constant Block &b [[buffer(1)]],
                           device float *out [[buffer(2)]],
                           uint3 group [[threadgroup_position_in_grid]]) {
-    int d = int(b.d), pitch = d * 4 + 1024, count = int(b.count), h = int(group.z);
+    int d = int(b.d), pitch = int(b.kv_pitch), count = int(b.count), h = int(group.z);
     int row = int(group.y) * EG2_BLOCK_ROWS, key = int(group.x) * EG2_BLOCK_COLUMNS;
     int live = min(EG2_BLOCK_ROWS, int(b.rows) - row), keys = min(EG2_BLOCK_COLUMNS, count - key);
-    auto q = tensor(packed + (int(b.from) + row) * pitch + h * d,
-                    dextents<int, 2>{d, live}, array<int, 2>{1, pitch});
-    auto k = tensor(packed + (int(b.first) + key) * pitch + d * 4 + (h / (4 / (512 / d))) * d,
+    auto q = tensor(packed + int(b.q) + row * int(b.q_pitch) + h * d,
+                    dextents<int, 2>{d, live}, array<int, 2>{1, int(b.q_pitch)});
+    auto k = tensor(packed + (int(b.first) + key) * pitch + (pitch - 1024) + (h / (4 / (512 / d))) * d,
                     dextents<int, 2>{d, keys}, array<int, 2>{1, pitch});
     auto c = tensor(out + (h * int(b.rows) + row) * count + key,
                     dextents<int, 2>{keys, live}, array<int, 2>{1, count});
@@ -65,15 +65,15 @@ kernel void tensor_mix(device float *packed [[buffer(0)]],
                        constant Block &b [[buffer(1)]],
                        device float *weights [[buffer(2)]],
                        uint3 group [[threadgroup_position_in_grid]]) {
-    int d = int(b.d), pitch = d * 4 + 1024, count = int(b.count), h = int(group.z);
+    int d = int(b.d), pitch = int(b.kv_pitch), count = int(b.count), h = int(group.z);
     int row = int(group.y) * EG2_BLOCK_ROWS, column = int(group.x) * EG2_BLOCK_COLUMNS;
     int live = min(EG2_BLOCK_ROWS, int(b.rows) - row);
     auto w = tensor(weights + (h * int(b.rows) + row) * count,
                     dextents<int, 2>{count, live}, array<int, 2>{1, count});
-    auto v = tensor(packed + int(b.first) * pitch + d * 4 + 512 + (h / (4 / (512 / d))) * d + column,
+    auto v = tensor(packed + int(b.first) * pitch + (pitch - 512) + (h / (4 / (512 / d))) * d + column,
                     dextents<int, 2>{EG2_BLOCK_COLUMNS, count}, array<int, 2>{1, pitch});
-    auto c = tensor(packed + (int(b.from) + row) * pitch + h * d + column,
-                    dextents<int, 2>{EG2_BLOCK_COLUMNS, live}, array<int, 2>{1, pitch});
+    auto c = tensor(packed + int(b.q) + row * int(b.q_pitch) + h * d + column,
+                    dextents<int, 2>{EG2_BLOCK_COLUMNS, live}, array<int, 2>{1, int(b.q_pitch)});
     constexpr auto desc = tensor_ops::matmul2d_descriptor(
         EG2_BLOCK_ROWS, EG2_BLOCK_COLUMNS, static_cast<int>(dynamic_extent), false, false, false,
         tensor_ops::matmul2d_descriptor::mode::multiply);

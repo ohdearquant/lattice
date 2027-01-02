@@ -128,31 +128,40 @@ inline float rms_of(thread const float *v, bool wide, uint lane) {
 
 #define LOADX(i) v[i] = x[lane + 32 * (i)];
 
-// The input rows stay as they are: every layer projects its per-layer input from them.
+// At gain zero, seed the residual from the input. Later, recover normalized rows
+// from the residual when the scores have used the same space.
 kernel void first_rows(device const float *input [[buffer(0)]],
                        device const float *gains [[buffer(1)]],
                        device float *hidden [[buffer(2)]],
                        device float *normed [[buffer(3)]],
+                       constant uint &gain [[buffer(4)]],
                        uint r [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_threadgroup]]) {
-    device const float *x = input + r * 512;
+    device const float *x = gain ? hidden + r * 512 : input + r * 512;
     float v[16];
     E8(LOADX, 0) E8(LOADX, 8)
     float inv = rms_of(v, true, lane);
-#define PUT(i) hidden[r * 512 + lane + 32 * (i)] = v[i]; normed[r * 512 + lane + 32 * (i)] = (v[i] * inv) * gains[512 + lane + 32 * (i)];
+    if (!gain) {
+#define SEED(i) hidden[r * 512 + lane + 32 * (i)] = v[i];
+        E8(SEED, 0) E8(SEED, 8)
+#undef SEED
+    }
+    device const float *g = gains + (gain ? gain : 512u) + lane;
+#define PUT(i) normed[r * 512 + lane + 32 * (i)] = (v[i] * inv) * g[32 * (i)];
     E8(PUT, 0) E8(PUT, 8)
 #undef PUT
 }
 
-// One group per head. A row of `qkv` holds the heads of Q, then K, then V of one token.
+// One group per head. Each row holds QKV (p.w = 0), Q alone (1) or KV alone (2).
+// p.z starts at the position of the first row in this batch.
 kernel void prepare_heads(device float *qkv [[buffer(0)]],
                           device const float *gains [[buffer(1)]],
                           device const float *angles [[buffer(2)]],
                           constant uint4 &p [[buffer(3)]],
                           uint group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_threadgroup]]) {
-    uint d = p.x, heads = 4 + 1024 / d;
-    uint head = group % heads, token = group / heads;
+    uint d = p.x, heads = p.w == 0 ? 4 + 1024 / d : (p.w == 1 ? 4 : 1024 / d);
+    uint head = group % heads + (p.w == 2 ? 4 : 0), token = group / heads;
     bool wide = d == 512;
     device float *x = qkv + group * d;
     float v[16], g[16], t[16];
@@ -269,23 +278,24 @@ inline float ordered_head_dot(device const float4 *q, device const float4 *key, 
 
 // Attention over more than 32 keys runs in blocks of query rows: `scores`, then `weigh`, then `mix`.
 // A block holds `rows` rows from row `from` on and the keys that one of them sees, `count` from key
-// `first` on. Its scores lie in [head][row][key].
-struct Block { uint d, rows, from, first, count; };
+// first on. Scores lie in [head][row][key]. q is the offset of the first query of this
+// block. K and V occupy the last 1024 values of each KV row, with or without Q before them.
+struct Block { uint d, rows, from, first, count, q, q_pitch, kv_pitch; };
 
 // Thread x owns one key and thread row y four query rows.
 kernel void scores(device const float *packed [[buffer(0)]],
                    constant Block &b [[buffer(1)]],
                    device float *out [[buffer(2)]],
                    uint3 pos [[thread_position_in_grid]]) {
-    uint d = b.d, pitch = d * 4 + 1024, r = pos.y * 4, h = pos.z;
+    uint d = b.d, pitch = b.kv_pitch, r = pos.y * 4, h = pos.z;
     if (pos.x >= b.count) return;
-    uint4 index = (b.from + min(r + uint4(0, 1, 2, 3), uint4(b.rows - 1))) * pitch + h * d;
+    uint4 index = b.q + min(r + uint4(0, 1, 2, 3), uint4(b.rows - 1)) * b.q_pitch + h * d;
     device const float4 *q0 = (device const float4 *)(packed + index.x);
     device const float4 *q1 = (device const float4 *)(packed + index.y);
     device const float4 *q2 = (device const float4 *)(packed + index.z);
     device const float4 *q3 = (device const float4 *)(packed + index.w);
     device const float4 *key =
-        (device const float4 *)(packed + (b.first + pos.x) * pitch + d * 4 + (h / (4 / (512 / d))) * d);
+        (device const float4 *)(packed + (b.first + pos.x) * pitch + (pitch - 1024) + (h / (4 / (512 / d))) * d);
     float4 acc(0.0f);
 #define EG2_READ(q) a[q] = q0[i + q]; c[q] = q1[i + q]; e[q] = q2[i + q]; g[q] = q3[i + q]; k[q] = key[i + q];
 #define EG2_TERM(q, j) acc = fma(float4(a[q][j], c[q][j], e[q][j], g[q][j]), float4(k[q][j]), acc);
@@ -359,16 +369,16 @@ kernel void mix(device float *packed [[buffer(0)]],
                 constant Block &b [[buffer(1)]],
                 device const float *weights [[buffer(2)]],
                 uint3 pos [[thread_position_in_grid]]) {
-    uint d = b.d, pitch = d * 4 + 1024, r = pos.y * 4, h = pos.z;
+    uint d = b.d, pitch = b.kv_pitch, r = pos.y * 4, h = pos.z;
     uint4 index = (h * b.rows + min(r + uint4(0, 1, 2, 3), uint4(b.rows - 1))) * b.count;
     device const float *value =
-        packed + b.first * pitch + d * 4 + 512 + (h / (4 / (512 / d))) * d + pos.x;
+        packed + b.first * pitch + (pitch - 512) + (h / (4 / (512 / d))) * d + pos.x;
     float4 acc(0.0f);
     for (uint k = 0; k < b.count; ++k)
         acc = fma(float4(weights[index.x + k], weights[index.y + k], weights[index.z + k],
                          weights[index.w + k]), float4(value[k * pitch]), acc);
     for (uint i = 0; i < 4 && r + i < b.rows; ++i)
-        packed[(b.from + r + i) * pitch + h * d + pos.x] = acc[i];
+        packed[b.q + (r + i) * b.q_pitch + h * d + pos.x] = acc[i];
 }
 
 // Attention over up to 32 keys: one SIMD group per query head, one lane per key. Every load comes

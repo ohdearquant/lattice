@@ -94,7 +94,7 @@ fn every_length_has_the_bits_of_the_cpu() {
     }
     let mut states = states();
     for count in [
-        1, 2, 5, 12, 31, 32, 33, 100, 128, 129, 513, 600, 2048, 2049, 2100,
+        1, 2, 5, 12, 31, 32, 33, 100, 128, 129, 513, 600, 1024, 1025, 1537, 2048, 2049, 2100,
     ] {
         let rows = rows(count, count as u64);
         let want = [512, 768].map(|width| cpu_sums(&rows, width));
@@ -199,6 +199,31 @@ fn buffers_grow_in_steps_up_to_a_full_pack() {
         assert_eq!(capacity(rows), step);
     }
     assert_eq!(capacity(1025), 1025);
+}
+
+#[test]
+fn batches_of_a_long_text_fit_the_shared_buffer() {
+    assert!(striped(usize::MAX, 1).is_none());
+    assert!(striped(EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS + 1, 1).is_none());
+    for n in 1..=EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS {
+        assert!(striped(n, 2).is_none());
+        if n <= PACKED_FORWARD_MAX_TOKENS {
+            assert!(striped(capacity(n), 1).is_none());
+            continue;
+        }
+        let (words, feed) = striped(n, 1).unwrap();
+        assert_eq!(capacity(n), n);
+        assert!(feed > 0 && feed.is_multiple_of(TILE[1] as usize));
+        assert!(feed * (2 * F) as usize <= words);
+        assert!(words < n * (2 * F) as usize);
+        assert!(n * OUT as usize <= words);
+        for d in [256, 512] {
+            let batch = QUERIES / (4 * d);
+            assert!(batch >= BLOCK && batch.is_multiple_of(BLOCK));
+            assert!(batch.is_multiple_of(TILE[1]));
+            assert!(n * (2 * W) as usize + (batch * 4 * d) as usize <= words);
+        }
+    }
 }
 
 /// Every output row is finite here, and the sum of the second column is not. It is an error even
