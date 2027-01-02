@@ -53,7 +53,7 @@ This runs on the CPU. On a Mac, EmbeddingGemma 2 and Qwen3-Embedding also run on
 
 ```toml
 [dependencies]
-lattice-embed = { version = "*", features = ["metal-gpu"] }
+lattice-embed = { version = "0.25", features = ["metal-gpu"] }
 ```
 
 The feature is off by default because it adds the Metal packages to the build. The code above stays
@@ -188,8 +188,8 @@ println!("Hit rate: {:.1}%", stats.hit_rate() * 100.0);
 
 ```toml
 [dependencies]
-lattice-embed = { version = "0.12", default-features = false }  # SIMD only
-lattice-embed = { version = "0.12" }  # Full (native + SIMD)
+lattice-embed = { version = "0.25", default-features = false }  # SIMD only
+lattice-embed = { version = "0.25" }  # Full (native + SIMD)
 ```
 
 ## Batch Processing
