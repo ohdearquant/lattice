@@ -51,6 +51,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
   - `text/`
     - `split.rs`: The layers for one long text, with the operands of every product as two 16-bit numbers.
     - `tests.rs`: The GPU against the CPU layers of the published shape, with random weights.
+  - `unavailable.rs`: The explicit Metal entry points return an availability error on CPU-only builds.
 - `model.rs`: EmbeddingGemma 2 text encoder, CPU path.
 - `model/`
   - `tests.rs`: Tests for the EmbeddingGemma 2 text encoder.
@@ -60,7 +61,6 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `space.rs`: What decides the vectors of a loaded model, as the description an embedding space name is computed from.
 - `storage.rs`: Page-aligned memory for the matrices of the text layers.
 - `test_support.rs`: A synthetic EmbeddingGemma 2 checkpoint for tests that load a model from a directory.
-- `turns.rs`: A value that callers use one at a time, in the order in which they asked.
 - `vision.rs`: Deferred EmbeddingGemma 2 vision checkpoint loading.
 - `vision/`
   - `forward.rs`: EmbeddingGemma 2 vision tower forward, CPU f32 over the valid patches.
@@ -85,10 +85,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 30    | 10658 | 892     | 734   | 145   | 87          | 7        |
-| `tests/`    | 1     | 371   | 6       | 13    | 6     | 0           | 0        |
+| `src/`      | 30    | 10948 | 895     | 752   | 147   | 87          | 7        |
+| `tests/`    | 1     | 374   | 6       | 13    | 6     | 0           | 0        |
 | `examples/` | 1     | 67    | 1       | 4     | 0     | 0           | 0        |
-| total       | 32    | 11096 | 899     | 751   | 151   | 87          | 7        |
+| total       | 32    | 11389 | 902     | 769   | 153   | 87          | 7        |
 
 Other tracked files (the README excluded):
 
@@ -124,7 +124,7 @@ Default set: `parallel`. Each description is the first sentence of the comment a
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-encoder-embeddinggemma2`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-model-io` (no default features), `lattice-tokenizer` (no default features), `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-compute` (no default features), `lattice-encoder-embeddinggemma2`, `lattice-inference-core`, `lattice-metal-runtime` (optional, enabled by `metal-gpu`; only on `cfg(any(target_os = "macos", target_os = "ios"))`), `lattice-model-io` (no default features), `lattice-tokenizer` (no default features), `lattice-weights`
 - Dev-depends on: `lattice-encoder-embeddinggemma2` (features `write`)
 - Used by: `lattice-embed` (optional), `lattice-inference` (optional), `lattice-serve`
 - Used in tests by: `lattice-embed`, `lattice-serve`
