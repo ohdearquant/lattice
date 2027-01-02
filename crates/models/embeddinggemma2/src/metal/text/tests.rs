@@ -79,8 +79,9 @@ fn the_matrix_units_run_where_the_gpu_has_them() {
     let units = matrix_units(&with.ctx.device, runtime).unwrap();
     assert_eq!(
         with.kernels.products.project.columns,
-        if units { 16 } else { 64 }
+        if units { 32 } else { 64 }
     );
+    assert_eq!(with.kernels.products.few.is_some(), units);
     assert_eq!(without.kernels.products.project.columns, 64);
 }
 
@@ -94,7 +95,7 @@ fn every_length_has_the_bits_of_the_cpu() {
     }
     let mut states = states();
     for count in [
-        1, 2, 5, 12, 31, 32, 33, 100, 128, 129, 513, 600, 1024, 1025, 1537, 2048, 2049, 2100,
+        1, 2, 5, 12, 16, 17, 32, 33, 100, 128, 129, 513, 600, 1024, 1025, 1537, 2048, 2049, 2100,
     ] {
         let rows = rows(count, count as u64);
         let want = [512, 768].map(|width| cpu_sums(&rows, width));

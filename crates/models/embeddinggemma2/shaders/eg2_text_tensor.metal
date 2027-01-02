@@ -9,8 +9,9 @@ using namespace mpp;
 #pragma METAL fp contract(off)
 
 // The product of `project` in eg2_text.metal, with the same arguments, on the matrix hardware of
-// the GPU. One SIMD group owns a tile of EG2_TILE_COLUMNS columns, which lie in one panel of the
-// matrix, and up to EG2_TILE_ROWS rows.
+// the GPU. One SIMD group owns a tile of COLUMNS columns, which lie in one 32-column panel, and up
+// to EG2_TILE_ROWS rows.
+template <int COLUMNS>
 kernel void tensor_project(device bfloat *matrix [[buffer(0)]],
                            device float *input [[buffer(1)]],
                            device float *output [[buffer(2)]],
@@ -18,24 +19,27 @@ kernel void tensor_project(device bfloat *matrix [[buffer(0)]],
                            device float *other [[buffer(4)]],
                            constant uint2 &layout [[buffer(5)]],
                            uint2 group [[threadgroup_position_in_grid]]) {
-    int k = int(p.y), stride = int(p.z), column = int(group.x) * EG2_TILE_COLUMNS;
+    int k = int(p.y), stride = int(p.z), column = int(group.x) * COLUMNS;
     int row = int(group.y) * EG2_TILE_ROWS;
     int live = min(EG2_TILE_ROWS, int(p.w) - row);
     int pitch = int(layout.y);
     device float *source = uint(column) < layout.x ? input : other;
     auto a = tensor(source + row * pitch,
                     dextents<int, 2>{k, live}, array<int, 2>{1, pitch});
-    int base = int(p.x) + (column / 16) * k * 16 + column % 16;
+    int base = int(p.x) + (column / 32) * k * 32 + column % 32;
     auto b = tensor(matrix + base,
-                    dextents<int, 2>{EG2_TILE_COLUMNS, k}, array<int, 2>{1, 16});
+                    dextents<int, 2>{COLUMNS, k}, array<int, 2>{1, 32});
     auto c = tensor(output + row * stride + column,
-                    dextents<int, 2>{EG2_TILE_COLUMNS, live}, array<int, 2>{1, stride});
+                    dextents<int, 2>{COLUMNS, live}, array<int, 2>{1, stride});
     constexpr auto desc = tensor_ops::matmul2d_descriptor(
-        EG2_TILE_ROWS, EG2_TILE_COLUMNS, static_cast<int>(dynamic_extent), false, false, false,
+        EG2_TILE_ROWS, COLUMNS, static_cast<int>(dynamic_extent), false, false, false,
         tensor_ops::matmul2d_descriptor::mode::multiply);
     tensor_ops::matmul2d<desc, execution_simdgroup> op;
     op.run(a, b, c);
 }
+typedef decltype(tensor_project<32>) tensor_project_t;
+template [[host_name("tensor_project_16")]] kernel tensor_project_t tensor_project<16>;
+template [[host_name("tensor_project_32")]] kernel tensor_project_t tensor_project<32>;
 
 // `Block`, `scores` and `mix` of eg2_text.metal. A tile has EG2_BLOCK_ROWS query rows, and
 // EG2_BLOCK_COLUMNS keys or columns of a head.

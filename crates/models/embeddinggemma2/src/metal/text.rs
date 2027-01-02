@@ -29,7 +29,9 @@ const LAYERS: u32 = 24;
 /// Threads of a group of `activate`.
 const WIDE: u64 = 4 * SIMD_LANES;
 /// Columns and rows of one group of the product on the matrix units.
-const TILE: [u32; 2] = [16, 8];
+const TILE: [u32; 2] = [32, 8];
+/// Most rows of a product that is faster in tiles of half the columns.
+const FEW: u32 = 16;
 /// The same for the two products of attention.
 const BLOCK_TILE: [u32; 2] = [32, 16];
 /// Most rows of `attend_short`, which gives each key a lane.
@@ -59,6 +61,8 @@ struct Product {
 struct Products {
     /// Rows with a matrix of the model.
     project: Product,
+    /// The same for up to [`FEW`] rows.
+    few: Option<Product>,
     /// The query rows of a block with its keys.
     scores: Product,
     /// The weights of a block with its values.
@@ -88,6 +92,7 @@ impl Products {
         };
         Ok(Self {
             project: product("project")?,
+            few: None,
             scores: product("scores")?,
             mix: product("mix")?,
         })
@@ -97,7 +102,7 @@ impl Products {
     fn on_units(device: &Device) -> Result<Self> {
         let ([columns, rows], [block_columns, block_rows]) = (TILE, BLOCK_TILE);
         let source = format!(
-            "#define EG2_TILE_COLUMNS {columns}\n#define EG2_TILE_ROWS {rows}\n\
+            "#define EG2_TILE_ROWS {rows}\n\
              #define EG2_BLOCK_COLUMNS {block_columns}\n#define EG2_BLOCK_ROWS {block_rows}\n\
              {TEXT_TENSOR}"
         );
@@ -113,7 +118,8 @@ impl Products {
             })
         };
         Ok(Self {
-            project: product("tensor_project", TILE)?,
+            project: product("tensor_project_32", TILE)?,
+            few: Some(product("tensor_project_16", [columns / 2, rows])?),
             scores: product("tensor_scores", BLOCK_TILE)?,
             mix: product("tensor_mix", BLOCK_TILE)?,
         })
@@ -415,7 +421,8 @@ impl TextState {
                        [base, inner, n]: [u32; 3],
                        layout: [u32; 2],
                        rows: u32| {
-            let p = &k.products.project;
+            let few = k.products.few.as_ref().filter(|_| rows <= FEW);
+            let p = few.unwrap_or(&k.products.project);
             enc.set_compute_pipeline_state(&p.pipeline);
             bind(enc, 0, &self.matrices);
             enc.set_buffer(1, Some(source), start);

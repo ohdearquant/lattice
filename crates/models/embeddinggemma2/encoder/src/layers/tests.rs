@@ -19,7 +19,9 @@ impl Pass for Check {
                 unit_scale::<L>(512);
                 attention::<L>(12, true);
                 attention::<L>(21, false);
-                matrix::<L>();
+                for rows in [12, 13, 16, 17, 32, 33] {
+                    matrix::<L>(rows);
+                }
             }
             Which::Window => {
                 for n in [513, 514, 1025, 2048] {
@@ -110,15 +112,15 @@ fn positions_match_the_model_angle() {
     }
 }
 
-fn matrix<L: Lanes>() {
-    let (m, k, n) = (13, 64, 128);
+fn matrix<L: Lanes>(m: usize) {
+    let (k, n) = (64, 128);
     let a: Vec<f32> = (0..m * k)
         .map(|i| ((i * 53 + 1) % 59) as f32 / 29.2 - 1.)
         .collect();
     let b: Vec<u16> = (0..k * n)
         .map(|i| ((((i * 7) % 53) as f32 / 29. - 1.).to_bits() >> 16) as u16)
         .collect();
-    let mut buf = vec![f32::NAN; 16 * k];
+    let mut buf = vec![f32::NAN; m.next_multiple_of(PANEL) * k];
     let mut panel = vec![f32::NAN; k * GROUP];
     let mut w = Cursor {
         weights: &b,
@@ -136,7 +138,7 @@ fn matrix<L: Lanes>() {
     for i in 0..m {
         for j in 0..n {
             let expected = (0..k).fold(0f32, |sum, x| {
-                a[i * k + x].mul_add(widen(b[(j / PANEL * k + x) * PANEL + j % PANEL]), sum)
+                a[i * k + x].mul_add(widen(b[(j / 32 * k + x) * 32 + j % 32]), sum)
             });
             assert_eq!(out[i * n + j].to_bits(), expected.to_bits());
             let half = if j < GROUP { &left } else { &right };

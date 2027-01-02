@@ -6,7 +6,7 @@ pub(crate) mod team;
 mod tests;
 
 use attention::{Heads, Store};
-use lattice_encoder::kernels::{PANEL, Rows, product};
+use lattice_encoder::kernels::{BF16_COLS, PANEL, Rows, product};
 use lattice_encoder::lanes::{Lanes, Layout, Pass, Sme2, dispatch};
 use numbers::{Positions, gated, rms};
 use std::sync::OnceLock;
@@ -214,7 +214,7 @@ fn space(buf: &mut Vec<f32>, n: usize) -> &mut [f32] {
 
 type Panel<'a> = (&'a mut [f32], Option<&'a Sme2>);
 
-// Right operand layout is [output / PANEL, inner, PANEL]. Keep one small group wide at a time.
+// A BF16 panel feeds two f32 panels. Widen just the current group.
 #[inline(always)]
 fn chunk<L: Lanes>(
     row: Rows<'_>,
@@ -226,17 +226,35 @@ fn chunk<L: Lanes>(
 ) {
     let k = row.stride;
     #[cfg(all(target_arch = "aarch64", target_os = "macos", target_endian = "little"))]
-    if L::MATRIX
-        && out.len() <= 2 * PANEL * stride
-        && matches!(k, 4 | 8 | 64 | 256 | 512 | 1024 | 2048)
-    {
-        let rows = out.len().div_ceil(stride);
-        direct((panel.1, turned), weights, out, rows, k, GROUP, stride);
+    if L::MATRIX && matches!(k, 4 | 8 | 64 | 256 | 512 | 1024 | 2048) {
+        let blocks = turned.chunks(2 * PANEL * k);
+        for (turned, out) in blocks.zip(out.chunks_mut(2 * PANEL * stride)) {
+            let rows = out.len().div_ceil(stride);
+            direct((panel.1, turned), weights, out, rows, k, GROUP, stride);
+        }
         return;
     }
     let wide = &mut panel.0[..k * GROUP];
-    for (dst, &word) in wide.iter_mut().zip(weights) {
-        *dst = widen(word);
+    for (dst, src) in wide
+        .chunks_exact_mut(k * BF16_COLS)
+        .zip(weights.chunks_exact(k * BF16_COLS))
+    {
+        let (low, high) = dst.split_at_mut(k * PANEL);
+        for ((left, right), pair) in low
+            .as_chunks_mut::<PANEL>()
+            .0
+            .iter_mut()
+            .zip(high.as_chunks_mut::<PANEL>().0)
+            .zip(src.as_chunks::<BF16_COLS>().0)
+        {
+            let (low, high) = pair.split_at(PANEL);
+            for (x, &word) in left.iter_mut().zip(low) {
+                *x = widen(word);
+            }
+            for (x, &word) in right.iter_mut().zip(high) {
+                *x = widen(word);
+            }
+        }
     }
     if L::MATRIX {
         L::multiply(turned, wide, k, None, out, Layout::Rows, stride)

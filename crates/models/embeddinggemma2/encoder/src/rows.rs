@@ -3,7 +3,7 @@
 use crate::layers::{F, GAINS, MATRICES, OUT, Tower, W, Workspace, positions};
 use crate::tensors;
 use crate::{Error, Workers, model_result};
-use lattice_encoder::kernels::PANEL;
+use lattice_encoder::kernels::BF16_COLS;
 
 const MEMORY: &str = "wrong length of the memory for the matrices";
 
@@ -50,7 +50,6 @@ impl TextLayers {
             tensor(&name, &[count], 0, &mut gains[from..])?;
         }
         let mut rest = memory.as_mut();
-        let mut panel = Vec::new();
         // One buffer for all of them: freed blocks of this size can stay with the process.
         let mut values = Vec::with_capacity(W * F);
         for matrix in tensors::matrices() {
@@ -58,15 +57,11 @@ impl TextLayers {
             values.resize(part.len(), 0);
             let shape = [matrix.outer, matrix.inner];
             tensor(&matrix.name, &shape, part.start, &mut values)?;
-            panel.resize(matrix.inner * PANEL, 0);
-            tensors::pack(&values, matrix.inner, &mut panel, |turned| {
-                let (panel, later) = std::mem::take(&mut rest)
-                    .split_at_mut_checked(turned.len())
-                    .ok_or(Error::File(MEMORY))?;
-                panel.copy_from_slice(turned);
-                rest = later;
-                Ok::<_, E>(())
-            })?;
+            let (panel, later) = rest
+                .split_at_mut_checked(values.len())
+                .ok_or(Error::File(MEMORY))?;
+            tensors::pack::<BF16_COLS, _>(&values, matrix.inner, panel);
+            rest = later;
         }
         if !rest.is_empty() {
             return Err(Error::File(MEMORY).into());
@@ -76,8 +71,9 @@ impl TextLayers {
         Ok(Self { tower })
     }
 
-    /// Every matrix, in the order of the layers, in panels of 16 output columns by the whole input:
-    /// one input value of all 16 columns, then the next.
+    /// Each matrix in layer order, in panels of 32 output columns. For inner size `k`,
+    /// output column `j` and input `i`, the index within a matrix is
+    /// `(j / 32 * k + i) * 32 + j % 32`. Encoder files still store panels of 16.
     pub fn matrices(&self) -> &[u16] {
         self.tower.matrices()
     }
