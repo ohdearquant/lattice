@@ -15,10 +15,14 @@ import tarfile
 import tomllib
 from pathlib import Path
 
-# These auto-discovered targets need the unpublished encoder, large tokenizer
+# These auto-discovered targets need an encoder's file writer, large tokenizer
 # fixtures or a sibling's Metal sources. All must still exist in the workspace.
 LOCAL = {
     "lattice-model-bert": {("example", "convert_encoder"), ("test", "encoder_file")},
+    "lattice-model-embeddinggemma2": {
+        ("example", "convert_embeddinggemma2_encoder"),
+        ("test", "eg2_encoder_file"),
+    },
     "lattice-inference": {
         ("test", "bert_from_bytes_max_tokens"),
         ("test", "bert_lora_bounds_regression"),
