@@ -20,6 +20,12 @@ Let an application choose an embedding model by its name alone. Everything else 
 name. The aim is the vector that the published model gives. D2 says how close each model has to come, and Open names the
 models and inputs for which that is not shown yet.
 
+This record was changed on 2027-01-02. Each decision now says where it comes from. What changed:
+
+- D3: one of the two token limits is ours, not both. The limit of EmbeddingGemma 2 is the one of its model card, and what
+  a text of that length costs was measured.
+- D5: it says which lengths the makers of each model name, and how the service differs from the encoder of EMB0009.
+
 ## Context
 
 A file of weights is half of an embedding model. The other half is a handful of settings: which numbers of the last
@@ -66,6 +72,9 @@ settings are part of that change.
 The last one is a model behind a service on the network. Only its name and its numbers are here, for an application that
 writes that service itself. The native service refuses it.
 
+Comes from: the instruction. Each setting that was wrong before (appendix 01, 02, 03 and 05) was one that somebody had to
+know.
+
 Violated when: an application has to know a setting of a model to use it correctly.
 
 ### D2: A setting is taken from the published files and held by a comparison
@@ -81,6 +90,9 @@ refused.
 A new model brings its fixture. It holds a question, a passage and a text that is longer than the limit, because each of
 them has hidden a wrong setting before. Not every model on the list has all three yet, see Open.
 
+Comes from: the faults of appendix 01, 02 and 03, which only a comparison with the published model found. The three
+numbers of the bar are a choice of this record, and the test holds them.
+
 Violated when: a model is added without a comparison, or the bar of a comparison is lowered to let one pass.
 
 ### D3: A text is cut where the published model cuts it, and the service can say so
@@ -88,8 +100,16 @@ Violated when: a model is added without a comparison, or the bar of a comparison
 `max_input_tokens` is the limit that the native service applies. A longer text is cut and not refused, and the mark at
 the end of a text stays. `count_tokens` and `embed_with_report` tell how many tokens a text had and how many were used.
 
-Two limits are ours and not those of the makers. Qwen3-Embedding stops at 2,048 tokens, because beyond it nobody has
-measured the memory and the time. EmbeddingGemma 2 stops at 8,192, where the published program sets no limit at all.
+One limit is ours and not that of the makers. Qwen3-Embedding stops at 2,048 tokens, because beyond it nobody has
+measured the memory and the time. EmbeddingGemma 2 stops at the 8,192 of its model card. The published program does not
+enforce them.
+
+On the twelve threads of an Apple M6 with 16 GB, EmbeddingGemma 2 takes 4.0 ms for 12 tokens, 0.65 s for 2,048, 1.7 s for
+4,096 and 4.4 to 4.7 s for 8,192, each text alone. The program used at most 316, 363, 422 and 537 MB. So the time grows
+faster than the length and more slowly than its square, and the memory grows with the length.
+
+Comes from: the cut is that of the published programs, and appendix 01 shows what a longer one does. The report comes from
+appendix 04 and 05: texts were cut and nobody was told. The 2,048 is a choice of this record.
 
 Violated when: the number in the table and the number of tokens that are used differ, or a text is cut and the report
 says it was not.
@@ -102,6 +122,9 @@ prescribe for it. `embed` puts nothing. A model that makes no difference gets th
 The words before a question and the task in them are fixed for a model. An application that wants another task writes it
 into its text and calls `embed`.
 
+Comes from: the model cards (A1). Three BGE models got no instruction and two E5 models no `passage:` until somebody read
+the cards (appendix 05).
+
 Violated when: a model with an instruction gets a question without it through `embed_query`.
 
 ### D5: A shorter vector only from a model that was trained for it
@@ -109,6 +132,16 @@ Violated when: a model with an instruction gets a question without it through `e
 `ModelConfig` takes a number of dimensions for both sizes of Qwen3-Embedding and for EmbeddingGemma 2, from 32 up to the
 full length. The vector is cut and then brought to length one again. For any other model, and for a number outside that
 range, `ModelConfig::try_new` returns an error.
+
+The makers of Qwen3-Embedding name every length from 32 up. The makers of EmbeddingGemma 2 name 128, 256, 512 and 768.
+From 32 up to the full length the service takes every other number too and promises nothing about its quality. A number
+below 32 or above the full length is the error named above. The encoder without packages offers the four named lengths
+alone, and 512 unless it is asked for another (EMB0009/D6). In both the name of the vector space holds the length, so an
+application can tell vectors of two lengths apart.
+
+Comes from: the model cards (A4) for the lengths. The 512 of the encoder and the length in the name are a decision of the
+maintainers and no measurement. That an error comes before the first text is a choice of this record, and the tests hold
+it.
 
 Violated when: a shorter vector comes from another model, or a request for one fails only when a text arrives.
 
@@ -119,6 +152,8 @@ the place where the model is published. In a file of settings the form is `bge_s
 `BgeSmallEnV15` can still be read. Only the printed name and the form of the settings file are for keeping.
 
 The list may grow in any release, so a `match` outside the crate needs an arm for the rest.
+
+Comes from: names that are in the settings files of applications already. The tests hold them.
 
 Violated when: a name that was written once cannot be read any more, or the printed name of a model changes.
 
@@ -131,6 +166,9 @@ never downloaded by the service. A missing one gives an error with the command t
 `LATTICE_MODEL_CACHE` moves the model directory. `LATTICE_QWEN_MODEL_DIR` and `LATTICE_EMBEDDINGGEMMA2_MODEL_DIR` name
 the directory of one model. An application that knows its directory calls `with_model_directory`, which goes before all
 of them.
+
+Comes from: a choice of this record. The files of Qwen3-Embedding and EmbeddingGemma 2 have 1.2 to 8 GB, and a program that embeds one
+sentence should not fetch them unasked.
 
 Violated when: a request downloads several gigabytes that nobody asked for, or a directory that the caller named is not
 the one that is read.
