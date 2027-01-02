@@ -352,13 +352,14 @@ fn gdn_chunked_b_vs_b_self_consistency() {
         eprintln!("skipping: model missing");
         return;
     }
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(_device) = Device::system_default() else {
         eprintln!("skipping: no Metal device");
         return;
     };
-    let _gpu = gpu_test_lock();
     let mut state = MetalQwen35State::new(model.weights(), model.config(), 1024)
         .expect("construct Metal state");
     let tokens = long_real_text_tokens(model.tokenizer());
@@ -496,13 +497,14 @@ fn gdn_chunked_state_vs_serial_state_diff() {
         eprintln!("skipping: model missing");
         return;
     }
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(_device) = Device::system_default() else {
         eprintln!("skipping: no Metal device");
         return;
     };
-    let _gpu = gpu_test_lock();
     let mut state = MetalQwen35State::new(model.weights(), model.config(), 1024)
         .expect("construct Metal state");
     let long_tokens = long_real_text_tokens(model.tokenizer());
@@ -595,13 +597,14 @@ fn gdn_prefill_state_vs_decode_state_diff() {
         eprintln!("skipping: model missing");
         return;
     }
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(_device) = Device::system_default() else {
         eprintln!("skipping: no Metal device");
         return;
     };
-    let _gpu = gpu_test_lock();
     use crate::speculative::MtpTargetVerifier as _;
     let mut state = MetalQwen35State::new(model.weights(), model.config(), 1024)
         .expect("construct Metal state");
@@ -719,13 +722,14 @@ fn gdn_chunked_prefill_vs_serial_prefill_logit_parity() {
         eprintln!("skipping gdn_chunked_prefill_vs_serial_prefill_logit_parity: model missing");
         return;
     }
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(_device) = Device::system_default() else {
         eprintln!("skipping: no Metal device");
         return;
     };
-    let _gpu = gpu_test_lock();
 
     let max_ctx = 1024usize;
     let mut state = MetalQwen35State::new(model.weights(), model.config(), max_ctx)
@@ -913,13 +917,14 @@ fn gdn175_s1b_chunkwise_oracle_real_activations() {
         eprintln!("skipping gdn175_s1b_chunkwise_oracle_real_activations: model missing");
         return;
     }
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(_device) = Device::system_default() else {
         eprintln!("skipping: no Metal device");
         return;
     };
-    let _gpu = gpu_test_lock();
 
     let mut state = MetalQwen35State::new(model.weights(), model.config(), 1024)
         .expect("construct Metal state");
@@ -1200,13 +1205,14 @@ fn gdn_chunked_race_localization_probe() {
         eprintln!("skipping: model missing");
         return;
     }
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(_device) = Device::system_default() else {
         eprintln!("skipping: no Metal device");
         return;
     };
-    let _gpu = gpu_test_lock();
     use crate::speculative::MtpTargetVerifier as _;
     let mut state = MetalQwen35State::new(model.weights(), model.config(), 1024)
         .expect("construct Metal state");
