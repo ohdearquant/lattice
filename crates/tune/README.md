@@ -657,10 +657,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 118   | 33279 | 4717    | 3588  | 661   | 779         | 0        |
+| `src/`      | 118   | 33292 | 4719    | 3590  | 662   | 779         | 0        |
 | `tests/`    | 10    | 2091  | 355     | 296   | 74    | 0           | 9        |
 | `examples/` | 1     | 244   | 4       | 10    | 0     | 0           | 0        |
-| total       | 129   | 35614 | 5076    | 3894  | 735   | 779         | 9        |
+| total       | 129   | 35627 | 5078    | 3896  | 736   | 779         | 9        |
 
 Other tracked files (the README excluded):
 
