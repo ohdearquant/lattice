@@ -245,23 +245,7 @@ impl MetalQwen35State {
         // Reset recurrent state for a clean generation.
         self.reset_state();
 
-        let mut rng_state = match gen_cfg.seed {
-            Some(s) => {
-                if s == 0 {
-                    1
-                } else {
-                    s
-                }
-            }
-            None => {
-                use std::time::SystemTime;
-                let t = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0x12345678_9abcdef0_u64);
-                if t == 0 { 1 } else { t }
-            }
-        };
+        let mut rng_state = crate::model::qwen35::initial_rng_state(gen_cfg.seed);
 
         // ---------------------------------------------------------------
         // Prefill: write [visual_tokens | text_tokens] embeddings into the
@@ -675,23 +659,7 @@ impl MetalQwen35State {
         // Reset recurrent state for a clean generation.
         self.reset_state();
 
-        let mut rng_state = match gen_cfg.seed {
-            Some(s) => {
-                if s == 0 {
-                    1
-                } else {
-                    s
-                }
-            }
-            None => {
-                use std::time::SystemTime;
-                let t = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0x12345678_9abcdef0_u64);
-                if t == 0 { 1 } else { t }
-            }
-        };
+        let mut rng_state = crate::model::qwen35::initial_rng_state(gen_cfg.seed);
 
         // Prefill: inject a post-merger visual row at each `<|image_pad|>` slot, in the
         // same sequential image-token order the request already concatenated

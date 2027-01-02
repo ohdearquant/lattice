@@ -2277,11 +2277,9 @@ impl SpecRng {
     }
 
     fn next_f32(&mut self) -> f32 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        lattice_arch::sampling::uniform_f32_from_u64(z ^ (z >> 31))
+        lattice_arch::sampling::uniform_f32_from_u64(lattice_arch::sampling::splitmix64_next(
+            &mut self.state,
+        ))
     }
 
     fn sample(&mut self, probabilities: &[f32]) -> u32 {

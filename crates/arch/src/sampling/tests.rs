@@ -652,7 +652,7 @@ fn min_p_interacts_with_penalty_temperature_and_top_k() {
 /// (`token 1` gets ≈0.6225 of the renormalised mass, `token 0` the rest),
 /// and a draw with `r >= 0.6225` reaches token 0.
 ///
-/// The two seeds below were chosen (via the crate's own
+/// The two random states below were chosen (via the crate's own
 /// `xorshift64_next`/`uniform_f32_from_u64`) to produce first draws
 /// `r ≈ 0.9941` and `r ≈ 0.8598`, both comfortably above the 0.6225 cut —
 /// so disabling min-p changes the sampled token for both, which is the
@@ -668,12 +668,14 @@ fn min_p_interacts_with_penalty_temperature_top_k_and_top_p() {
         repetition_penalty: 4.0,
     };
 
-    for seed in [0x1234_5678_9abc_def0, 0x9e37_79b9_7f4a_7c15] {
-        let mut sampler_on = Sampler::new(config.clone()).with_seed(seed).with_min_p(0.7);
+    for state in [0x1234_5678_9abc_def0, 0x9e37_79b9_7f4a_7c15] {
+        let mut sampler_on = Sampler::new(config.clone()).with_min_p(0.7);
+        sampler_on.rng.state = state;
         sampler_on.seed_history(&[0]);
         let token_on = sampler_on.sample(&logits);
 
-        let mut sampler_off = Sampler::new(config.clone()).with_seed(seed).with_min_p(0.0);
+        let mut sampler_off = Sampler::new(config.clone()).with_min_p(0.0);
+        sampler_off.rng.state = state;
         sampler_off.seed_history(&[0]);
         let token_off = sampler_off.sample(&logits);
 
@@ -685,11 +687,11 @@ fn min_p_interacts_with_penalty_temperature_top_k_and_top_p() {
         assert_eq!(
             token_off, 0,
             "with min_p disabled, top-p=0.9 keeps both survivors and this \
-                 seed's draw (r >= 0.6225) must reach token 0"
+                 state's draw (r >= 0.6225) must reach token 0"
         );
         assert_ne!(
             token_on, token_off,
-            "min-p must change the sampled token for seed {seed:#x}"
+            "min-p must change the sampled token for state {state:#x}"
         );
     }
 }
@@ -2580,7 +2582,8 @@ fn dense_sampling_matches_reference_and_borrows_clean_rows() {
                     history,
                     &mut expected_state,
                 );
-                let mut sampler = Sampler::new(config.clone()).with_seed(seed).with_min_p(0.0);
+                let mut sampler = Sampler::new(config.clone()).with_min_p(0.0);
+                sampler.rng.state = seed;
                 sampler.seed_history(history);
                 sampler.scratch.logit_scratch = sentinel.to_vec();
                 let sampled = sampler.sample(&logits);
@@ -2608,7 +2611,7 @@ fn dense_sampling_matches_reference_and_borrows_clean_rows() {
 }
 
 #[test]
-fn dense_sampling_keeps_lazy_draw_and_distinct_zero_seed_contracts() {
+fn dense_sampling_draws_only_when_it_has_to_choose() {
     let logits = [1.0, 2.0, -1.0];
     let mut cfg = GenerateConfig {
         temperature: 1.0,
@@ -2641,12 +2644,35 @@ fn dense_sampling_keeps_lazy_draw_and_distinct_zero_seed_contracts() {
         ..Default::default()
     })
     .with_seed(0);
-    let mut remapped = 0x853c_49e6_748f_ea9b;
-    let expected = old_full_vocab_sample(&logits, 1.0, 0, 1.0, 1.1, &[], &mut remapped);
+    let mut state = seeded_state(0);
+    let expected = old_full_vocab_sample(&logits, 1.0, 0, 1.0, 1.1, &[], &mut state);
     assert_eq!(
         (sampler.sample(&logits), sampler.rng.state),
-        (expected, remapped)
+        (expected, state)
     );
+}
+
+#[test]
+fn first_draws_of_small_seeds_are_spread_evenly() {
+    // 1,024 draws into 16 equal parts of 0 to 1 is 64 each. Without mixing, all of them fall into the first.
+    let mut parts = [0u32; 16];
+    for seed in 0..1024 {
+        let draw = Rng::new(seed).next_f32();
+        parts[(draw * 16.0) as usize] += 1;
+        assert_eq!(draw.to_bits(), Rng::new(seed).next_f32().to_bits());
+    }
+    assert!(
+        parts.iter().all(|count| (32..=96).contains(count)),
+        "{parts:?}"
+    );
+}
+
+#[test]
+fn no_seed_gives_the_state_the_generator_never_leaves() {
+    // The constant SplitMix64 adds wraps this seed to zero, and zero mixes to zero.
+    let seed = 0u64.wrapping_sub(0x9e37_79b9_7f4a_7c15);
+    assert_eq!(splitmix64_next(&mut { seed }), 0);
+    assert_eq!(seeded_state(seed), 1);
 }
 
 #[test]
@@ -2781,7 +2807,7 @@ mod positive_support {
             "TAIL_SUPPORT_SEED_WORD"
         );
         assert_eq!(uniform_f32_from_u64(state).to_bits(), DRAW.to_bits());
-        let mut rng = Rng::new(SEED);
+        let mut rng = Rng { state: SEED };
         assert_eq!(
             rng.next_f32().to_bits(),
             DRAW.to_bits(),
@@ -2815,7 +2841,8 @@ mod positive_support {
             min_p: 0.0,
             repetition_penalty: 1.0,
         };
-        let mut sampler = Sampler::new(config).with_seed(SEED);
+        let mut sampler = Sampler::new(config);
+        sampler.rng.state = SEED;
         let actual = sampler.sample(&logits(1));
         assert_eq!(sampler.rng.state, u64::MAX, "TAIL_SUPPORT_SAMPLER_ONE_DRAW");
         assert_eq!(sampler.recent_tokens, [actual]);
@@ -2959,12 +2986,13 @@ fn dense_sampling_seeded_ties_after_one_penalty() {
                 repetition_penalty: penalty,
                 ..Default::default()
             };
-            let mut sampler = Sampler::new(config).with_seed(SEED).with_top_n_sigma(sigma);
+            let mut sampler = Sampler::new(config).with_top_n_sigma(sigma);
+            sampler.rng.state = SEED;
             // Greedy settings take the first candidate and draw nothing. A nucleus
             // of 0.5 holds only the first of two equal candidates, but still draws.
             let greedy = temperature == 0.0 || top_k == 1;
             let nucleus_keeps_one = top_p == 0.5;
-            // Each setting starts again from the seed, on both routes.
+            // Each setting starts again from the same state, on both routes.
             let mut state = SEED;
             for (after, pick) in DRAWS {
                 sampler.reset();

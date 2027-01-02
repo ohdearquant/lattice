@@ -174,7 +174,7 @@ fn prepare_tokenized_generation(
     max_context: usize,
     contract: GenerationEntryContract,
 ) -> Result<GenerationPreparation, InferenceError> {
-    let rng_state = normalize_seed(gen_cfg.seed, system_seed);
+    let rng_state = super::initial_rng_state(gen_cfg.seed);
     let prompt_len = prompt_ids.len();
 
     check_prompt_not_empty(prompt_len)?;
@@ -210,20 +210,6 @@ fn prepare_tokenized_generation(
             .saturating_add(effective_capacity)
             .saturating_add(1),
     }))
-}
-
-fn normalize_seed(seed: Option<u64>, fallback: impl FnOnce() -> u64) -> u64 {
-    let seed = seed.unwrap_or_else(fallback);
-    if seed == 0 { 1 } else { seed }
-}
-
-fn system_seed() -> u64 {
-    use std::time::SystemTime;
-
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0x12345678_9abcdef0)
 }
 
 #[cfg(test)]

@@ -264,11 +264,8 @@ fn test_repetition_penalty_can_flip_greedy_argmax_when_seen_in_history() {
 /// test does prove: with the pre-sort in place, the two paths' softmax sums are
 /// bit-identical, so they agree on a full 200-draw realistic stream.
 ///
-/// Seed alignment: `Sampler::with_seed(S)` calls `Rng::new(S)` which sets
-/// `state = S` (for S ≠ 0). `sample_token` takes `rng_state: &mut u64`; when
-/// initialised to `S`, the first `xorshift64(&mut rng_state)` call advances
-/// the same way as `Rng::next_f32()` in Path A. Both paths consume exactly one
-/// RNG step per token draw, so the draw streams are permanently aligned.
+/// Both paths turn the seed into their first random state with `seeded_state`, and
+/// both take exactly one step of the generator for each drawn token.
 #[test]
 fn cross_path_parity_sampler_vs_sample_token() {
     use crate::generation::GenerateConfig;
@@ -305,8 +302,7 @@ fn cross_path_parity_sampler_vs_sample_token() {
     let mut sampler = Sampler::new(config_a).with_seed(seed);
     let tokens_a: Vec<u32> = (0..n).map(|_| sampler.sample(&logits)).collect();
 
-    // Path B: sample_token — rng_state initialised to the same seed; the first
-    // xorshift64_next call advances identically to Rng::next_u64 in Path A.
+    // Path B: sample_token, with the random state a request with this seed starts from.
     let config_b = {
         let mut config = GenerateConfig::default();
         config.temperature = temperature;
@@ -315,7 +311,7 @@ fn cross_path_parity_sampler_vs_sample_token() {
         config.repetition_penalty = 1.0;
         config
     };
-    let mut rng_state = seed;
+    let mut rng_state = lattice_arch::sampling::seeded_state(seed);
     let tokens_b: Vec<u32> = (0..n)
         .map(|_| sample_token(&logits, &config_b, &[], &mut rng_state))
         .collect();
@@ -362,13 +358,13 @@ fn min_p_is_active_and_identical_across_cpu_sampling_paths() {
     // engine (`sample_full_logits`) directly with `min_p` passed
     // explicitly, decoupled from `cfg`, so it can compare `Sampler`, the
     // optimized engine, and the reference oracle under one shared value.
-    let mut optimized_rng = seed;
+    let mut optimized_rng = lattice_arch::sampling::seeded_state(seed);
     let optimized_tokens: Vec<u32> = (0..draws)
         .map(|_| {
             crate::sampling::sample_full_logits(&logits, &cfg, &[], &mut optimized_rng, min_p, 0.0)
         })
         .collect();
-    let mut reference_rng = seed;
+    let mut reference_rng = lattice_arch::sampling::seeded_state(seed);
     let reference_tokens: Vec<u32> = (0..draws)
         .map(|_| sample_token_reference(&logits, &cfg, &[], &mut reference_rng, min_p, 0.0))
         .collect();
@@ -487,7 +483,7 @@ fn top_n_sigma_is_active_and_identical_across_cpu_sampling_paths() {
         // engine directly with both values passed explicitly, decoupled
         // from `cfg`, so it can compare all three pipelines under one
         // shared value.
-        let mut optimized_rng = seed;
+        let mut optimized_rng = lattice_arch::sampling::seeded_state(seed);
         let optimized_token = crate::sampling::sample_full_logits(
             &logits,
             &cfg,
@@ -496,7 +492,7 @@ fn top_n_sigma_is_active_and_identical_across_cpu_sampling_paths() {
             min_p,
             top_n_sigma,
         );
-        let mut reference_rng = seed;
+        let mut reference_rng = lattice_arch::sampling::seeded_state(seed);
         let reference_token =
             sample_token_reference(&logits, &cfg, &[0], &mut reference_rng, min_p, top_n_sigma);
 
@@ -660,7 +656,7 @@ fn cross_path_parity_with_logit_ties() {
         config.repetition_penalty = 1.0;
         config
     };
-    let mut rng_state = seed;
+    let mut rng_state = lattice_arch::sampling::seeded_state(seed);
     let tokens_b: Vec<u32> = (0..n)
         .map(|_| sample_token(&logits, &config_b, &[], &mut rng_state))
         .collect();

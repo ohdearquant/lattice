@@ -147,8 +147,8 @@ pub(crate) fn seeded_case() -> GenerateConfig {
 /// The seeded config's recorded output over the shared fixture.
 pub(crate) fn seeded_recorded() -> Recorded {
     Recorded {
-        token_ids: &[36, 80, 103, 112, 87, 86],
-        text: "aCbkbHbQbrbq",
+        token_ids: &[80, 103, 86, 36, 87, 62],
+        text: "bkbHbqaCbra2",
         stopped: false,
         stop_reason: StopReason::Length,
     }
