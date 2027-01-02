@@ -261,11 +261,12 @@ distances are in [appendix 04](appendix/04-operands-in-two-parts.md).
   up in the mean. Without this rule a text that mostly repeats the mark of a picture came to 2.97e-6.
 - A value that 16 bits cannot hold gives an output row that is not finite. The text then runs again in the first form.
 
-The second form is held to the limit of D3 on text, with 512 numbers. What was measured are 75 cuts from 7 files of this
-repository, 280 texts that are half such a file and half one repeated piece, and 35 of two pieces by turns. All lie within
-the limit, the largest with 1.21e-6. The measure is the distance to the processor. Streams of random pieces are no text. Of
-265 of them two lie above the limit, with 2.25e-6 and 2.20e-6. Nothing is promised for such input, nor for a vector of
-another length, which comes from the same form.
+The second form is held to the limit of D3 on text, with 512 numbers and with 768. What was measured are 75 cuts from 7
+files of this repository, 280 texts that are half such a file and half one repeated piece, and 35 of two pieces by turns.
+All lie within the limit, the largest with 1.21e-6 at 512 numbers. At 768 the same texts came to 4.0e-7, 9.5e-7 and 9.5e-7.
+The measure is the distance to the processor. Streams of random pieces are no text. Of 265 of them two lie above the limit
+at 512 numbers, with 2.25e-6 and 2.20e-6, and none at 768, where the largest is 1.98e-6. Nothing is promised for such
+input, nor for a vector of fewer than 512 numbers, which comes from the same form.
 
 Two tests need the published weights and run on no hosted machine. `docs/RELEASE.md` names them under "Published weights",
 to be run on a Mac with Apple silicon before every release. The last run was on an Apple M6 on 2027-01-01.

@@ -314,14 +314,17 @@ fn the_gpu_agrees_with_the_processor_with_the_published_weights() {
         for (tokens, other) in [(512, piece), (512, 108), (1024, 108), (2048, 108)] {
             let mut ids = [piece, other].repeat(tokens / 2);
             (ids[0], ids[tokens - 1]) = (2, 1);
-            let want = model.encode_ids(&ids, Some(512)).unwrap();
             let got = model
-                .encode_ids_at_widths_metal(&mut gpu, &ids, &[512])
+                .encode_ids_at_widths_metal(&mut gpu, &ids, &[512, 768])
                 .unwrap();
-            if other == piece {
-                assert_eq!(bits(&got[0]), bits(&want), "piece {piece}");
-            } else {
-                agrees(&got[0], &want, tokens, &format!("piece {piece}"));
+            for (width, got) in [512, 768].into_iter().zip(&got) {
+                let want = model.encode_ids(&ids, Some(width)).unwrap();
+                if other == piece {
+                    assert_eq!(bits(got), bits(&want), "piece {piece}, {width} columns");
+                } else {
+                    let what = format!("piece {piece}, {width} columns");
+                    agrees(got, &want, tokens, &what);
+                }
             }
         }
     }
