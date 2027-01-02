@@ -254,7 +254,10 @@ async fn a_text_encoder_answers_with_its_own_vectors_name_and_counts() {
     assert_eq!(rows.len(), input.len());
     for (index, (row, vector)) in rows.iter().zip(&expected).enumerate() {
         assert_eq!(row["index"], index);
-        assert_eq!(row["embedding"], serde_json::json!(vector));
+        // The parser may miss the last bit of an f64, which an f32 does not have.
+        let numbers = row["embedding"].as_array().unwrap().iter();
+        let numbers: Vec<_> = numbers.map(|x| x.as_f64().unwrap() as f32).collect();
+        assert_eq!(&numbers, vector);
         assert!(row.get("space").is_none());
     }
 

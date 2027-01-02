@@ -2,9 +2,31 @@
 
 use crate::{Error, WordStorage};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::io;
 
 const BLOCK: usize = 1 << 14;
+
+/// Fills `bytes` from byte `at` of the file on.
+#[cfg(unix)]
+fn read_at(file: &File, bytes: &mut [u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, at)
+}
+
+/// As above. All threads share the one position of the file here, so they take turns, and each puts
+/// it back.
+#[cfg(not(unix))]
+fn read_at(mut file: &File, bytes: &mut [u8], at: u64) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::{Mutex, PoisonError};
+
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = file.stream_position()?;
+    file.seek(SeekFrom::Start(at))?;
+    let read = file.read_exact(bytes);
+    file.seek(SeekFrom::Start(before))?;
+    read
+}
 
 /// Where the word rows are.
 pub enum Words {
@@ -23,7 +45,7 @@ impl Words {
         match self {
             Self::File { file, at } => {
                 let offset = at + u64::from(index) * room.len() as u64;
-                file.read_exact_at(room, offset)?;
+                read_at(file, room, offset)?;
                 Ok(room)
             }
             Self::Snapshot(data) => Ok(&data[index as usize * room.len()..][..room.len()]),
@@ -53,7 +75,7 @@ impl<F: FnMut(&[u8])> Reader<F> {
     }
 
     pub fn read(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
-        self.file.read_exact_at(bytes, self.at)?;
+        read_at(&self.file, bytes, self.at)?;
         (self.observe)(bytes);
         self.at += bytes.len() as u64;
         Ok(())
