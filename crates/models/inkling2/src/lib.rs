@@ -31,7 +31,6 @@ mod model;
 mod moe;
 mod ops;
 mod reply;
-mod session;
 mod tensor;
 mod weights;
 

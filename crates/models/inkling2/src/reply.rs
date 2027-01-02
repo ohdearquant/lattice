@@ -9,17 +9,10 @@
 //! no field, because none of the template's opening patterns matches them. Inside a message only
 //! `<|end_message|>` ends it, so an opener written inside a body belongs to that body.
 
+use lattice_arch::decoder::ReplyField;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::__internal::token_ids_for_content;
 use lattice_tokenizer::BpeTokenizer;
-
-/// The field a generated token belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplyField {
-    Reasoning,
-    Content,
-    ToolCall,
-}
 
 /// The ids of the markers the split reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,13 +53,15 @@ impl ReplyMarkers {
         })
     }
 
-    fn opens(&self, id: u32) -> Option<ReplyField> {
+    /// The body that `id` opens, if it opens one: its field, or `None` for a tool call, which
+    /// is in neither.
+    fn opens(&self, id: u32) -> Option<Option<ReplyField>> {
         if id == self.thinking {
-            Some(ReplyField::Reasoning)
+            Some(Some(ReplyField::Reasoning))
         } else if id == self.text || id == self.tool_error || id == self.invoke_tool_text {
-            Some(ReplyField::Content)
+            Some(Some(ReplyField::Content))
         } else if id == self.invoke_tool_json {
-            Some(ReplyField::ToolCall)
+            Some(None)
         } else {
             None
         }
@@ -76,7 +71,8 @@ impl ReplyMarkers {
 /// The split's position in the generated ids.
 pub(crate) struct ReplySplit {
     markers: ReplyMarkers,
-    open: Option<ReplyField>,
+    /// The field of the open message body, or `None` outside a message.
+    open: Option<Option<ReplyField>>,
 }
 
 impl ReplySplit {
@@ -87,14 +83,15 @@ impl ReplySplit {
         }
     }
 
-    /// The field whose body `id` belongs to, or `None` for a marker and for a token in no field.
+    /// The field whose body `id` belongs to, or `None` for a marker, a tool call and a token in no
+    /// message.
     pub(crate) fn push(&mut self, id: u32) -> Option<ReplyField> {
         match self.open {
             Some(_) if id == self.markers.end_message => {
                 self.open = None;
                 None
             }
-            Some(field) => Some(field),
+            Some(field) => field,
             None => {
                 self.open = self.markers.opens(id);
                 None

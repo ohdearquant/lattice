@@ -6,10 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use lattice_arch::decoder::{
-    AcceptedToken, DecoderModel, DecoderSession, FinishDisposition, MetadataRequest, SelectOutcome,
-    SelectionCandidate, SelectionRequest, SessionRequest,
-};
+use lattice_arch::decoder::{DecoderModel, DecoderSession, ScoresSession, SessionRequest};
 use lattice_arch::family::{LoadRequest, Registry, ResolveKey};
 use lattice_arch::generation::GenerateConfig;
 use lattice_arch::inkling2_config::parse_config;
@@ -18,9 +15,9 @@ use lattice_inference_core::InferenceError;
 use lattice_tokenizer::BpeTokenizer;
 
 use crate::Inkling2PromptPart::{Text, Token};
+use crate::family::Scores;
 use crate::loader_tests::{checkpoint_tensors, safetensors, scratch_dir, write};
 use crate::reply::ReplyMarkers;
-use crate::session::Inkling2CpuSession;
 use crate::tests::{CONFIG, PROMPT, assert_close, model};
 use crate::{INKLING2, Inkling2CpuDecoder, Inkling2Model, Inkling2PromptPart};
 
@@ -79,13 +76,6 @@ fn by_hand(model: &Inkling2Model, prompt: &[u32], steps: usize) -> Vec<u32> {
 /// The smallest id of the synthetic vocabulary that `ids` does not contain.
 fn absent(ids: &[u32]) -> u32 {
     (0..37).find(|id| !ids.contains(id)).expect("an unused id")
-}
-
-fn candidate(outcome: SelectOutcome) -> SelectionCandidate {
-    match outcome {
-        SelectOutcome::Candidate(candidate) => candidate,
-        _ => panic!("selection without a grammar yields a candidate"),
-    }
 }
 
 fn assert_invalid(result: Result<impl Sized, InferenceError>, expected: &str) {
@@ -173,59 +163,19 @@ fn the_end_of_sequence_id_and_a_stop_id_end_generation_before_the_cap() {
 fn a_prompt_prefilled_in_chunks_leaves_the_logits_of_one_forward_call() {
     let m = model(3, 0.2);
     let whole = m.forward(&PROMPT, &mut m.new_cache()).expect("one call");
+    let request = SessionRequest::new(PROMPT.to_vec(), greedy(1), 1);
     for chunk in [1, 4, PROMPT.len(), 64] {
-        let mut session = Inkling2CpuSession::new(&m, PROMPT.to_vec(), 0.0, Some(1))
-            .expect("session")
-            .with_prefill_chunk(chunk);
+        let mut session = ScoresSession::new(Scores::new(&m), &request, chunk).expect("session");
         let stamp = session.prefill(&|| false).expect("prefill");
         assert_eq!(stamp.evaluated_len, PROMPT.len(), "chunk {chunk}");
-        assert_eq!(session.position(), PROMPT.len(), "chunk {chunk}");
         assert_close(session.logits(), &whole, 1e-5);
     }
 }
 
 #[test]
-fn a_cancellation_between_prefill_chunks_breaks_the_session() {
-    let m = model(3, 0.2);
+fn a_cancelled_generation_returns_an_interrupted_output() {
+    let decoder = Inkling2CpuDecoder::new(model(3, 0.2), tokenizer(), 1).expect("decoder");
     let config = greedy(4);
-
-    let mut session = Inkling2CpuSession::new(&m, PROMPT.to_vec(), 0.0, Some(1))
-        .expect("session")
-        .with_prefill_chunk(4);
-    // Polled before the prefill, then before the second and third of the three chunks.
-    let polls = Cell::new(0);
-    let cancel_at_third_poll = || {
-        polls.set(polls.get() + 1);
-        polls.get() >= 3
-    };
-    assert_eq!(
-        session
-            .prefill_interruptible(&cancel_at_third_poll)
-            .expect("an interrupted prefill is not an error"),
-        None
-    );
-    assert_eq!(polls.get(), 3);
-    assert_eq!(session.position(), 8);
-    assert_invalid(
-        session.select(&SelectionRequest::new(&config, &PROMPT)),
-        "broken",
-    );
-    assert_invalid(session.prefill(&|| false), "broken");
-    session
-        .finish(FinishDisposition::Poisoned)
-        .expect("a broken session finishes");
-
-    let mut session = Inkling2CpuSession::new(&m, PROMPT.to_vec(), 0.0, Some(1)).expect("session");
-    assert!(matches!(
-        session.prefill(&|| true),
-        Err(InferenceError::Inference(message)) if message.contains("before prefill")
-    ));
-    assert_eq!(session.position(), 0);
-    session
-        .prefill(&|| false)
-        .expect("a cancellation before the first chunk changes nothing");
-
-    let decoder = Inkling2CpuDecoder::new(m, tokenizer(), 1).expect("decoder");
     let output = decoder
         .generate_streaming_with_cancel(&PROMPT, &config, |_| true, || true)
         .expect("a cancelled generation returns");
@@ -235,76 +185,6 @@ fn a_cancellation_between_prefill_chunks_breaks_the_session() {
         .generate_streaming_with_cancel(&PROMPT, &config, |_| false, || false)
         .expect("a generation the caller stops returns");
     assert_eq!(output.stop_reason, Some(StopReason::Interrupt));
-}
-
-#[test]
-fn the_session_refuses_calls_out_of_order_and_after_finish() {
-    let m = model(3, 0.2);
-    let config = greedy(4);
-    let request = SelectionRequest::new(&config, &PROMPT);
-    let mut session = Inkling2CpuSession::new(&m, PROMPT.to_vec(), 0.0, Some(1)).expect("session");
-
-    assert_invalid(session.select(&request), "not prefilled");
-    session.prefill(&|| false).expect("prefill");
-    assert_invalid(session.prefill(&|| false), "prefill is out of order");
-
-    let first = candidate(session.select(&request).expect("select"));
-    assert_eq!(first.candidate_id, argmax(session.logits()));
-    assert_invalid(
-        session.metadata(
-            first.prediction,
-            first.candidate_id,
-            &MetadataRequest::disabled(),
-        ),
-        "disabled",
-    );
-    let metadata = session
-        .metadata(
-            first.prediction,
-            first.candidate_id,
-            &MetadataRequest::with_top_logprobs(2),
-        )
-        .expect("metadata");
-    assert_eq!(metadata.final_token_id, first.candidate_id);
-    assert_invalid(
-        session.metadata(first.prediction, 37, &MetadataRequest::with_top_logprobs(2)),
-        "outside the vocabulary",
-    );
-
-    assert_invalid(
-        session.decode(&AcceptedToken::new(37, first.prediction), &|| false),
-        "outside the vocabulary",
-    );
-    assert!(matches!(
-        session.decode(&AcceptedToken::new(first.candidate_id, first.prediction), &|| true),
-        Err(InferenceError::Inference(message)) if message.contains("before decode")
-    ));
-    assert_eq!(session.position(), PROMPT.len());
-    let stamp = session
-        .decode(
-            &AcceptedToken::new(first.candidate_id, first.prediction),
-            &|| false,
-        )
-        .expect("the refusals left the prediction live");
-    assert_eq!(stamp.evaluated_len, PROMPT.len() + 1);
-    assert!(
-        session
-            .decode(
-                &AcceptedToken::new(first.candidate_id, first.prediction),
-                &|| false
-            )
-            .is_err(),
-        "a consumed prediction is refused"
-    );
-    assert_eq!(session.position(), PROMPT.len() + 1);
-
-    let mask = |_: &mut [f32]| -> Result<(), InferenceError> { Ok(()) };
-    assert_invalid(session.select(&request.with_grammar_mask(&mask)), "grammar");
-
-    session.finish(FinishDisposition::Reusable).expect("finish");
-    assert_invalid(session.finish(FinishDisposition::Reusable), "finished");
-    assert_invalid(session.select(&request), "finished");
-    assert_invalid(session.prefill(&|| false), "finished");
 }
 
 #[test]

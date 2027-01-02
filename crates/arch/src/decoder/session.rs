@@ -1,21 +1,34 @@
-//! One generation request behind `lattice_arch::decoder::DecoderSession`: the prompt evaluated in
-//! chunks, then a sampled token and one forward pass per accepted token.
+//! One generation request over any decoder that returns a score for every vocabulary id: the prompt
+//! evaluated in chunks, then a sampled token and one evaluation per accepted token.
 
-use lattice_arch::__internal::{
-    check_prompt_not_empty, compute_step_logprobs, initial_rng_state, sample_full_logits,
-};
-use lattice_arch::decoder::{
+use super::{
     AcceptedToken, Cancellation, DecoderSession, ExecutionCapabilities, FinishDisposition,
     MetadataRequest, PredictionError, PredictionId, PredictionLedger, SelectOutcome,
-    SelectionCandidate, SelectionRequest, StepStamp, TokenMetadata,
+    SelectionCandidate, SelectionRequest, SessionRequest, StepStamp, TokenMetadata,
 };
-use lattice_inference_core::InferenceError;
+use crate::__internal::{
+    check_prompt_not_empty, compute_step_logprobs, initial_rng_state, sample_full_logits,
+};
+use crate::error::InferenceError;
 
-use crate::cache::Inkling2Cache;
-use crate::model::Inkling2Model;
+/// A decoder's state for one sequence of tokens: what a model supplies to generate through
+/// [`ScoresSession`].
+pub trait TokenScores {
+    /// Evaluates `tokens`, which is never empty, after every token evaluated so far, and returns
+    /// the scores (logits) of the token that follows the last one, one per vocabulary id.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the model reports. The sequence may then hold part of `tokens`, so the session
+    /// refuses every later call.
+    fn run(&mut self, tokens: &[u32]) -> Result<Vec<f32>, InferenceError>;
+}
 
-/// Prompt tokens per forward call during prefill. Cancellation is checked between calls.
-pub(crate) const PREFILL_CHUNK: usize = 64;
+impl<S: TokenScores + ?Sized> TokenScores for Box<S> {
+    fn run(&mut self, tokens: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        (**self).run(tokens)
+    }
+}
 
 /// Grammar masks, log-probabilities, stop strings and reasoning budgets are not supported, so
 /// the driver refuses a request that asks for any of them before the first session call.
@@ -25,9 +38,9 @@ const CAPABILITIES: ExecutionCapabilities = ExecutionCapabilities::none();
 enum Phase {
     /// Created: only `prefill` and `finish` are accepted.
     Fresh,
-    /// The logits of the next position are held for `select` and `metadata`.
+    /// The scores of the next position are held for `select` and `metadata`.
     Ready,
-    /// A forward call was cancelled or failed part way, so the cache holds part of it: only
+    /// An evaluation was cancelled or failed part way, so the sequence holds part of it: only
     /// `finish` is accepted.
     Broken,
     /// Finished: nothing is accepted.
@@ -39,19 +52,19 @@ impl Phase {
         match self {
             Self::Fresh => "not prefilled",
             Self::Ready => "ready",
-            Self::Broken => "broken by an interrupted or failed forward call",
+            Self::Broken => "broken by an interrupted or failed evaluation",
             Self::Finished => "finished",
         }
     }
 }
 
-/// A decoding session over a borrowed [`Inkling2Model`], owning its cache, the logits of the
-/// next position and its sampling state.
-pub(crate) struct Inkling2CpuSession<'model> {
-    model: &'model Inkling2Model,
-    cache: Inkling2Cache,
+/// A [`DecoderSession`] over a [`TokenScores`], owning the scores of the next position and the
+/// sampling state.
+pub struct ScoresSession<S> {
+    decoder: S,
     prompt_ids: Vec<u32>,
     logits: Vec<f32>,
+    position: usize,
     rng_state: u64,
     temperature: f32,
     ledger: PredictionLedger,
@@ -59,46 +72,40 @@ pub(crate) struct Inkling2CpuSession<'model> {
     prefill_chunk: usize,
 }
 
-impl<'model> Inkling2CpuSession<'model> {
-    /// A session for `prompt_ids` with an empty cache. `temperature` scales the log-probabilities
-    /// `metadata` reports; `seed` starts the sampler, from the clock when `None`.
+impl<S: TokenScores> ScoresSession<S> {
+    /// A session for `request` on `decoder`, which has evaluated nothing yet. The prompt is
+    /// evaluated `prefill_chunk` tokens at a time (at least one), and cancellation is checked
+    /// between chunks. The sampler starts from the request's seed, or from the clock without one.
     ///
     /// # Errors
     ///
     /// The prediction ledger's error when the process has no ledger identity left.
-    pub(crate) fn new(
-        model: &'model Inkling2Model,
-        prompt_ids: Vec<u32>,
-        temperature: f32,
-        seed: Option<u64>,
+    pub fn new(
+        decoder: S,
+        request: &SessionRequest,
+        prefill_chunk: usize,
     ) -> Result<Self, InferenceError> {
         Ok(Self {
-            model,
-            cache: model.new_cache(),
-            prompt_ids,
+            decoder,
+            prompt_ids: request.prompt_ids().to_vec(),
             logits: Vec::new(),
-            rng_state: initial_rng_state(seed),
-            temperature,
+            position: 0,
+            rng_state: initial_rng_state(request.config().seed),
+            temperature: request.config().temperature,
             ledger: PredictionLedger::new()?,
             phase: Phase::Fresh,
-            prefill_chunk: PREFILL_CHUNK,
+            prefill_chunk: prefill_chunk.max(1),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_prefill_chunk(mut self, tokens: usize) -> Self {
-        self.prefill_chunk = tokens.max(1);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn logits(&self) -> &[f32] {
+    /// The scores of the next position; empty before the prefill.
+    pub fn logits(&self) -> &[f32] {
         &self.logits
     }
 
-    #[cfg(test)]
-    pub(crate) fn position(&self) -> usize {
-        self.cache.position()
+    /// The number of tokens evaluated.
+    pub fn position(&self) -> usize {
+        self.position
     }
 
     fn require(&self, phase: Phase, call: &str) -> Result<(), InferenceError> {
@@ -112,12 +119,23 @@ impl<'model> Inkling2CpuSession<'model> {
         }
     }
 
-    /// Runs `tokens` after the cache and keeps the logits of the last one. A failed call leaves
-    /// part of it in the cache, so the session is broken.
+    /// Refuses a token the held scores have no entry for.
+    fn check_token(&self, token: u32) -> Result<(), InferenceError> {
+        let vocab = self.logits.len();
+        if token as usize >= vocab {
+            return Err(InferenceError::InvalidInput(format!(
+                "token {token} is outside the vocabulary of {vocab} tokens"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Evaluates `tokens` and keeps the scores. A failure breaks the session.
     fn run(&mut self, tokens: &[u32]) -> Result<(), InferenceError> {
-        match self.model.forward(tokens, &mut self.cache) {
+        match self.decoder.run(tokens) {
             Ok(logits) => {
                 self.logits = logits;
+                self.position += tokens.len();
                 Ok(())
             }
             Err(error) => {
@@ -128,13 +146,13 @@ impl<'model> Inkling2CpuSession<'model> {
     }
 }
 
-impl DecoderSession for Inkling2CpuSession<'_> {
+impl<S: TokenScores> DecoderSession for ScoresSession<S> {
     fn capabilities(&self) -> &ExecutionCapabilities {
         &CAPABILITIES
     }
 
-    /// Evaluates the prompt in chunks of up to [`PREFILL_CHUNK`] tokens. A cancellation seen
-    /// before the first chunk changes nothing; one seen between chunks breaks the session.
+    /// Evaluates the prompt in chunks. A cancellation seen before the first chunk changes
+    /// nothing; one seen between chunks breaks the session.
     fn prefill(&mut self, cancel: &dyn Cancellation) -> Result<StepStamp, InferenceError> {
         self.require(Phase::Fresh, "prefill")?;
         check_prompt_not_empty(self.prompt_ids.len())?;
@@ -142,23 +160,15 @@ impl DecoderSession for Inkling2CpuSession<'_> {
             return Err(InferenceError::Inference("cancelled before prefill".into()));
         }
         let prompt = std::mem::take(&mut self.prompt_ids);
-        let mut result = Ok(());
         for (index, chunk) in prompt.chunks(self.prefill_chunk).enumerate() {
             if index > 0 && cancel.is_cancelled() {
                 self.phase = Phase::Broken;
-                result = Err(InferenceError::Inference("cancelled during prefill".into()));
-                break;
+                return Err(InferenceError::Inference("cancelled during prefill".into()));
             }
-            result = self.run(chunk);
-            if result.is_err() {
-                break;
-            }
+            self.run(chunk)?;
         }
-        self.prompt_ids = prompt;
-        result?;
-        self.ledger.reset();
         self.phase = Phase::Ready;
-        Ok(StepStamp::new(self.cache.position(), None))
+        Ok(StepStamp::new(self.position, None))
     }
 
     fn prefill_interruptible(
@@ -178,7 +188,7 @@ impl DecoderSession for Inkling2CpuSession<'_> {
         }
     }
 
-    /// Consumes the accepted token's prediction and runs the token. A token outside the
+    /// Consumes the accepted token's prediction and evaluates the token. A token outside the
     /// vocabulary, a stale prediction and a cancellation are refused before anything changes.
     fn decode(
         &mut self,
@@ -186,28 +196,22 @@ impl DecoderSession for Inkling2CpuSession<'_> {
         cancel: &dyn Cancellation,
     ) -> Result<StepStamp, InferenceError> {
         self.require(Phase::Ready, "decode")?;
-        let vocab = self.model.config().unpadded_vocab_size;
-        if accepted.final_id as usize >= vocab {
-            return Err(InferenceError::InvalidInput(format!(
-                "token {} is outside the vocabulary of {vocab} tokens",
-                accepted.final_id
-            )));
-        }
+        self.check_token(accepted.final_id)?;
         if cancel.is_cancelled() {
             return Err(InferenceError::Inference("cancelled before decode".into()));
         }
         self.ledger.consume(accepted.prediction)?;
         self.run(&[accepted.final_id])?;
-        Ok(StepStamp::new(self.cache.position(), None))
+        Ok(StepStamp::new(self.position, None))
     }
 
-    /// Samples from the held logits with the request's sampling settings and opens the
+    /// Samples from the held scores with the request's sampling settings and opens the
     /// candidate's prediction. A grammar mask is refused: the session does not declare grammar.
     fn select(&mut self, request: &SelectionRequest<'_>) -> Result<SelectOutcome, InferenceError> {
         self.require(Phase::Ready, "select")?;
         if request.grammar_mask.is_some() {
             return Err(InferenceError::InvalidInput(
-                "grammar-constrained selection is not supported by the Inkling 2 session".into(),
+                "grammar-constrained selection is not supported by this session".into(),
             ));
         }
         let candidate = sample_full_logits(
@@ -239,12 +243,7 @@ impl DecoderSession for Inkling2CpuSession<'_> {
         if !self.ledger.is_live(prediction) {
             return Err(PredictionError::Stale.into());
         }
-        if final_token as usize >= self.logits.len() {
-            return Err(InferenceError::InvalidInput(format!(
-                "token {final_token} is outside the vocabulary of {} tokens",
-                self.logits.len()
-            )));
-        }
+        self.check_token(final_token)?;
         let (logprob, top) =
             compute_step_logprobs(&self.logits, final_token, self.temperature, top_n);
         Ok(TokenMetadata::new(prediction, final_token, logprob, top))
