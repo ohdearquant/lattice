@@ -23,6 +23,7 @@ workspace version; the workspace release notes are in
 
 ### Fixed
 
+- A vector with a NaN or an infinity is an error that names its text (`EmbedError::InferenceFailed`, in the browser an exception). `NativeEmbeddingService` used to return it as a result. The loaders already refuse weights that are not finite, so this is left for a model whose finite weights overflow during the calculation (closes #4159).
 - With the `metal-gpu` feature on macOS, threads that embed with one Qwen3-Embedding model use the GPU in the order in which they came. One thread with call after call could keep the others waiting, because a thread that releases a lock can take it again before those that wait for it (#4238).
 - Saved Qwen3-Embedding vectors carry the full identity of the model that made them, so vectors of another checkpoint or another configuration are no longer read back. Vectors saved by earlier versions are computed again once; the old `embed_qwen3-embedding-*.bin` files can be deleted (#4219).
 - `Int4Vector::from_f32` and `Int4Params::from_vector` keep the quantization levels of finite inputs whose largest magnitude exceeds `f32::MAX / 2`. The scale used to overflow to zero there and every value quantized to the same level. `Int4Vector::to_f32` dequantizes such a vector to finite values within `[-max_abs, max_abs]`. Inputs below that bound quantize and dequantize exactly as before (#3045).

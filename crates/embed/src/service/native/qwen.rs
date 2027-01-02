@@ -106,6 +106,7 @@ pub(super) fn encode_uncached(
             QwenEmbeddingBackend::Metal => EmbeddingBackend::Metal,
         }));
     }
+    super::check_finite(&embeddings)?;
     Ok((embeddings, backends))
 }
 

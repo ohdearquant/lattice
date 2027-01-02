@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::ModelConfig;
+use crate::service::EmbeddingService;
 use std::path::Path;
 
 #[path = "qwen_fixture.rs"]
@@ -60,6 +61,54 @@ async fn directory_qwen_keeps_the_native_vectors_eos_window_and_identity() {
         if !identified {
             assert!(matches!(got.identity, EmbeddingSpaceIdentity::Unavailable));
         }
+    }
+}
+
+/// The second call of each service finds the vector in the model's cache.
+#[tokio::test]
+async fn a_qwen_vector_with_a_nan_is_an_error_also_from_the_cache() {
+    #[cfg(target_os = "macos")]
+    let _guard = lattice_metal_runtime::measurement::gpu_test_lock();
+    let model = EmbeddingModel::Qwen3Embedding0_6B;
+    let dir = tempfile::tempdir().unwrap();
+    checkpoint(dir.path(), false);
+    let set = |file: &str, index: usize, value: f32| {
+        let path = dir.path().join(file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let header = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        bytes[8 + header + 4 * index..][..4].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+    };
+    // Token 3 ends every text and decides its vector. Its first value is the largest, and the
+    // norm weight of that column (after the table of 6 x 32 values) makes it infinite.
+    set("a.safetensors", 3 * 32, 100.0);
+    set("b.safetensors", 6 * 32, f32::MAX);
+
+    let text = ["a".to_owned()];
+    for mode in [IdentityMode::Full, IdentityMode::Header] {
+        let service = service(dir.path(), mode)
+            .without_saved_embeddings()
+            .unwrap();
+        for _ in 0..2 {
+            let role = EmbeddingRole::Generic;
+            for error in [
+                service.embed(&text, model).await.unwrap_err(),
+                service
+                    .embed_with_report(&text, model, role)
+                    .await
+                    .unwrap_err(),
+                service
+                    .embed_identified(&text, model, role)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("the vector of text 0 "),
+                    "{error}"
+                );
+            }
+        }
+        assert_eq!(service.cache_size(), 1, "{mode:?}");
     }
 }
 
