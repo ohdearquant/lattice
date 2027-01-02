@@ -140,12 +140,12 @@ With -p, the prompt is used literally and stdin is not read."#)]
         #[arg(long)]
         tokenizer_dir: Option<String>,
     },
-    /// Embed one literal text using a local BERT-compatible checkpoint
+    /// Embed one literal text using a local embedding checkpoint
     #[command(after_help = r#"Example:
   lattice embed --model /models/bge-small-en-v1.5 --text "Hello"
 
-Loads an existing local BERT-compatible checkpoint and uses the text literally,
-without a retrieval-role prefix. Writes the full embedding as one JSON array
+Loads BERT, EmbeddingGemma 2 or Qwen3-Embedding from a local directory. Uses the text
+literally without a retrieval-role prefix. Writes the full embedding as one JSON array
 followed by a newline on stdout."#)]
     Embed {
         #[command(flatten)]
@@ -463,8 +463,8 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         router_learn: bool,
         /// Directory to load the embedding model from, instead of the served
         /// model's own directory (ADR-094 decision 1, amendment 2): an
-        /// EmbeddingGemma 2 or BERT-family model for text, or a Qwen3.5
-        /// vision-language checkpoint for text and images.
+        /// EmbeddingGemma 2, Qwen3-Embedding or BERT-family model for text, or
+        /// a Qwen3.5 vision-language checkpoint for text and images.
         ///
         /// The last of these is required by `--router-state`, and the reason is a contradiction in
         /// the unamended design: routing applies adapters, adapters need the

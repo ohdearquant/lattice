@@ -14,7 +14,7 @@ categories = ["command-line-utilities", "web-programming::http-server"]
 default = ["download"]
 download = ["lattice-inference/download"]
 f16 = ["lattice-inference/f16"]
-metal-gpu = ["lattice-inference/metal-gpu", "lattice-model-embeddinggemma2/metal-gpu", "dep:lattice-fann", "dep:metal"]
+metal-gpu = ["lattice-inference/metal-gpu", "lattice-embed/metal-gpu", "dep:lattice-fann", "dep:metal"]
 mixture = ["lattice-inference/mixture", "dep:lattice-fann"]
 router-learning = ["mixture", "lattice-inference/router-learning"]
 test-utils = ["lattice-inference/test-utils"]
@@ -28,7 +28,7 @@ lattice-lora.workspace = true
 # with the facade, so the two crates release together (ADR-103 Amendment 4).
 lattice-inference = { version = "=0.25.0", path = "../inference", default-features = false, features = ["bert", "qwen3", "gemma4", "ernie45", "paddleocr-vl", "std", "serving-support", "image", "qwen35"] }
 lattice-model-io = { version = "0.25.0", path = "../model-io", default-features = false }
-lattice-model-embeddinggemma2 = { workspace = true, features = ["parallel"] }
+lattice-embed = { version = "=0.25.0", path = "../embed", default-features = false, features = ["serving-support", "parallel"] }
 lattice-model-inkling2 = { version = "0.25.0", path = "../models/inkling2" }
 lattice-model-qwen35 = { version = "0.25.0", path = "../models/qwen35", default-features = false }
 lattice-tokenizer = { version = "0.25.0", path = "../tokenizer", default-features = false, features = ["declared-patterns"] }

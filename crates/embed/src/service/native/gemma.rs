@@ -5,7 +5,7 @@ use super::{LoadPolicy, LoadedModel, snapshot_model_dir, token_count};
 use crate::model::{EmbeddingModel, ModelConfig};
 use crate::service::TokenCount;
 use lattice_arch::family::Backend;
-use lattice_inference_core::info;
+use lattice_inference_core::{InferenceError, info};
 use lattice_model_embeddinggemma2::{EmbeddingGemma2Embedder, EmbeddingGemma2Model};
 
 pub(super) fn load(
@@ -40,48 +40,26 @@ pub(super) fn load(
     })
 }
 
-/// The embeddings of one batch at `width` values each, with the backend that ran it, and the
-/// counts of the same tokens.
-#[expect(clippy::type_complexity, reason = "one caller takes it apart at once")]
+/// Encode once and pass each count to the caller that requested a report.
 pub(super) fn encode_batch(
     embedder: &EmbeddingGemma2Embedder,
     output_dim: Option<usize>,
     texts: &[&str],
-) -> Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>, Vec<TokenCount>), String> {
+    mut record: impl FnMut(TokenCount),
+) -> Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>), InferenceError> {
     let model = embedder.model();
     let mut batch = Vec::with_capacity(texts.len());
-    let mut counts = Vec::with_capacity(texts.len());
     for text in texts {
-        let (ids, text_counts) = model
-            .tokenize_with_counts(text)
-            .map_err(|e| e.to_string())?;
+        let (ids, text_counts) = model.tokenize_with_counts(text)?;
         batch.push(ids);
-        counts.push(token_count(text_counts));
+        record(token_count(text_counts));
     }
     let width = output_dim.unwrap_or_else(|| model.dimensions());
-    let (embeddings, backend) = embedder
-        .embed_ids_for_service(&batch, width)
-        .map_err(|e| e.to_string())?;
+    let (embeddings, backend) = embedder.embed_ids_for_service(&batch, width)?;
     let backend = match backend {
         Backend::Metal => Some(EmbeddingBackend::Metal),
         Backend::Cpu => Some(EmbeddingBackend::Cpu),
         _ => None,
     };
-    Ok((embeddings, backend, counts))
-}
-
-pub(super) fn count_batch(
-    embedder: &EmbeddingGemma2Embedder,
-    texts: &[&str],
-) -> Result<Vec<TokenCount>, String> {
-    texts
-        .iter()
-        .map(|text| {
-            embedder
-                .model()
-                .tokenize_with_counts(text)
-                .map(|(_, counts)| token_count(counts))
-                .map_err(|e| e.to_string())
-        })
-        .collect()
+    Ok((embeddings, backend))
 }

@@ -31,7 +31,7 @@ This codebase has **two** separately built HTTP servers with confusingly similar
   binary without an external auth layer (reverse proxy, firewall) in front -- `/metrics` exposes
   request volume/latency/error-rate shape to anyone who can reach the listening address. Both
   binaries also have a `POST /v1/embeddings` route. Both take a text model in `--embedding-model`
-  (EmbeddingGemma 2 or a BERT-family model), and `lattice serve` can also pool text and
+  (EmbeddingGemma 2, Qwen3-Embedding or a BERT-family model), and `lattice serve` can also pool text and
   inline-data-URI images through a loaded vision-language checkpoint. See
   [`docs/capability-matrix.md`](capability-matrix.md) for the request and response shapes and the
   error codes of `lattice_serve`.
@@ -143,7 +143,7 @@ pub fn router(state: AppState) -> Router {
 `GET /` and `GET /v1/models` return an engine-identity document and a single-entry OpenAI model
 list, respectively. `POST /v1/embeddings` is always routed, but needs an embedding checkpoint:
 either `--model` names an unquantized vision-language checkpoint, or `--embedding-model <DIR>` loads
-a model of its own: EmbeddingGemma 2, a BERT-family model or a vision-language checkpoint. Without either, every request to it returns 400 `vision_unsupported` (see "`POST /v1/embeddings`" below). The three `/v1/lora*` routes
+a model of its own: EmbeddingGemma 2, Qwen3-Embedding, a BERT-family model or a vision-language checkpoint. Without either, every request to it returns 400 `vision_unsupported` (see "`POST /v1/embeddings`" below). The three `/v1/lora*` routes
 are covered in "Resident LoRA adapters and per-request selection" below. `POST /v1/messages` takes
 requests in the Anthropic Messages format. The two `/v1/router` routes belong to a server started
 with `--router-state`. A checkpoint with a `decider_config.json` also gets `POST /v1/systemone`, see
@@ -589,6 +589,7 @@ Needs an embedding checkpoint. `--embedding-model <DIR>` loads one, and its `con
 | -------------------------------------------------- | --------------- | ------------------------------- |
 | EmbeddingGemma 2 (`model_type` `embedding_gemma2`) | text            | the model's own, omit the field |
 | a BERT-family model                                | text            | the model's own, omit the field |
+| Qwen3-Embedding (0.6B or 4B)                       | text            | the model's own, omit the field |
 | an unquantized Qwen3.5 vision-language model       | text and images | `mean_visual` or `last_token`   |
 
 Without the flag, an unquantized vision-language checkpoint in `--model` serves the route too (see "Extra
@@ -612,8 +613,15 @@ sent, so the words that the model expects in front of a question or a passage be
 
 - An image item answers 400 `vision_unsupported`, and a `pooling` field answers 400 `invalid_pooling`.
 - An empty text answers 400 `invalid_input`.
-- EmbeddingGemma 2 runs on the GPU in a macOS build with `metal-gpu`, which the released macOS program is, and on
-  the CPU elsewhere. A batch that fails on the GPU runs again on the CPU.
+- EmbeddingGemma 2 accepts up to 8,192 tokens, including the two wrapping tokens. On a Mac with
+  Metal it prefers the GPU. When the GPU is busy, up to two CPU jobs can run alongside it.
+  Count each text in blocks of 12 tokens, rounding each one up. A batch of at most nine blocks can use
+  a free CPU slot. Examples include a single 108-token text and nine texts of 12 tokens each.
+  Larger batches wait for their GPU turn. A failed GPU batch retries on CPU.
+- Qwen3-Embedding pools the last token. Its window includes the end token and is the smallest of
+  2,048 tokens, the tokenizer limit and the RoPE capacity. The server recognizes the 0.6B and 4B
+  embedding configurations by their width, layer count and vocabulary size. A Qwen3 generation
+  checkpoint is refused even in a directory named after an embedding model.
 
 ### A vision-language model
 

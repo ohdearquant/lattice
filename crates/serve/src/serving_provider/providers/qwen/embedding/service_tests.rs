@@ -1,7 +1,5 @@
 use crate::serve::embeddings::test_support::tiny_embedding_model;
-use crate::serving_embeddings::{
-    EmbeddingRepresentation, PooledEmbeddingHandle, PooledEmbeddingService,
-};
+use crate::serving_embeddings::{EmbeddingRepresentation, PooledEmbeddingHandle};
 use lattice_inference::forward::cpu_f16::PoolingStrategy;
 use lattice_tokenizer::Tokenizer as _;
 use std::sync::Arc;
@@ -9,8 +7,7 @@ use std::sync::Arc;
 #[test]
 fn pooled_handle_matches_legacy_model_operations() {
     let model = Arc::new(tiny_embedding_model());
-    let service: Arc<dyn PooledEmbeddingService> = model.clone();
-    let handle = PooledEmbeddingHandle::new(service);
+    let handle = PooledEmbeddingHandle::new(model.clone());
     let text = "ab";
     let pooling = PoolingStrategy::MeanVisualTokens;
 

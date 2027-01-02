@@ -4,7 +4,6 @@
 use self::vision::VisionRuntime;
 use crate::serve::route::{RouteRefusal, ServedRoute, select_route, select_standalone_route};
 use crate::serve::systemone::{DeciderConfig, SystemOneError, http::DeciderServing};
-use crate::serving_embeddings::PooledEmbeddingHandle;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
 use crate::serving_host::ServingHandle;
@@ -12,8 +11,7 @@ use crate::serving_host::ServingHandle;
 use crate::serving_provider::MAPPED_WEIGHTS_UNSUPPORTED;
 use crate::serving_provider::{
     CheckpointEvidence, ImplicitPooledEmbeddingPlan, LatticeOpenOptions, LatticeRoutePlan,
-    PooledEmbeddingLoadPlan, PooledEmbeddingProvider, RegisteredProvider, ServingEntry,
-    ServingProvider,
+    ServingEntry, ServingProvider,
 };
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_provider::{
@@ -28,7 +26,6 @@ use lattice_inference::model_format::{ModelFamily, ModelFormat};
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -305,50 +302,6 @@ impl ServingProvider for QwenProvider {
         options: StandaloneLoadOptions,
     ) -> Result<StandaloneLoadPlan, String> {
         qwen_standalone_plan(evidence, options)
-    }
-}
-
-impl RegisteredProvider for QwenProvider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        Some(self)
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn PooledEmbeddingProvider> {
-        Some(self)
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn crate::serving_provider::TextEmbeddingProvider> {
-        None
-    }
-}
-
-impl PooledEmbeddingProvider for QwenProvider {
-    fn name(&self) -> &'static str {
-        ServingProvider::name(self)
-    }
-
-    fn claims(&self, evidence: &CheckpointEvidence) -> bool {
-        ServingProvider::claims(self, evidence)
-    }
-
-    fn plan(&self, directory: PathBuf) -> Box<dyn PooledEmbeddingLoadPlan> {
-        Box::new(QwenPooledEmbeddingPlan { directory })
-    }
-}
-
-struct QwenPooledEmbeddingPlan {
-    directory: PathBuf,
-}
-
-impl PooledEmbeddingLoadPlan for QwenPooledEmbeddingPlan {
-    fn load(self: Box<Self>, identified: bool) -> Result<PooledEmbeddingHandle, InferenceError> {
-        let model = if identified {
-            embedding::EmbeddingModel::from_directory_identified(&self.directory)
-        } else {
-            embedding::EmbeddingModel::from_directory(&self.directory)
-        }
-        .map_err(InferenceError::InvalidInput)?;
-        Ok(PooledEmbeddingHandle::new(Arc::new(model)))
     }
 }
 

@@ -1985,6 +1985,7 @@ dependencies = [
  "image",
  "indexmap",
  "lattice-arch",
+ "lattice-embed",
  "lattice-fann",
  "lattice-inference",
  "lattice-inference-core",

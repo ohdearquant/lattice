@@ -1,5 +1,5 @@
 use super::*;
-use crate::serving_embeddings::{EmbeddingRepresentation, PooledEmbeddingService};
+use crate::serving_embeddings::EmbeddingRepresentation;
 
 fn qwen_representation(dimensions: usize) -> EmbeddingRepresentation {
     EmbeddingRepresentation {

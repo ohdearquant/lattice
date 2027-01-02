@@ -316,7 +316,6 @@ fn embed_items_refuses_an_image_over_the_serving_pixel_cap_before_embedding() {
 
 #[test]
 fn route_image_count_admits_an_image_over_the_chat_patch_budget() {
-    use crate::serving_embeddings::PooledEmbeddingService as _;
     // 32 * 32 = 1024 pre-merge patches: over the chat route's default of 256,
     // inside the embeddings route's default of 4096. A process that sets
     // LATTICE_EMBED_VISION_MAX_PATCHES below 1024 refuses it.
@@ -896,7 +895,6 @@ fn identified_provider_agrees_with_the_library_recipe() {
 
 #[test]
 fn pooled_plan_identifies_only_the_opt_in_load() {
-    use crate::serving_embeddings::PooledEmbeddingService;
     use crate::serving_provider::plan_pooled_embeddings;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -904,8 +902,7 @@ fn pooled_plan_identifies_only_the_opt_in_load() {
     let plan = || plan_pooled_embeddings(tmp.path()).unwrap();
     let plain = plan().load().unwrap();
     let handle = plan().load_identified().unwrap();
-    let clone = handle.clone();
-    let service: &dyn PooledEmbeddingService = &clone;
+    let service = handle.clone();
     let model = EmbeddingModel::from_directory_identified(tmp.path()).unwrap();
     let text = "abcd";
     let pool = PoolingStrategy::MeanVisualTokens;

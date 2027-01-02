@@ -7,7 +7,7 @@ use crate::serving_factory::ServingFactory;
 use crate::serving_host::ServingHandle;
 use crate::serving_provider::{
     CheckpointEvidence, ImplicitPooledEmbeddingPlan, LatticeOpenOptions, LatticeRoutePlan,
-    RegisteredProvider, ServingEntry, ServingProvider,
+    ServingEntry, ServingProvider,
 };
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_provider::{
@@ -203,20 +203,6 @@ impl ServingProvider for GemmaProvider {
         } else {
             super::qwen::qwen_standalone_plan(evidence, options)
         }
-    }
-}
-
-impl RegisteredProvider for GemmaProvider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        Some(self)
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn crate::serving_provider::PooledEmbeddingProvider> {
-        None
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn crate::serving_provider::TextEmbeddingProvider> {
-        None
     }
 }
 

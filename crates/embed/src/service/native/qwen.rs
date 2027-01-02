@@ -4,7 +4,7 @@ use super::identity::{self, EmbeddingBackend, EmbeddingSpaceIdentity, IdentityMo
 use super::{LoadPolicy, LoadedModel, snapshot_model_dir};
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
-use lattice_inference_core::{info, warn};
+use lattice_inference_core::{InferenceError, info, warn};
 use lattice_model_qwen3_embedding::{QwenEmbeddingBackend, QwenModel};
 use std::sync::Arc;
 
@@ -92,13 +92,14 @@ pub(super) fn save_cache(
 type VectorsAndBackends = (Vec<Vec<f32>>, Vec<Option<EmbeddingBackend>>);
 
 /// Embeds each text past the caches, with the backend that ran it.
-pub(super) fn encode_uncached(model: &QwenModel, texts: &[&str]) -> Result<VectorsAndBackends> {
+pub(super) fn encode_uncached(
+    model: &QwenModel,
+    texts: &[&str],
+) -> std::result::Result<VectorsAndBackends, InferenceError> {
     let mut embeddings = Vec::with_capacity(texts.len());
     let mut backends = Vec::with_capacity(texts.len());
     for text in texts {
-        let (vector, backend) = model
-            .encode_identified_uncached(text)
-            .map_err(|e| EmbedError::InferenceFailed(e.to_string()))?;
+        let (vector, backend) = model.encode_identified_uncached(text)?;
         embeddings.push(vector);
         backends.push(Some(match backend {
             QwenEmbeddingBackend::Cpu => EmbeddingBackend::Cpu,

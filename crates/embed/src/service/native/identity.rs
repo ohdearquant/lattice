@@ -1,6 +1,6 @@
 //! Declared native output identities bound to the successful load.
 
-#[cfg(feature = "bert")]
+#[cfg(any(feature = "bert", feature = "serving-support"))]
 mod bert;
 #[cfg(feature = "embeddinggemma2")]
 mod gemma;
@@ -9,7 +9,7 @@ mod qwen;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use bert::identify_bytes;
-#[cfg(feature = "bert")]
+#[cfg(any(feature = "bert", feature = "serving-support"))]
 pub(super) use bert::{identify, identify_bge_variant, identify_e5, identify_minilm, weight_mode};
 #[cfg(feature = "embeddinggemma2")]
 pub(super) use gemma::identify_gemma;
@@ -67,6 +67,36 @@ impl IdentityFamily {
 }
 
 impl LoadedModel {
+    pub(super) fn encode_identified(
+        &self,
+        views: &[&str],
+        identity: EmbeddingSpaceIdentity,
+        _mode: IdentityMode,
+        report_unbound: bool,
+    ) -> std::result::Result<IdentifiedEmbeddings, lattice_inference_core::InferenceError> {
+        #[cfg(feature = "qwen3-embedding")]
+        if let (Self::Qwen { model, .. }, IdentityMode::Full) = (self, _mode) {
+            let (embeddings, backends) = super::qwen::encode_uncached(model, views)?;
+            return Ok(IdentifiedEmbeddings {
+                embeddings,
+                identity,
+                backends,
+            });
+        }
+        let (embeddings, backend) = self.encode_batch_on(views)?;
+        let backend = if report_unbound || matches!(identity, EmbeddingSpaceIdentity::Known(_)) {
+            backend
+        } else {
+            None
+        };
+        let backends = vec![backend; embeddings.len()];
+        Ok(IdentifiedEmbeddings {
+            embeddings,
+            identity,
+            backends,
+        })
+    }
+
     pub(super) fn space_identity(&self, model: EmbeddingModel) -> Result<EmbeddingSpaceIdentity> {
         use IdentityFamily::*;
         #[allow(
@@ -74,7 +104,7 @@ impl LoadedModel {
             reason = "a build with one family has one arm besides the last"
         )]
         let identity = match (self, identity_family(model)) {
-            #[cfg(feature = "bert")]
+            #[cfg(any(feature = "bert", feature = "serving-support"))]
             (Self::Bert { identity, .. }, BertSmall | BertFull) => identity,
             #[cfg(feature = "qwen3-embedding")]
             (Self::Qwen { identity, .. }, Qwen) => identity,
@@ -145,37 +175,20 @@ impl NativeEmbeddingService {
         role: EmbeddingRole,
     ) -> Result<IdentifiedEmbeddings> {
         self.with_prepared(texts, model, role, |loaded, views| {
-            let identity = loaded.space_identity(model)?;
-            #[cfg(feature = "qwen3-embedding")]
-            if let (LoadedModel::Qwen { model, .. }, IdentityMode::Full) =
-                (loaded, self.identity_mode)
-            {
-                let (embeddings, backends) = super::qwen::encode_uncached(model, views)?;
-                return Ok(IdentifiedEmbeddings {
-                    embeddings,
-                    identity,
-                    backends,
-                });
-            }
-            let (embeddings, backend) = loaded
-                .encode_batch_on(views)
-                .map_err(EmbedError::InferenceFailed)?;
-            let backend = match &identity {
-                EmbeddingSpaceIdentity::Known(_) => backend,
-                EmbeddingSpaceIdentity::Unavailable => None,
-            };
-            let backends = vec![backend; embeddings.len()];
-            Ok(IdentifiedEmbeddings {
-                embeddings,
-                identity,
-                backends,
-            })
+            loaded
+                .encode_identified(
+                    views,
+                    loaded.space_identity(model)?,
+                    self.identity_mode,
+                    false,
+                )
+                .map_err(|e| EmbedError::InferenceFailed(e.to_string()))
         })
         .await
     }
 }
 
-fn digest_descriptor(
+pub(super) fn digest_descriptor(
     descriptor: Option<EmbeddingSpaceDescriptor>,
 ) -> std::result::Result<EmbeddingSpaceIdentity, String> {
     let Some(descriptor) = descriptor else {

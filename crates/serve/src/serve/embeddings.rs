@@ -1,36 +1,15 @@
 //! `POST /v1/embeddings` for both server binaries.
 //!
-//! The `lattice` binary serves text and image embeddings from a loaded Qwen3.5
-//! vision-language checkpoint, or text embeddings from a text model named by
-//! `--embedding-model` (EmbeddingGemma 2 or a BERT-family encoder). The
-//! standalone `lattice_serve` daemon has its own text-only wire contract for its
-//! `--embedding-model` (issue #584), which serves through
-//! `lattice_inference::model::bert::BertModel` rather than the vision-language loader
-//! (`crate::serving_provider::providers::qwen::embedding`).
-//!
-//! The two are intentionally independent code paths sharing only this file
-//! and the `ApiError` envelope: `lattice_serve`'s text-only route predates
-//! and is unrelated in scope to the vision-language loader, and reuses
-//! neither its model type nor its wire DTOs (`TextEmbeddingsRequest`/
-//! `TextEmbeddingsInput` below, vs. `EmbeddingsRequest`/`EmbeddingsInput` for
-//! the vision-language route).
-//!
-//! `TextEmbeddingsRequest`/`TextEmbeddingsInput`/`parse_embeddings_input`/
-//! `check_embeddings_model`/`build_embeddings_response` below are
-//! deliberately independent of `lattice-embed`'s `EmbeddingService` trait for
-//! the dependency-cycle reason the loader's module documents (`lattice-embed` already depends on
-//! `lattice-inference` for `BertModel`/`QwenModel`); they normalize the wire
-//! request and build the wire response, while the actual embedding compute
-//! is `lattice_inference::model::bert::BertModel`, called directly by
-//! `lattice_serve.rs`'s own handler.
+//! Both binaries use the synchronous directory entry points of lattice-embed for text.
+//! They keep distinct request schemas, admission order and model-name checks.
+//! The lattice CLI also accepts text and images together through its Qwen3.5 loader.
 
 use serde::{Deserialize, Serialize};
 
-use crate::serving_embeddings::{
-    PooledEmbeddingHandle, PooledEmbeddingService, TextEmbeddingHandle,
-};
+use crate::serving_embeddings::{PooledEmbeddingHandle, TextEmbeddingHandle, device};
 use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, IdentityMode};
 use lattice_arch::family::Backend;
+use lattice_embed::service::EmbeddingBackend;
 use lattice_inference::error::InferenceError;
 use lattice_inference::forward::cpu_f16::PoolingStrategy;
 
@@ -52,12 +31,7 @@ pub const MAX_EMBEDDING_INPUT_COUNT: usize = 4096;
 // Model loading and execution
 // ---------------------------------------------------------------------------
 
-/// `BertModel::from_directory`, which is what `lattice_serve` embeds through.
-/// That binary has no routing path today, so nothing compares against this
-/// value at startup. It is declared anyway for two reasons: it gives the
-/// comparison in `check_representation` a second value that is REAL rather
-/// than invented, and it means a later wiring of routing into that binary
-/// names its own loader instead of silently inheriting this module's.
+/// The historical BERT encoder identifier used in router representation comparisons.
 pub const BERT_ENCODER_LOADER: &str = "bert-encoder";
 /// Maps an [`InferenceError`] from the pooling machinery to the shared HTTP
 /// error envelope: caller-supplied-input problems (bad image geometry, empty
@@ -86,8 +60,7 @@ pub fn map_embedding_error(e: InferenceError) -> ApiError {
 /// `POST /v1/embeddings` request body.
 #[derive(Debug, Deserialize)]
 pub struct EmbeddingsRequest {
-    /// Requested model identifier; accepted and echoed back, not validated
-    /// against the loaded checkpoint (this server serves exactly one model).
+    /// Accepted for compatibility. The server responds with the loaded model's name.
     #[serde(default)]
     pub model: Option<String>,
     /// One item, or an array of items.
@@ -353,7 +326,15 @@ pub fn embed_items(
     items: Vec<NormalizedEmbeddingItem>,
     pooling: PoolingStrategy,
 ) -> Result<(Vec<EmbeddingDatum>, EmbeddingsUsage), ApiError> {
-    embed_pooled_service(embedder, items, pooling)
+    pooled_rows(embedder, items, |index, item| {
+        let vector = match item {
+            NormalizedEmbeddingItem::Text(text) => embedder.embed_text(text, pooling),
+            NormalizedEmbeddingItem::Image(bytes) => {
+                embedder.embed_image_best_effort(bytes, "", pooling)
+            }
+        }?;
+        Ok(datum(index, vector))
+    })
 }
 
 /// Runs normalized pooled inputs through a provider-owned embedding service.
@@ -363,7 +344,7 @@ pub fn embed_pooled_items(
     items: Vec<NormalizedEmbeddingItem>,
     pooling: PoolingStrategy,
 ) -> Result<(Vec<EmbeddingDatum>, EmbeddingsUsage), ApiError> {
-    embed_pooled_service(model, items, pooling)
+    embed_items(&model.inner, items, pooling)
 }
 
 /// Bind evidence to each individual forward, including vision fallback.
@@ -404,7 +385,7 @@ pub fn pooled_response(
         }));
     }
 
-    let (data, usage) = pooled_rows(model, items, |index, item| {
+    let (data, usage) = pooled_rows(&model.inner, items, |index, item| {
         let (vector, space, backend) = match item {
             NormalizedEmbeddingItem::Text(text) => model.embed_text_identified(text, pooling),
             NormalizedEmbeddingItem::Image(bytes) => model.embed_image_identified(bytes, pooling),
@@ -463,21 +444,9 @@ pub fn text_response(
     }
     let prompt_tokens = counts.iter().map(|counts| counts.embedded).sum();
     check_embeddings_total_tokens(prompt_tokens)?;
-    let (vectors, evidence) = if identify {
-        let (vectors, space, backend) = model
-            .encode_batch_identified(&texts)
-            .map_err(map_embedding_error)?;
-        (vectors, Some((space, backend)))
-    } else {
-        let vectors = model.encode_batch(&texts).map_err(map_embedding_error)?;
-        (vectors, None)
-    };
-    Ok(build_text_response(
-        model_id,
-        &vectors,
-        prompt_tokens as u64,
-        evidence,
-    ))
+    EncodedText::encode(model, &texts, identify)
+        .map(|result| result.into_response(model_id, prompt_tokens as u64))
+        .map_err(map_embedding_error)
 }
 
 fn datum(index: usize, embedding: Vec<f32>) -> EmbeddingDatum {
@@ -495,22 +464,8 @@ fn datum(index: usize, embedding: Vec<f32>) -> EmbeddingDatum {
     }
 }
 
-fn embed_pooled_service(
-    embedder: &dyn PooledEmbeddingService,
-    items: Vec<NormalizedEmbeddingItem>,
-    pooling: PoolingStrategy,
-) -> Result<(Vec<EmbeddingDatum>, EmbeddingsUsage), ApiError> {
-    pooled_rows(embedder, items, |index, item| {
-        let vector = match item {
-            NormalizedEmbeddingItem::Text(text) => embedder.embed_text(text, pooling),
-            NormalizedEmbeddingItem::Image(bytes) => embedder.embed_image(bytes, pooling),
-        }?;
-        Ok(datum(index, vector))
-    })
-}
-
 fn pooled_rows<Row>(
-    embedder: &dyn PooledEmbeddingService,
+    embedder: &EmbeddingModel,
     items: Vec<NormalizedEmbeddingItem>,
     encode: impl Fn(usize, &NormalizedEmbeddingItem) -> Result<Row, InferenceError>,
 ) -> Result<(Vec<Row>, EmbeddingsUsage), ApiError> {
@@ -601,7 +556,21 @@ pub fn check_pooled_embedding_total_tokens(
     embedder: &EmbeddingModel,
     items: &[NormalizedEmbeddingItem],
 ) -> Result<(), ApiError> {
-    check_pooled_service(embedder, items)
+    let max_context = embedder.max_context();
+    let mut total_tokens = 0usize;
+    for (index, item) in items.iter().enumerate() {
+        total_tokens += pooled_item_tokens(embedder, item, index, max_context)?;
+    }
+    if total_tokens > MAX_EMBEDDING_TOTAL_TOKENS {
+        return Err(ApiError::BadRequest {
+            message: format!(
+                "input has {total_tokens} total scaffold tokens across all items; maximum is \
+                 {MAX_EMBEDDING_TOTAL_TOKENS}"
+            ),
+            code: "batch_token_budget_exceeded",
+        });
+    }
+    Ok(())
 }
 
 /// Checks per-item windows and aggregate tokens through a pooled service.
@@ -610,11 +579,11 @@ pub fn check_pooled_service_total_tokens(
     model: &PooledEmbeddingHandle,
     items: &[NormalizedEmbeddingItem],
 ) -> Result<(), ApiError> {
-    check_pooled_service(model, items)
+    check_pooled_embedding_total_tokens(&model.inner, items)
 }
 
 fn pooled_item_tokens(
-    embedder: &dyn PooledEmbeddingService,
+    embedder: &EmbeddingModel,
     item: &NormalizedEmbeddingItem,
     index: usize,
     max_context: usize,
@@ -639,27 +608,6 @@ fn pooled_item_tokens(
     };
     check_item_fits_window(index, admission_count, max_context)?;
     Ok(real_count)
-}
-
-fn check_pooled_service(
-    embedder: &dyn PooledEmbeddingService,
-    items: &[NormalizedEmbeddingItem],
-) -> Result<(), ApiError> {
-    let max_context = embedder.max_context();
-    let mut total_tokens = 0usize;
-    for (index, item) in items.iter().enumerate() {
-        total_tokens += pooled_item_tokens(embedder, item, index, max_context)?;
-    }
-    if total_tokens > MAX_EMBEDDING_TOTAL_TOKENS {
-        return Err(ApiError::BadRequest {
-            message: format!(
-                "input has {total_tokens} total scaffold tokens across all items; maximum is \
-                 {MAX_EMBEDDING_TOTAL_TOKENS}"
-            ),
-            code: "batch_token_budget_exceeded",
-        });
-    }
-    Ok(())
 }
 
 /// Tiny end-to-end fixture: same shape as `pooled_embed`'s own unit tests
@@ -947,19 +895,8 @@ pub fn check_embeddings_total_tokens(total_tokens: usize) -> Result<(), ApiError
     Ok(())
 }
 
-/// Rejects a single `input` item whose pre-truncation (original) token count
-/// exceeds the loaded BERT model's `max_position_embeddings`, before the
-/// request reaches `BertModel::encode`/`encode_batch`.
-///
-/// Both `BertModel` encode paths silently diverge on an over-length item
-/// instead of raising a caller-visible error: the batched path
-/// (`encode_batch_packed`, `crates/inference/src/model/bert.rs`) clamps each
-/// item's length to `max_position_embeddings`, returning HTTP 200 for a
-/// vector computed from silently truncated text; the single-item path
-/// (`encode`) does not clamp before slicing its tokenizer output, and can
-/// panic in the `spawn_blocking` task instead. Calling this for every item
-/// before either path runs makes both cases the same caller-visible error
-/// instead of two different failure modes for the same oversized input.
+/// Reject a text longer than the loaded model's usable window. Check the count before
+/// truncation, since the IDs supplied to inference may already fit after truncation.
 ///
 /// # Errors
 ///
@@ -1168,6 +1105,47 @@ pub fn build_embeddings_response(
     build_text_response(model, embeddings, prompt_tokens, None)
 }
 
+/// One admitted text batch. Qwen3 can use a different backend for each row.
+#[doc(hidden)]
+pub struct EncodedText {
+    rows: Vec<Vec<f32>>,
+    evidence: Option<(EmbeddingSpaceIdentity, Vec<Option<EmbeddingBackend>>)>,
+}
+
+impl EncodedText {
+    /// Compute a batch inside the serving admission permit.
+    pub fn encode(
+        model: &TextEmbeddingHandle,
+        texts: &[String],
+        identify: bool,
+    ) -> Result<Self, InferenceError> {
+        if !identify {
+            return Ok(Self {
+                rows: model.encode_batch(texts)?,
+                evidence: None,
+            });
+        }
+        let batch = model.rows(texts)?;
+        if batch.embeddings.len() != texts.len() || batch.backends.len() != texts.len() {
+            return Err(InferenceError::Inference(
+                "embedding row count does not match input".to_string(),
+            ));
+        }
+        Ok(Self {
+            rows: batch.embeddings,
+            evidence: Some((batch.identity, batch.backends)),
+        })
+    }
+
+    /// Emit only the evidence the caller requested.
+    pub fn into_response(self, model: &str, prompt_tokens: u64) -> Value {
+        let (space, backends) = self.evidence.unzip();
+        text_rows(model, &self.rows, prompt_tokens, space, |i| {
+            backends.as_ref()?[i].map(device)
+        })
+    }
+}
+
 /// Add row evidence only for an identified text batch from a single model load.
 #[doc(hidden)]
 pub fn build_text_response(
@@ -1176,7 +1154,20 @@ pub fn build_text_response(
     prompt_tokens: u64,
     evidence: Option<(EmbeddingSpaceIdentity, Option<Backend>)>,
 ) -> Value {
-    let evidence = evidence.map(|(id, backend)| (wire_space(id), backend));
+    let (space, backend) = evidence.unzip();
+    text_rows(model, embeddings, prompt_tokens, space, |_| {
+        backend.flatten()
+    })
+}
+
+fn text_rows(
+    model: &str,
+    embeddings: &[Vec<f32>],
+    prompt_tokens: u64,
+    space: Option<EmbeddingSpaceIdentity>,
+    backend: impl Fn(usize) -> Option<Backend>,
+) -> Value {
+    let space = space.map(wire_space);
     let data: Vec<Value> = embeddings
         .iter()
         .enumerate()
@@ -1186,9 +1177,9 @@ pub fn build_text_response(
                 "embedding": embedding,
                 "index": index,
             });
-            if let Some((space, backend)) = &evidence {
+            if let Some(space) = &space {
                 row["space"] = space.clone();
-                if let Some(backend) = backend {
+                if let Some(backend) = backend(index) {
                     row["backend"] = json!(backend.name());
                 }
             }
@@ -1210,6 +1201,23 @@ pub fn build_text_response(
 mod identity_tests {
     use super::*;
     use lattice_arch::embedding_space::KnownEmbeddingSpaceId;
+
+    #[test]
+    fn one_text_batch_can_report_two_actual_devices() {
+        let response = EncodedText {
+            rows: vec![vec![1.0], vec![2.0]],
+            evidence: Some((
+                EmbeddingSpaceIdentity::Unavailable,
+                vec![Some(EmbeddingBackend::Metal), Some(EmbeddingBackend::Cpu)],
+            )),
+        }
+        .into_response("local", 7);
+        assert_eq!(response["data"][0]["backend"], "metal");
+        assert_eq!(response["data"][1]["backend"], "cpu");
+        assert_eq!(response["data"][1]["index"], 1);
+        assert_eq!(response["data"][1]["space"]["status"], "unavailable");
+        assert_eq!(response["usage"]["prompt_tokens"], 7);
+    }
 
     #[test]
     fn text_rows_omit_unknown_backend_and_never_promote_header_only_evidence() {

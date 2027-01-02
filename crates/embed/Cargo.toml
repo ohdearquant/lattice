@@ -38,20 +38,20 @@ lattice-simd = { workspace = true }
 # Embedding generation, pure Rust, from the model-family crates directly rather than
 # through the `lattice-inference` facade: one crate for each family feature below.
 # `f16` adds F8_E4M3/F8_E5M2 tensor loading (F16/BF16 load in every feature
-# set), so it stays requested here for an embedding checkpoint shipped in one of those
-# dtypes. `download` (ureq -> rustls -> ring) is deliberately OFF here: it does not
+# set). The bert and qwen35-vision features retain F8 through the model crates.
+# `download` (ureq -> rustls -> ring) is deliberately OFF here: it does not
 # compile to wasm32-unknown-unknown, ring's build script does not cross-compile to
 # aarch64-unknown-linux-gnu under a zig toolchain, and the embedding compute path does
 # not use it. This crate's own `download` feature (in `default`) turns it on. See issue #1095.
 lattice-model-io = { workspace = true, optional = true }
-lattice-model-bert = { workspace = true, optional = true, features = ["std", "f16"] }
+lattice-model-bert = { workspace = true, optional = true, features = ["std"] }
 lattice-model-qwen3-embedding = { workspace = true, optional = true }
 lattice-model-qwen35 = { workspace = true, optional = true, features = ["f16"] }
 lattice-model-embeddinggemma2 = { workspace = true, optional = true }
 lattice-compute = { version = "0.25.0", path = "../compute", default-features = false, optional = true }
 lattice-arch = { version = "0.25.0", path = "../arch", optional = true }
 lattice-tokenizer = { version = "0.25.0", path = "../tokenizer", default-features = false, optional = true }
-lattice-weights = { version = "0.25.0", path = "../weights", optional = true, features = ["f16"] }
+lattice-weights = { version = "0.25.0", path = "../weights", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # JS bindings for the `wasm` feature. Target-gated (this table only applies to
@@ -105,7 +105,7 @@ tracing = ["lattice-inference-core/tracing"]
 # that names the feature. `qwen35-vision` is `lattice_embed::vision`, the image embeddings of Qwen3.5,
 # and brings in the Qwen3.5 text generator.
 embeddinggemma2 = ["service", "dep:lattice-model-embeddinggemma2"]
-bert = ["service", "dep:lattice-model-bert", "dep:lattice-weights"]
+bert = ["service", "dep:lattice-model-bert", "lattice-model-bert/f16", "dep:lattice-weights"]
 qwen3-embedding = ["service", "dep:lattice-model-qwen3-embedding"]
 qwen35-vision = [
     "dep:lattice-model-qwen35",
@@ -113,6 +113,13 @@ qwen35-vision = [
     "dep:lattice-compute",
     "dep:lattice-tokenizer",
     "dep:lattice-weights",
+]
+# Internal synchronous directory access for the HTTP server and CLI. The server
+# controls F8 weight loading with its own f16 flag. Using bert here would enable
+# lattice-weights/f16 for every model in a server built without that flag.
+serving-support = [
+    "dep:lattice-model-bert", "dep:lattice-weights",
+    "embeddinggemma2", "lattice-model-embeddinggemma2/parallel", "qwen3-embedding",
 ]
 # All four families.
 native = ["embeddinggemma2", "bert", "qwen3-embedding", "qwen35-vision"]

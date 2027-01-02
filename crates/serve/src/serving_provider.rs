@@ -13,6 +13,7 @@ use crate::serving_factory::ServingFactory;
 use crate::serving_runtime_contract::WorkerMetadata;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_worker::{AffineWorker, StartupError, WorkerClient, WorkerOwner};
+use lattice_embed::{EmbeddingModel, NativeEmbeddingService};
 use lattice_inference::error::InferenceError;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::forward::metal_qwen35::MetalQwen35State;
@@ -86,21 +87,21 @@ impl CheckpointEvidence {
     }
 }
 
+fn read_config(directory: &Path) -> Option<serde_json::Value> {
+    let text = lattice_weights::bounded_config::read_config_json_bounded(
+        &directory.join("config.json"),
+        "config.json",
+    )
+    .ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Inspect a checkpoint directory without turning probe failures into errors.
 #[doc(hidden)]
 pub fn inspect_checkpoint(directory: &Path) -> CheckpointEvidence {
     let format = lattice_inference::model_format::detect_format(directory);
-    let model_type = lattice_weights::bounded_config::read_config_json_bounded(
-        &directory.join("config.json"),
-        "config.json",
-    )
-    .ok()
-    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    .and_then(|root| {
-        root.get("model_type")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    });
+    let model_type =
+        read_config(directory).and_then(|root| root.get("model_type")?.as_str().map(str::to_owned));
 
     CheckpointEvidence {
         directory: directory.to_path_buf(),
@@ -173,40 +174,117 @@ impl std::fmt::Display for EmbeddingSelectionError {
 
 impl std::error::Error for EmbeddingSelectionError {}
 
-/// Opaque pooled embedding load plan selected from checkpoint evidence.
+/// A local Qwen3.5 vision-language directory.
 #[doc(hidden)]
-pub struct PooledEmbeddingPlan {
-    inner: Box<dyn PooledEmbeddingLoadPlan>,
-}
+pub struct PooledEmbeddingPlan(PathBuf);
 
 impl PooledEmbeddingPlan {
     /// Loads the pooled service without computing a space identity.
     pub fn load(self) -> Result<PooledEmbeddingHandle, InferenceError> {
-        self.inner.load(false)
+        self.open(false)
     }
 
     /// Loads the pooled service and reads the weights once more for full identity evidence.
     pub fn load_identified(self) -> Result<PooledEmbeddingHandle, InferenceError> {
-        self.inner.load(true)
+        self.open(true)
+    }
+
+    fn open(self, identified: bool) -> Result<PooledEmbeddingHandle, InferenceError> {
+        use providers::qwen::embedding::EmbeddingModel;
+        let model = if identified {
+            EmbeddingModel::from_directory_identified(&self.0)
+        } else {
+            EmbeddingModel::from_directory(&self.0)
+        }
+        .map_err(InferenceError::InvalidInput)?;
+        Ok(PooledEmbeddingHandle::new(Arc::new(model)))
     }
 }
 
-/// Opaque text embedding load plan selected from checkpoint evidence.
+#[derive(Debug, PartialEq, Eq)]
+enum TextFamily {
+    Bert,
+    Native(EmbeddingModel),
+    UnsupportedQwen3,
+}
+
+fn text_family(directory: &Path) -> Option<TextFamily> {
+    let config = read_config(directory)?;
+    let model = match config.get("model_type")?.as_str()? {
+        "bert" | "xlm-roberta" => return Some(TextFamily::Bert),
+        "embedding_gemma2" => EmbeddingModel::EmbeddingGemma2,
+        // The generation and embedding configs both declare Qwen3ForCausalLM.
+        // Match the embedding vocabulary as well as the size, even in a renamed directory.
+        "qwen3" => match (
+            config["hidden_size"].as_u64(),
+            config["num_hidden_layers"].as_u64(),
+            config["vocab_size"].as_u64(),
+        ) {
+            (Some(1024), Some(28), Some(151_669)) => EmbeddingModel::Qwen3Embedding0_6B,
+            (Some(2560), Some(36), Some(151_665)) => EmbeddingModel::Qwen3Embedding4B,
+            _ => return Some(TextFamily::UnsupportedQwen3),
+        },
+        _ => return None,
+    };
+    Some(TextFamily::Native(model))
+}
+
+/// A local text checkpoint and its optional pooling override.
 #[doc(hidden)]
 pub struct TextEmbeddingPlan {
-    inner: Box<dyn TextEmbeddingLoadPlan>,
+    directory: PathBuf,
+    family: TextFamily,
+    pooling_override: Option<String>,
 }
 
 impl TextEmbeddingPlan {
-    /// Loads the selected provider's text embedding service.
+    /// Loads without reading the weights for space identity.
     pub fn load(self) -> Result<TextEmbeddingHandle, String> {
-        self.inner.load(false)
+        self.open(false)
     }
 
     /// Binds the text space at load, reading the same open weights once more
     /// for Full evidence when a configuration file is present.
     pub fn load_identified(self) -> Result<TextEmbeddingHandle, String> {
-        self.inner.load(true)
+        self.open(true)
+    }
+
+    fn open(self, identified: bool) -> Result<TextEmbeddingHandle, String> {
+        let pooling = self.pooling_override.as_deref();
+        let model = match self.family {
+            TextFamily::Bert => return providers::bert::load(&self.directory, pooling, identified),
+            TextFamily::Native(model) => model,
+            TextFamily::UnsupportedQwen3 => return Err(
+                "Qwen3 generation and unknown configurations are unsupported. Use Qwen3-Embedding-0.6B or Qwen3-Embedding-4B".into(),
+            ),
+        };
+        let (name, required, loader) = if model == EmbeddingModel::EmbeddingGemma2 {
+            ("EmbeddingGemma 2", "mean", "embeddinggemma2-safetensors")
+        } else {
+            (
+                "Qwen3-Embedding",
+                "last_token",
+                "qwen3-embedding-safetensors",
+            )
+        };
+        if let Some(pooling) = pooling
+            && pooling != required
+        {
+            return Err(format!(
+                "invalid --embedding-pooling '{pooling}'; {name} takes '{required}' only"
+            ));
+        }
+        let path = self.directory.display();
+        eprintln!("Loading {name} from {path} ...");
+        let loaded = NativeEmbeddingService::load_directory(model, &self.directory, identified)
+            .map_err(|error| format!("embedding model load failed ({path}): {error}"))?;
+        let dimensions = loaded.dimensions();
+        if let Some(backend) = loaded.gemma_backend() {
+            eprintln!("{name} ready (backend={backend}, dimensions={dimensions})");
+        } else {
+            eprintln!("{name} ready (dimensions={dimensions})");
+        }
+        Ok(TextEmbeddingHandle::new(loaded, loader))
     }
 }
 
@@ -268,73 +346,36 @@ pub(crate) trait LatticeRoutePlan {
     ) -> Result<crate::serving_host::ServingHandle, String>;
 }
 
-pub(crate) trait RegisteredProvider: Sync {
-    fn generation(&self) -> Option<&dyn ServingProvider>;
-    fn pooled_embeddings(&self) -> Option<&dyn PooledEmbeddingProvider>;
-    fn text_embeddings(&self) -> Option<&dyn TextEmbeddingProvider>;
-}
-
-pub(crate) trait PooledEmbeddingProvider: Sync {
-    fn name(&self) -> &'static str;
-    fn claims(&self, evidence: &CheckpointEvidence) -> bool;
-    fn plan(&self, directory: PathBuf) -> Box<dyn PooledEmbeddingLoadPlan>;
-}
-
-pub(crate) trait PooledEmbeddingLoadPlan {
-    fn load(self: Box<Self>, identified: bool) -> Result<PooledEmbeddingHandle, InferenceError>;
-}
-
-pub(crate) trait TextEmbeddingProvider: Sync {
-    fn name(&self) -> &'static str;
-    fn claims(&self, evidence: &CheckpointEvidence) -> bool;
-    fn plan(
-        &self,
-        directory: PathBuf,
-        pooling_override: Option<String>,
-    ) -> Box<dyn TextEmbeddingLoadPlan>;
-}
-
-pub(crate) trait TextEmbeddingLoadPlan {
-    fn load(self: Box<Self>, identified: bool) -> Result<TextEmbeddingHandle, String>;
-}
-
 /// Plans a pooled embedding load from a checkpoint directory.
 #[doc(hidden)]
 pub fn plan_pooled_embeddings(
     directory: &Path,
 ) -> Result<PooledEmbeddingPlan, EmbeddingSelectionError> {
-    let evidence = inspect_checkpoint(directory);
-    let provider =
-        select_pooled_with_registry(&evidence, &providers::PROVIDERS, &providers::QWEN_PROVIDER)?;
-    Ok(PooledEmbeddingPlan {
-        inner: provider.plan(evidence.directory),
-    })
+    Ok(PooledEmbeddingPlan(directory.to_owned()))
 }
 
-/// Plans a text embedding load from a checkpoint directory.
+/// The text-only entry points retain the BERT loader for older directories without a type.
 #[doc(hidden)]
 pub fn plan_text_embeddings(
     directory: &Path,
     pooling_override: Option<String>,
 ) -> Result<TextEmbeddingPlan, EmbeddingSelectionError> {
-    let evidence = inspect_checkpoint(directory);
-    let provider =
-        select_text_with_registry(&evidence, &providers::PROVIDERS, &providers::BERT_PROVIDER)?;
     Ok(TextEmbeddingPlan {
-        inner: provider.plan(evidence.directory, pooling_override),
+        directory: directory.to_owned(),
+        family: text_family(directory).unwrap_or(TextFamily::Bert),
+        pooling_override,
     })
 }
 
-/// As [`plan_text_embeddings`] with the model's own pooling, or `None` when the checkpoint's model
-/// type belongs to no text embedding model.
+/// In the mixed route an unclaimed directory still goes to the Qwen3.5 pooled loader.
 #[doc(hidden)]
 pub fn plan_claimed_text_embeddings(
     directory: &Path,
 ) -> Result<Option<TextEmbeddingPlan>, EmbeddingSelectionError> {
-    let evidence = inspect_checkpoint(directory);
-    let provider = claimed_text_provider(&evidence, &providers::PROVIDERS)?;
-    Ok(provider.map(|provider| TextEmbeddingPlan {
-        inner: provider.plan(evidence.directory, None),
+    Ok(text_family(directory).map(|family| TextEmbeddingPlan {
+        directory: directory.to_owned(),
+        family,
+        pooling_override: None,
     }))
 }
 
@@ -723,7 +764,7 @@ pub(crate) trait ServingProvider: Sync {
 }
 
 pub(crate) struct ProviderRegistry<'a> {
-    providers: &'a [&'a dyn RegisteredProvider],
+    providers: &'a [&'a dyn ServingProvider],
     legacy_generation: &'a dyn ServingProvider,
 }
 
@@ -745,17 +786,18 @@ pub(crate) fn select_with_registry<'a>(
     entry: ServingEntry,
     registry: &ProviderRegistry<'a>,
 ) -> Result<SelectedProvider<'a>, SelectionError> {
-    let provider = match unique_claim(
-        registry
-            .providers
-            .iter()
-            .filter_map(|provider| provider.generation()),
-        |provider| provider.claims(&evidence),
-        ServingProvider::name,
-    ) {
-        Ok(Some(provider)) => provider,
-        Ok(None) => registry.legacy_generation,
-        Err(claimants) => {
+    let claims: Vec<_> = registry
+        .providers
+        .iter()
+        .copied()
+        .filter(|provider| provider.claims(&evidence))
+        .collect();
+    let provider = match claims.as_slice() {
+        [] => registry.legacy_generation,
+        [one] => *one,
+        _ => {
+            let mut claimants: Vec<_> = claims.into_iter().map(ServingProvider::name).collect();
+            claimants.sort_unstable();
             return Err(SelectionError::Ambiguous {
                 directory: evidence.directory.clone(),
                 claimants,
@@ -791,65 +833,6 @@ pub(crate) fn select_with_registry<'a>(
         lattice_plan,
         lattice_reasoning_budget: None,
     })
-}
-
-fn unique_claim<'a, T: ?Sized>(
-    providers: impl Iterator<Item = &'a T>,
-    claims: impl Fn(&T) -> bool,
-    name: impl Fn(&T) -> &'static str,
-) -> Result<Option<&'a T>, Vec<&'static str>> {
-    let claimants = providers
-        .filter(|provider| claims(provider))
-        .collect::<Vec<_>>();
-    if claimants.len() > 1 {
-        let mut names = claimants
-            .iter()
-            .map(|provider| name(provider))
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        return Err(names);
-    }
-    Ok(claimants.into_iter().next())
-}
-
-fn select_pooled_with_registry<'a>(
-    evidence: &CheckpointEvidence,
-    providers: &'a [&'a dyn RegisteredProvider],
-    legacy: &'a dyn PooledEmbeddingProvider,
-) -> Result<&'a dyn PooledEmbeddingProvider, EmbeddingSelectionError> {
-    match unique_claim(
-        providers
-            .iter()
-            .filter_map(|provider| provider.pooled_embeddings()),
-        |provider| provider.claims(evidence),
-        PooledEmbeddingProvider::name,
-    ) {
-        Ok(Some(provider)) => Ok(provider),
-        Ok(None) => Ok(legacy),
-        Err(providers) => Err(EmbeddingSelectionError::Ambiguous { providers }),
-    }
-}
-
-fn select_text_with_registry<'a>(
-    evidence: &CheckpointEvidence,
-    providers: &'a [&'a dyn RegisteredProvider],
-    legacy: &'a dyn TextEmbeddingProvider,
-) -> Result<&'a dyn TextEmbeddingProvider, EmbeddingSelectionError> {
-    Ok(claimed_text_provider(evidence, providers)?.unwrap_or(legacy))
-}
-
-fn claimed_text_provider<'a>(
-    evidence: &CheckpointEvidence,
-    providers: &'a [&'a dyn RegisteredProvider],
-) -> Result<Option<&'a dyn TextEmbeddingProvider>, EmbeddingSelectionError> {
-    unique_claim(
-        providers
-            .iter()
-            .filter_map(|provider| provider.text_embeddings()),
-        |provider| provider.claims(evidence),
-        TextEmbeddingProvider::name,
-    )
-    .map_err(|providers| EmbeddingSelectionError::Ambiguous { providers })
 }
 
 #[cfg(test)]

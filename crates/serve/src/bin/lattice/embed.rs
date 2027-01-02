@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[derive(clap::Args, Debug)]
 pub(super) struct Args {
-    /// Existing local checkpoint directory of a BERT-family model or EmbeddingGemma 2
+    /// Local directory of a BERT-family model, EmbeddingGemma 2 or Qwen3-Embedding
     #[arg(long, value_name = "DIR")]
     pub(super) model: PathBuf,
     /// One literal text to embed, without reading stdin or adding a role prefix.

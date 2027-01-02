@@ -1,156 +1,3 @@
-use crate::serving_embeddings::{
-    EmbeddingRepresentation, IdentifiedTextBatch, TextEmbeddingHandle, TextEmbeddingService,
-    TokenCounts,
-};
-use crate::serving_provider::{
-    CheckpointEvidence, RegisteredProvider, TextEmbeddingLoadPlan, TextEmbeddingProvider,
-};
-use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, KnownEmbeddingSpaceId};
-use lattice_inference::error::InferenceError;
-use lattice_model_embeddinggemma2::{EmbeddingGemma2Embedder, EmbeddingGemma2Model};
-use sha2::{Digest, Sha256};
-use std::path::PathBuf;
-use std::sync::Arc;
-
-const LOADER_FORMAT: &str = "embeddinggemma2-safetensors";
-
-pub(in crate::serving_provider) struct EmbeddingGemma2Provider;
-
-impl RegisteredProvider for EmbeddingGemma2Provider {
-    fn generation(&self) -> Option<&dyn crate::serving_provider::ServingProvider> {
-        None
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn crate::serving_provider::PooledEmbeddingProvider> {
-        None
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn TextEmbeddingProvider> {
-        Some(self)
-    }
-}
-
-impl TextEmbeddingProvider for EmbeddingGemma2Provider {
-    fn name(&self) -> &'static str {
-        "embeddinggemma2"
-    }
-
-    fn claims(&self, evidence: &CheckpointEvidence) -> bool {
-        evidence.model_type.as_deref() == Some("embedding_gemma2")
-    }
-
-    fn plan(
-        &self,
-        directory: PathBuf,
-        pooling_override: Option<String>,
-    ) -> Box<dyn TextEmbeddingLoadPlan> {
-        Box::new(Plan {
-            directory,
-            pooling_override,
-        })
-    }
-}
-
-struct Plan {
-    directory: PathBuf,
-    pooling_override: Option<String>,
-}
-
-impl TextEmbeddingLoadPlan for Plan {
-    fn load(self: Box<Self>, identified: bool) -> Result<TextEmbeddingHandle, String> {
-        if let Some(pooling) = self.pooling_override.as_deref()
-            && pooling != "mean"
-        {
-            return Err(format!(
-                "invalid --embedding-pooling '{pooling}'; EmbeddingGemma 2 takes 'mean' only"
-            ));
-        }
-        let directory = self.directory.display();
-        eprintln!("Loading EmbeddingGemma 2 from {directory} ...");
-        let model = if identified {
-            EmbeddingGemma2Model::from_model_dir_with_full_report(&self.directory, &mut |_| {})
-        } else {
-            EmbeddingGemma2Model::from_model_dir(&self.directory)
-        }
-        .map_err(|error| format!("embedding model load failed ({directory}): {error}"))?;
-        let identity = match model.embedding_space_descriptor(None) {
-            Some(descriptor) => {
-                let canonical = descriptor
-                    .canonical_bytes()
-                    .map_err(|error| error.to_string())?;
-                EmbeddingSpaceIdentity::Known(KnownEmbeddingSpaceId::from_digest(
-                    descriptor.mode,
-                    Sha256::digest(canonical).into(),
-                ))
-            }
-            None => EmbeddingSpaceIdentity::Unavailable,
-        };
-        let embedder = EmbeddingGemma2Embedder::new(model);
-        eprintln!(
-            "EmbeddingGemma 2 ready (backend={}, dimensions={})",
-            embedder.backend(),
-            embedder.model().dimensions()
-        );
-        Ok(TextEmbeddingHandle::new(Arc::new(Service {
-            embedder,
-            identity,
-        })))
-    }
-}
-
-struct Service {
-    embedder: EmbeddingGemma2Embedder,
-    identity: EmbeddingSpaceIdentity,
-}
-
-impl TextEmbeddingService for Service {
-    fn representation(&self) -> EmbeddingRepresentation {
-        EmbeddingRepresentation {
-            loader_format: LOADER_FORMAT,
-            dimensions: self.embedder.model().dimensions(),
-        }
-    }
-
-    fn max_context(&self) -> usize {
-        self.embedder.model().max_tokens().unwrap_or(usize::MAX)
-    }
-
-    fn count_batch(&self, input: &[String]) -> Vec<TokenCounts> {
-        input
-            .iter()
-            .map(|text| {
-                // Only a model without a tokenizer fails here, and encoding the batch reports it.
-                self.embedder.model().tokenize_with_counts(text).map_or(
-                    TokenCounts {
-                        pre_truncation: 0,
-                        embedded: 0,
-                    },
-                    |(_, counts)| TokenCounts {
-                        pre_truncation: counts.before_truncation,
-                        embedded: counts.embedded,
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError> {
-        Ok(self.embedder.embed_texts(input)?.0)
-    }
-
-    fn encode_batch_identified(
-        &self,
-        input: &[String],
-    ) -> Result<IdentifiedTextBatch, InferenceError> {
-        if input.is_empty() {
-            return Ok((Vec::new(), EmbeddingSpaceIdentity::Unavailable, None));
-        }
-        let (vectors, backend) = self.embedder.embed_texts(input)?;
-        Ok((vectors, self.identity.clone(), Some(backend)))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use crate::serving_provider::{plan_claimed_text_embeddings, plan_text_embeddings};
     use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, IdentityMode};
@@ -176,6 +23,20 @@ mod tests {
         );
         assert_eq!(service.representation().dimensions, 768);
         assert_eq!(service.max_context(), 8192);
+        let long = "a".repeat(8193);
+        let count = service.count_batch(std::slice::from_ref(&long))[0];
+        assert!(count.pre_truncation > service.max_context());
+        assert_eq!(count.embedded, service.max_context());
+        let err = crate::serve::embeddings::text_response(
+            &service,
+            vec![crate::serve::embeddings::NormalizedEmbeddingItem::Text(
+                long,
+            )],
+            "local",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "context_length_exceeded");
 
         let model = EmbeddingGemma2Model::from_model_dir(dir.path()).unwrap();
         for (text, counts) in input.iter().zip(service.count_batch(&input)) {
