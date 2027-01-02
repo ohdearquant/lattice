@@ -58,10 +58,17 @@ fn check_prompt_not_empty_allows_nonzero() {
 }
 
 #[test]
-fn generation_seed_mapping_preserves_explicit_seed_values() {
-    for (seed, expected) in [(0, 1), (1, 1), (17, 17), (u64::MAX, u64::MAX)] {
+fn a_request_and_a_sampler_start_from_the_same_mixed_seed() {
+    // The first SplitMix64 outputs for these seeds, computed outside this crate.
+    for (seed, expected) in [
+        (0, 0xe220_a839_7b1d_cdaf),
+        (1, 0x910a_2dec_8902_5cc1),
+        (u64::MAX, 0xe4d9_7177_1b65_2c20),
+    ] {
         assert_eq!(initial_rng_state(Some(seed)), expected);
+        assert_eq!(crate::sampling::seeded_state(seed), expected);
     }
+    assert_ne!(initial_rng_state(None), 0);
 }
 
 #[test]

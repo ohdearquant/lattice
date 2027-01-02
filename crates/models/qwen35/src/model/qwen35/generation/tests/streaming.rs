@@ -1137,8 +1137,8 @@ fn cold_preflight_seed_and_temperature_match_between_generation_entries() {
     let model = build_tiny_sampling_model();
     let seed_a = 0x0123_4567_89ab_cdef;
     let seed_b = 0xfedc_ba98_7654_3210;
-    let expected_a = [1, 1, 2, 1, 1, 1, 1, 3, 1, 1, 2, 1];
-    let expected_b = [1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    let expected_a = [1, 1, 1, 1, 1, 3, 1, 1, 1, 2, 2, 2];
+    let expected_b = [1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1];
     assert_ne!(expected_a, expected_b);
     assert!(expected_a.iter().any(|&id| id != 1));
     assert_eq!(model.tokenizer.tokenize("a").real_length, 1);

@@ -150,6 +150,20 @@ impl CandidateSet {
         }
     }
 
+    /// Whether a NaN is among the candidates, or their highest logit is not finite.
+    /// Such a set has no usable probabilities, so its `argmax` is the answer and no
+    /// random number may be drawn for it.
+    pub fn is_damaged(&self) -> bool {
+        let mut max = f32::NEG_INFINITY;
+        for c in &self.candidates {
+            if c.logit.is_nan() {
+                return true;
+            }
+            max = max.max(c.logit);
+        }
+        !max.is_finite()
+    }
+
     /// Return the token_id of the candidate with the highest logit.
     ///
     /// On an all-masked compact set every logit is `f32::NEG_INFINITY`, so the
@@ -470,6 +484,26 @@ pub fn xorshift64_next(state: &mut u64) -> u64 {
     x
 }
 
+/// One step of SplitMix64. Inputs that lie close together give results that do not.
+#[doc(hidden)]
+pub fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The first state of [`xorshift64_next`] for the seed of a request.
+///
+/// The seed is mixed because that generator moves the few set bits of a small number only a little:
+/// without it every seed below 1,024 starts with a draw of exactly 0, which is the most likely word.
+/// One seed mixes to zero, the state the generator never leaves, and takes 1 instead.
+#[doc(hidden)]
+pub fn seeded_state(mut seed: u64) -> u64 {
+    splitmix64_next(&mut seed).max(1)
+}
+
 /// Canonical uniform f32 in [0, 1) from a 64-bit random word. Uses the top 24
 /// bits (the f32 mantissa width) so the result is a uniform over representable
 /// f32 values in [0, 1) and is provably strictly < 1.0 — unlike a 53-bit
@@ -487,7 +521,7 @@ struct Rng {
 impl Rng {
     fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x853c49e6748fea9b } else { seed },
+            state: seeded_state(seed),
         }
     }
 

@@ -1682,13 +1682,13 @@ fn generate_q8_neon_seeded_sampling_golden() {
     };
     let out = generate_q8_neon(&model, &cfg, &tokenizer, &rope, "world", &gen_cfg)
         .expect("seeded golden must succeed");
-    assert_eq!(out.token_ids, vec![36, 80, 103, 112, 87, 86]);
+    assert_eq!(out.token_ids, vec![80, 103, 86, 36, 87, 62]);
     assert!(!out.stopped);
     assert_eq!(
         out.stop_reason,
         Some(crate::stop_reason::StopReason::Length)
     );
-    assert_eq!(out.text, "aCbkbHbQbrbq");
+    assert_eq!(out.text, "bkbHbqaCbra2");
 }
 
 /// `generate_q8_neon` stopping on a `stop_token_ids` match. `stop_tok = 80`

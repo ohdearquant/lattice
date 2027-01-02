@@ -20,6 +20,14 @@ Turn the scores a decoder gives for one position into one token id. Offer the us
 top-k, top-p, min-p and a repetition penalty. The same scores, settings, earlier words and random state give
 the same token on every path, and the choice takes as little of a token's time as the settings allow.
 
+This record was changed on 2027-01-02. What changed:
+
+- D10: the seed is mixed before the first draw, and one function does it for every path. A seed gives another text than
+  before.
+- D1, D7, D8 and D12 name the result that has to hold, not the one way to reach it. Another way is allowed when a test or a
+  measurement shows that result.
+- Every decision says where it comes from.
+
 ## Context
 
 A decoder gives one score per word of its vocabulary, 248,320 of them for Qwen3.5. On an Apple M5 Pro a
@@ -46,9 +54,14 @@ Every decoder that holds a complete row of scores chooses its token with the one
 `crates/arch/src/sampling.rs`. It has two entries: `Sampler`, which keeps its own history and random
 state, and `sample_full_logits`, which takes both from the caller. A row the GPU has already cut down to
 its best scores goes through the same later steps. Speculative decoding compares two distributions and has
-arithmetic of its own, which is not decided here.
+arithmetic of its own, which is not decided here. Another way to choose from a complete row, on the GPU for example, is
+allowed when a test holds its tokens and its random state to those of this sampler.
 
-Violated when: a model crate carries its own top-k, min-p, top-p or draw for a complete row.
+Comes from: defects. While two samplers existed, they disagreed on a damaged row ([pull request 335](https://github.com/ohdearquant/lattice/pull/335)) and
+on which earlier words the penalty counts ([issue 387](https://github.com/ohdearquant/lattice/issues/387)).
+
+Violated when: a model crate carries its own top-k, min-p, top-p or draw for a complete row, and no test holds it to this
+sampler.
 
 ### D2: The order of the steps
 
@@ -57,6 +70,8 @@ Each step sees only what the step before it left. Min-p and top-p each rescale w
 one, so top-p is a share of what min-p left. A library caller can also cut scores by their distance from
 the best one in standard deviations (`with_top_n_sigma`). That cut runs after the penalty and before the
 temperature, and no request field reaches it.
+
+Comes from: a choice of this record, and the tests hold it. Another order gives another text for the same seed.
 
 Violated when: a step acts on scores that a later step of this list has already changed.
 
@@ -76,6 +91,10 @@ off or moves to the nearest end of the range. A server may refuse such a value e
 Top-p keeps the most likely words until their probabilities add up to at least `top_p`, so it always keeps
 one.
 
+Comes from: the defaults for temperature, top-k, top-p and the penalty are those of release 0.3.0. The values that turn a
+step off are from a defect: a `top_k` of 0, documented as off, gave token 0 for every row
+([pull request 225](https://github.com/ohdearquant/lattice/pull/225)).
+
 Violated when: a value from the "off" column changes a token.
 
 ### D4: The repetition penalty
@@ -85,6 +104,9 @@ occurs. It starts from the word's original score: a positive score is divided by
 score is multiplied by it, so a penalty above one lowers both. The whole history counts, without a window.
 Because each word is computed from its original score, a repeated word needs no list of words already handled
 ([appendix 01](appendix/01-drop-the-set-of-used-words.md)).
+
+Comes from: defects. The penalty grew with every repetition of a word, where the common reference applies it once
+([pull request 313](https://github.com/ohdearquant/lattice/pull/313)), and it forgot the prompt and every word more than 64 back ([issue 387](https://github.com/ohdearquant/lattice/issues/387)).
 
 Violated when: a word that occurs twice is penalised twice, or a word far back in the prompt is not
 penalised.
@@ -98,6 +120,10 @@ overflow. For every word after the first, the direct entry of the Metal decoder 
 over the GPU's buffer without calling the sampler. It does so when the temperature is zero or below, `top_k` is
 0 or 1, the penalty is 1 and there is no grammar.
 
+Comes from: defects. Of two equal scores one path took the last and the others the first
+([issue 280](https://github.com/ohdearquant/lattice/issues/280)), and a temperature that is not finite or is too small gave token 0
+([pull request 297](https://github.com/ohdearquant/lattice/pull/297), [pull request 317](https://github.com/ohdearquant/lattice/pull/317)).
+
 Violated when: a greedy request returns anything but the first highest score, or moves the random state.
 
 ### D6: Damaged scores
@@ -106,13 +132,24 @@ When a row holds a NaN, or its highest score is not finite, the sampler returns 
 NaN left out, and draws no random number. One NaN would otherwise spread through the sum into every probability and the
 word would be arbitrary. A row with nothing above minus infinity gives id 0.
 
-Violated when: a row with a NaN leads to a random choice.
+The short list the GPU returns is checked in the same way before its draw.
+
+Comes from: defects. A NaN or an infinite score gave the last word or the first one instead of the best
+([pull request 225](https://github.com/ohdearquant/lattice/pull/225), [pull request 327](https://github.com/ohdearquant/lattice/pull/327),
+[pull request 335](https://github.com/ohdearquant/lattice/pull/335)), and the short list drew before it looked
+([issue 4216](https://github.com/ohdearquant/lattice/issues/4216)).
+
+Violated when: a row with a NaN leads to a random choice, or moves the random state.
 
 ### D7: Top-k is exact
 
-Top-k keeps exactly the k highest scores, the lower id first among equals. One pass over the row holds the
+Top-k keeps exactly the k highest scores, the lower id first among equals. Any method that keeps the same words is
+allowed. Today one pass over the row holds the
 best k in a heap. On Arm processors the pass compares four scores at once with the weakest one kept and
 looks closer only when one of them beats it. That comparison is a shortcut, not an estimate.
+
+Comes from: a choice of this record, and the tests hold it. A selection that is only nearly right could give a seed another
+text on each device.
 
 Violated when: the kept words differ from the first k of a complete sort.
 
@@ -125,7 +162,11 @@ half a step of the running sum, which starts at one, so the sum is the same with
 The sampler goes back to the complete row, with the same random number, when the collected words do not
 reach `top_p` or the drawn number, when two words share the best score, and when the best score is minus
 zero. The token is therefore the one a complete sort gives. A `min_p` that is NaN or below zero turns that step
-off as well, but such a request sorts the complete row.
+off as well, but such a request sorts the complete row. Another shortcut may take the place of this one when it gives the
+same token and the same random state.
+
+Comes from: measurements, [appendix 04](appendix/04-sort-only-the-likely-words.md) and
+[appendix 05](appendix/05-collect-only-the-likely-words.md).
 
 Violated when: a row, a seed and settings give another token than a complete sort does.
 
@@ -137,19 +178,29 @@ for rounding, which grows with the best score and with the logarithm of min-p, s
 exact limit would keep. A min-p below the smallest normal float has weights that round too coarsely for that
 margin, so it skips the first cut ([appendix 07](appendix/07-min-p-before-the-sort.md)).
 
+Comes from: a measurement ([pull request 1750](https://github.com/ohdearquant/lattice/pull/1750)), and a defect it brought, where the first cut lost the
+last valid word (appendix 07).
+
 Violated when: the first cut removes a word that the exact limit keeps.
 
 ### D10: Random numbers and seeds
 
 The sampler draws one number for each token it does not choose greedily, from the xorshift64 generator with
-the shifts 13, 7 and 17, and uses its upper 24 bits as a number from 0 up to but not including 1. The seed of a
-request is the first state of the generator. Seed 0 becomes 1, because the generator never leaves zero.
-`Sampler::with_seed(0)` uses another constant, so seed 0 gives different texts through the two entries. A
-request without a seed starts from the clock. The generator is small and fast, and it must not be used for
-secrets.
+the shifts 13, 7 and 17, and uses its upper 24 bits as a number from 0 up to but not including 1. The
+generator is small and fast, and it must not be used for secrets.
 
-Violated when: a run with a seed cannot be repeated, or two paths draw a different count of numbers for the
-same rows.
+The first state of the generator is the seed of the request after one step of SplitMix64. Without that step every seed
+from 1 to 1,023 began with a draw of exactly 0, which is the most likely word at any temperature, because xorshift64
+moves the few set bits of a small number only a little. The function `seeded_state` makes the state for both entries of
+D1 and for every decoder, on the CPU and on the GPU. Seed 0 is a seed like any other. One seed in 2^64 mixes to zero,
+which the generator never leaves, and takes the state 1 instead. A request without a seed takes the clock as its seed.
+Checking a sampled draft has a random stream of its own ([GEN0002](../0002-speculative-decoding/ADR.md), D5).
+
+Comes from: the generator and its 24 bits are from release 0.3.0, which gave both entries the same ones. The mixing is
+from a defect, [issue 4221](https://github.com/ohdearquant/lattice/issues/4221).
+
+Violated when: a run with a seed cannot be repeated, neighbouring seeds begin with nearly the same draw, or two paths
+draw a different count of numbers for the same rows.
 
 ### D11: The row is copied only when it has to change
 
@@ -158,9 +209,11 @@ or the cut by standard deviations, may change them. Its work buffers are kept fr
 chat reply with a random choice and no grammar, the Metal decoder of Qwen3.5 lets it read the GPU's buffer
 itself ([appendix 06](appendix/06-read-the-row-in-place.md)).
 
+Comes from: a measurement, appendix 06.
+
 Violated when: the sampler copies a row that neither a penalty nor the cut can change.
 
-### D12: Selecting on the GPU stays opt-in
+### D12: Selecting on the GPU is opt-in until it is faster
 
 The Metal decoder of Qwen3.5 chooses from the complete row on the CPU unless `LATTICE_COMPACT_TOPK` is set. With
 it the GPU returns the best 1, 8, 16, 40 or 64 scores, for the matching `top_k`, and for a `top_p` below 1 only
@@ -171,7 +224,12 @@ always reads the complete row.
 The scores the GPU returns go through the later steps of D2. With `top_k` 1 the GPU returns one score. Its word
 is the token, and no random number is drawn, as in D5.
 
-Violated when: a request without these switches chooses from a row the GPU has cut, or the GPU's one score for
+The GPU becomes the default for a device and a setting once a measurement there shows it faster with the same tokens and
+the same random state. A selection that only comes near the exact one stays opt-in.
+
+Comes from: a measurement, [appendix 03](appendix/03-selection-on-the-gpu.md).
+
+Violated when: a request without these switches chooses from a row the GPU has cut, with no such measurement, or the GPU's one score for
 `top_k` 1 moves the random state.
 
 ## Alternatives
@@ -225,6 +283,7 @@ Violated when: a request without these switches chooses from a row the GPU has c
 - D5 test `crates/models/qwen35/src/forward/metal_qwen35/inner/min_p_compact_sampling_tests.rs::compact_top_one_preserves_rng`
 - D6 test `crates/arch/src/sampling/tests.rs::test_sampler_nan_fails_closed_to_argmax`
 - D6 test `crates/arch/src/sampling/tests/dense_top_p.rs::dense_poison_never_consumes_a_draw`
+- D6 test `crates/models/qwen35/src/forward/metal_qwen35/inner/min_p_compact_sampling_tests.rs::compact_and_complete_rows_leave_the_same_random_state`
 - D7 test `crates/arch/src/sampling/tests.rs::test_select_top_k_full_vocab_parity`
 - D7 test `crates/arch/src/sampling/tests.rs::test_select_top_k_tie_breaking`
 - D8 test `crates/arch/src/sampling/tests/dense_top_p.rs::dense_first_sum_keeps_a_weight_above_half_an_ulp`
@@ -238,7 +297,9 @@ Violated when: a request without these switches chooses from a row the GPU has c
 - D9 bench `crates/inference/benches/inference_perf.rs`
 - D9 appendix 07
 - D10 test `crates/arch/src/sampling/tests.rs::uniform_f32_from_u64_is_always_in_unit_interval`
-- D10 test `crates/arch/src/sampling/tests.rs::dense_sampling_keeps_lazy_draw_and_distinct_zero_seed_contracts`
+- D10 test `crates/arch/src/sampling/tests.rs::dense_sampling_draws_only_when_it_has_to_choose`
+- D10 test `crates/arch/src/sampling/tests.rs::first_draws_of_small_seeds_are_spread_evenly`
+- D10 test `crates/arch/src/generation_helpers_tests.rs::a_request_and_a_sampler_start_from_the_same_mixed_seed`
 - D10 test `crates/models/qwen35/src/model/qwen35/sampling/tests.rs::canonical_rng_streams_match_across_sampling_paths`
 - D10 test `crates/models/qwen35/src/forward/metal_qwen35/inner/min_p_compact_sampling_tests.rs::compact_top_one_preserves_rng`
 - D11 test `crates/arch/src/sampling/tests.rs::dense_sampling_matches_reference_and_borrows_clean_rows`

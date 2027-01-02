@@ -71,25 +71,15 @@ pub mod __internal {
     };
     pub use crate::stop_strings::{StopStringMatcher, earliest_stop_match};
 
-    /// Shared generation seed mapping, including the nonzero clock fallback.
+    /// The first random state of a request: from its seed, or from the clock without one.
     pub fn initial_rng_state(seed: Option<u64>) -> u64 {
-        match seed {
-            Some(s) => {
-                if s == 0 {
-                    1
-                } else {
-                    s
-                }
-            }
-            None => {
-                use std::time::SystemTime;
-                let t = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0x12345678_9abcdef0);
-                if t == 0 { 1 } else { t }
-            }
-        }
+        crate::sampling::seeded_state(seed.unwrap_or_else(|| {
+            use std::time::SystemTime;
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x12345678_9abcdef0)
+        }))
     }
 
     /// Shared prompt admission used before allocating per-request state.

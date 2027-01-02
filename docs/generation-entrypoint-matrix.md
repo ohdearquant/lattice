@@ -71,6 +71,10 @@ generator stuck); `Some(nonzero)` passes through unchanged; `None` falls back to
 wall-clock nanoseconds since epoch, itself remapped `0 → 1` in the pathological case.
 **No divergence.**
 
+**Since 0.26:** all paths call one function, `initial_rng_state`, which mixes the seed or the clock with one step of
+SplitMix64. Zero has no case of its own
+([GEN0001](decisions/GEN-generation/0001-token-sampling/ADR.md), D10).
+
 ### 2. Empty prompt
 
 **RESOLVED (#856, unified on `Err`):** all seven entry points now reject an empty

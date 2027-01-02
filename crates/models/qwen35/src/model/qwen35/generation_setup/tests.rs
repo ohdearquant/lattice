@@ -47,21 +47,7 @@ fn prepare_with_contract(
 }
 
 #[test]
-fn seed_normalization_preserves_nonzero_and_repairs_zero() {
-    assert_eq!(
-        normalize_seed(Some(7), || panic!("fallback must not run")),
-        7
-    );
-    assert_eq!(
-        normalize_seed(Some(0), || panic!("fallback must not run")),
-        1
-    );
-    assert_eq!(normalize_seed(None, || 0), 1);
-    assert_eq!(normalize_seed(None, || 9), 9);
-}
-
-#[test]
-fn preparation_applies_seed_normalization_to_the_returned_plan() {
+fn preparation_puts_the_mixed_seed_into_the_returned_plan() {
     let tokenizer = tokenizer(&[("a", 0)]);
     let gen_cfg = {
         let mut config = GenerateConfig::default();
@@ -74,7 +60,7 @@ fn preparation_applies_seed_normalization_to_the_returned_plan() {
         panic!("nonzero budget must return a ready plan");
     };
 
-    assert_eq!(plan.rng_state, 1);
+    assert_eq!(plan.rng_state, lattice_arch::sampling::seeded_state(0));
 }
 
 #[test]
@@ -92,7 +78,7 @@ fn ready_plan_owns_prompt_seed_and_capacity_and_preserves_mtp_contract() {
         panic!("nonzero budget must return a ready plan");
     };
 
-    assert_eq!(plan.rng_state, 17);
+    assert_eq!(plan.rng_state, lattice_arch::sampling::seeded_state(17));
     assert_eq!(plan.prompt_ids, vec![0, 1]);
     assert_eq!(plan.prompt_len, 2);
     assert_eq!(plan.required_capacity, 6);

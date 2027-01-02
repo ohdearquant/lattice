@@ -254,6 +254,11 @@ pub(crate) fn sample_from_candidates(
     if crate::sampling::temperature_degenerate(cfg.temperature) {
         return cs.argmax();
     }
+    // The complete row is checked before its draw, so this list is as well: both
+    // paths must leave the random state alike.
+    if cs.is_damaged() {
+        return cs.argmax();
+    }
     cs.apply_temperature(cfg.temperature);
 
     let raw = crate::sampling::xorshift64_next(rng_state);
