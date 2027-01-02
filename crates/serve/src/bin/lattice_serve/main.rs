@@ -53,16 +53,8 @@
 //! handling are reused verbatim from the engine; this binary only translates the
 //! OpenAI wire format on either side.
 //!
-//! `POST /v1/embeddings` (issue #584) does not go through that worker at
-//! all: it is served by an independently loaded, optional text embedding
-//! service (`lattice_serve::serving_embeddings::TextEmbeddingHandle`),
-//! which is CPU-only and has no `!Send` state of its own, so its
-//! `encode_batch` call runs via `tokio::task::spawn_blocking` instead of a
-//! dedicated owner thread. This is a deliberate scope choice, not an
-//! oversight: `lattice-embed`'s `EmbeddingService` trait is the
-//! natural-looking integration point, but `lattice-embed` already depends on
-//! `lattice-inference`, so a dependency edge the other way is a cyclic
-//! package dependency Cargo refuses to build.
+//! The optional embedding model has its own admission limit. The blocking pool calls
+//! lattice-embed for BERT, EmbeddingGemma 2 or Qwen3-Embedding without using the chat worker.
 
 #![allow(clippy::field_reassign_with_default)]
 
@@ -107,7 +99,7 @@ mod imp {
         ValidatedChatRequest, normalize_messages, normalize_request,
     };
     use lattice_serve::serve::embeddings::{
-        TextEmbeddingsRequest, build_text_response, check_embeddings_item_fits_window,
+        EncodedText, TextEmbeddingsRequest, check_embeddings_item_fits_window,
         check_embeddings_model, check_embeddings_total_tokens, check_embeddings_unsupported_fields,
         embedding_identity_requested, parse_embeddings_input,
     };
@@ -198,11 +190,7 @@ mod imp {
         }
     }
 
-    /// The loaded embedding service and its identity, independent of the
-    /// chat model this binary always loads. The service is CPU-only, so it
-    /// is loaded on the calling thread at startup and its `encode_batch`
-    /// calls run via `spawn_blocking` rather than through the shared Metal
-    /// worker, which owns only the `!Send` chat model state.
+    /// The embedding model, independent of the chat model and its worker.
     pub struct EmbeddingState {
         service: lattice_serve::serving_embeddings::TextEmbeddingHandle,
         model_id: Arc<str>,
@@ -2051,11 +2039,7 @@ mod imp {
         }
     }
 
-    /// `POST /v1/embeddings` (issue #584): OpenAI-compatible embeddings over
-    /// the independently loaded `--embedding-model` service. Follows
-    /// `chat_completions`'s content-type/body-size/parse/validate cascade,
-    /// but has no worker to submit to: `encode_batch` runs off the async
-    /// executor via `spawn_blocking` (CPU matmuls, not `.await`-friendly).
+    /// Validate the request against the loaded text window before admitting a blocking job.
     async fn embeddings<H: Send + Sync + 'static>(
         State(s): State<AppState<H>>,
         headers: HeaderMap,
@@ -2177,22 +2161,10 @@ mod imp {
         };
 
         let encode_result = run_embedding_encode(admission_permit, move || {
-            if !identify {
-                return embedding
-                    .service
-                    .encode_batch(&texts)
-                    .map(|vectors| (vectors, None));
-            }
-            let (vectors, space, backend) = embedding.service.encode_batch_identified(&texts)?;
-            if vectors.len() != texts.len() {
-                return Err(lattice_inference::InferenceError::Inference(
-                    "embedding row count does not match input".to_string(),
-                ));
-            }
-            Ok((vectors, Some((space, backend))))
+            EncodedText::encode(&embedding.service, &texts, identify)
         })
         .await;
-        let (vectors, evidence) = match encode_result {
+        let encoded = match encode_result {
             Ok(Ok(batch)) => batch,
             Ok(Err(err)) => {
                 record(500, Some(prompt_tokens), Some("internal_error"));
@@ -2212,12 +2184,7 @@ mod imp {
             }
         };
 
-        let body = build_text_response(
-            embedding_model_id.as_ref(),
-            &vectors,
-            prompt_tokens as u64,
-            evidence,
-        );
+        let body = encoded.into_response(embedding_model_id.as_ref(), prompt_tokens as u64);
         record(200, Some(prompt_tokens), None);
         Json(body).into_response()
     }

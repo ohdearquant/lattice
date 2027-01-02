@@ -197,7 +197,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `serving_provider/`
   - `providers.rs`: Registered serving providers.
   - `providers/`
-    - `bert.rs`
+    - `bert.rs`: Directory pooling policy shared by the BERT-family text entry points.
     - `bert/`
       - `embedding.rs`
     - `embeddinggemma2.rs`
@@ -270,10 +270,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 159   | 61255 | 9052    | 4575  | 1263  | 629         | 0        |
-| `tests/`    | 18    | 9648  | 424     | 606   | 170   | 32          | 0        |
+| `src/`      | 159   | 60794 | 8994    | 4480  | 1263  | 632         | 0        |
+| `tests/`    | 18    | 9657  | 427     | 606   | 170   | 33          | 0        |
 | `examples/` | 10    | 5908  | 501     | 338   | 86    | 0           | 7        |
-| total       | 187   | 76811 | 9977    | 5519  | 1519  | 661         | 7        |
+| total       | 187   | 76359 | 9922    | 5424  | 1519  | 665         | 7        |
 
 Other tracked files (the README excluded):
 
@@ -281,9 +281,9 @@ Other tracked files (the README excluded):
 | --------- | ----- | --------- |
 | `.json`   | 3     | 11.0 KiB  |
 | `.jsonl`  | 2     | 747.6 KiB |
-| `.md`     | 2     | 8.7 KiB   |
+| `.md`     | 2     | 8.6 KiB   |
 | `.q4`     | 2     | 152 B     |
-| `.toml`   | 1     | 6.7 KiB   |
+| `.toml`   | 1     | 6.8 KiB   |
 | `.txt`    | 3     | 178.0 KiB |
 
 <!-- generated:stats:end -->

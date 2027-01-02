@@ -9,7 +9,8 @@ use super::{
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
-#[cfg(feature = "bert")]
+use lattice_inference_core::InferenceError;
+#[cfg(any(feature = "bert", feature = "serving-support"))]
 use lattice_model_bert::BertModel;
 #[cfg(feature = "embeddinggemma2")]
 use lattice_model_embeddinggemma2::EmbeddingGemma2Embedder;
@@ -19,8 +20,10 @@ use lattice_tokenizer::EmbeddingTokenCounts;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "bert")]
+#[cfg(any(feature = "bert", feature = "serving-support"))]
 mod bert;
+#[cfg(feature = "serving-support")]
+pub mod directory;
 #[cfg(feature = "embeddinggemma2")]
 mod gemma;
 mod identity;
@@ -51,7 +54,7 @@ impl From<IdentityMode> for LoadPolicy {
 
 /// Loaded model: BERT-family (encoder), Qwen (decoder) or EmbeddingGemma 2 (bidirectional Gemma encoder).
 enum LoadedModel {
-    #[cfg(feature = "bert")]
+    #[cfg(any(feature = "bert", feature = "serving-support"))]
     Bert {
         model: Arc<BertModel>,
         identity: std::result::Result<EmbeddingSpaceIdentity, String>,
@@ -75,6 +78,7 @@ impl LoadedModel {
     fn encode_batch(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, String> {
         self.encode_batch_on(texts)
             .map(|(embeddings, _)| embeddings)
+            .map_err(|e| e.to_string())
     }
 
     /// As [`LoadedModel::encode_batch`], with the backend that ran the transformer forward
@@ -82,44 +86,43 @@ impl LoadedModel {
     fn encode_batch_on(
         &self,
         texts: &[&str],
-    ) -> std::result::Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>), String> {
+    ) -> std::result::Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>), InferenceError> {
         match self {
-            #[cfg(feature = "bert")]
-            LoadedModel::Bert { model, .. } => Ok((
-                model.encode_batch(texts).map_err(|e| e.to_string())?,
-                Some(EmbeddingBackend::Cpu),
-            )),
+            #[cfg(any(feature = "bert", feature = "serving-support"))]
+            LoadedModel::Bert { model, .. } => {
+                Ok((model.encode_batch(texts)?, Some(EmbeddingBackend::Cpu)))
+            }
             // Cache-aware; on CPU the cache misses run as packed forwards.
             #[cfg(feature = "qwen3-embedding")]
-            LoadedModel::Qwen { model, .. } => {
-                Ok((model.encode_batch(texts).map_err(|e| e.to_string())?, None))
-            }
+            LoadedModel::Qwen { model, .. } => Ok((model.encode_batch(texts)?, None)),
             #[cfg(feature = "embeddinggemma2")]
             LoadedModel::EmbeddingGemma2 {
                 embedder,
                 output_dim,
                 ..
-            } => gemma::encode_batch(embedder, *output_dim, texts)
-                .map(|(embeddings, backend, _)| (embeddings, backend)),
+            } => gemma::encode_batch(embedder, *output_dim, texts, |_| {}),
         }
     }
 
-    /// Token counts per text, from the tokenizer's own pre-truncation length.
-    fn count_batch(&self, texts: &[&str]) -> std::result::Result<Vec<TokenCount>, String> {
-        match self {
-            #[cfg(feature = "bert")]
-            LoadedModel::Bert { model, .. } => Ok(texts
-                .iter()
-                .map(|text| token_count(model.embedding_token_counts(text)))
-                .collect()),
+    fn count(&self, text: &str) -> std::result::Result<TokenCount, InferenceError> {
+        let counts = match self {
+            #[cfg(any(feature = "bert", feature = "serving-support"))]
+            Self::Bert { model, .. } => model.embedding_token_counts(text),
             #[cfg(feature = "qwen3-embedding")]
-            LoadedModel::Qwen { model, .. } => Ok(texts
-                .iter()
-                .map(|text| token_count(model.embedding_token_counts(text)))
-                .collect()),
+            Self::Qwen { model, .. } => model.embedding_token_counts(text),
             #[cfg(feature = "embeddinggemma2")]
-            LoadedModel::EmbeddingGemma2 { embedder, .. } => gemma::count_batch(embedder, texts),
-        }
+            Self::EmbeddingGemma2 { embedder, .. } => {
+                embedder.model().tokenize_with_counts(text)?.1
+            }
+        };
+        Ok(token_count(counts))
+    }
+
+    fn count_batch(&self, texts: &[&str]) -> std::result::Result<Vec<TokenCount>, String> {
+        texts
+            .iter()
+            .map(|text| self.count(text).map_err(|e| e.to_string()))
+            .collect()
     }
 
     /// Embeddings from the same computation as [`LoadedModel::encode_batch`], plus counts.
@@ -131,7 +134,7 @@ impl LoadedModel {
         texts: &[&str],
     ) -> std::result::Result<(Vec<Vec<f32>>, Vec<TokenCount>), String> {
         match self {
-            #[cfg(feature = "bert")]
+            #[cfg(any(feature = "bert", feature = "serving-support"))]
             LoadedModel::Bert { model, .. } => {
                 let mut counts = Vec::with_capacity(texts.len());
                 let vectors = model
@@ -152,8 +155,13 @@ impl LoadedModel {
                 embedder,
                 output_dim,
                 ..
-            } => gemma::encode_batch(embedder, *output_dim, texts)
-                .map(|(embeddings, _, counts)| (embeddings, counts)),
+            } => {
+                let mut counts = Vec::with_capacity(texts.len());
+                let (vectors, _) =
+                    gemma::encode_batch(embedder, *output_dim, texts, |n| counts.push(n))
+                        .map_err(|e| e.to_string())?;
+                Ok((vectors, counts))
+            }
         }
     }
 
@@ -469,7 +477,7 @@ fn load_model_sync(
     let model = model_config.model;
     let family = identity::identity_family(model);
     match family {
-        #[cfg(feature = "bert")]
+        #[cfg(any(feature = "bert", feature = "serving-support"))]
         BertSmall | BertFull => bert::load(model_config, policy, directory),
         #[cfg(feature = "qwen3-embedding")]
         Qwen => qwen::load(model_config, policy, directory, restore_saved_embeddings),

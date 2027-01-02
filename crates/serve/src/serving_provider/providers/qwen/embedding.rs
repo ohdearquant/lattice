@@ -22,16 +22,8 @@ use lattice_tokenizer::Tokenizer as _;
 use lattice_weights::f16_weights::F16ModelWeights;
 use sha2::{Digest, Sha256};
 
-/// How a loader reads a checkpoint, recorded in a router artifact's
-/// representation so a gate cannot be served by a loader it was not trained
-/// through. Two names exist because this workspace ships two serving binaries
-/// whose embedders really do read the bytes differently: one shared constant
-/// would make every cross-binary comparison pass by construction, which is
-/// the one way this check can be wrong without ever failing.
-///
-/// `EmbeddingModel::from_directory` in this module -- a Qwen3.5 f16 decoder.
-/// The `lattice` binary reads this one; it is the only binary that checks a
-/// router gate.
+/// Router artifacts name this Qwen3.5 f16 decoder loader to distinguish it from
+/// text encoders with the same vector width.
 pub const QWEN35_F16_DECODER_LOADER: &str = "qwen35-f16-decoder";
 
 /// A loaded Qwen3.5 vision-language model for pooled text and image embeddings.
@@ -310,21 +302,15 @@ impl EmbeddingModel {
         }
         Ok(())
     }
-}
 
-impl crate::serving_embeddings::PooledEmbeddingService for EmbeddingModel {
-    fn representation(&self) -> crate::serving_embeddings::EmbeddingRepresentation {
+    pub(crate) fn representation(&self) -> crate::serving_embeddings::EmbeddingRepresentation {
         crate::serving_embeddings::EmbeddingRepresentation {
             loader_format: QWEN35_F16_DECODER_LOADER,
             dimensions: self.dimensions(),
         }
     }
 
-    fn max_context(&self) -> usize {
-        EmbeddingModel::max_context(self)
-    }
-
-    fn text_counts(&self, text: &str) -> crate::serving_embeddings::TokenCounts {
+    pub(crate) fn text_counts(&self, text: &str) -> crate::serving_embeddings::TokenCounts {
         let (pre_truncation, embedded) = self.tokenize_lengths(text);
         crate::serving_embeddings::TokenCounts {
             pre_truncation,
@@ -334,36 +320,8 @@ impl crate::serving_embeddings::PooledEmbeddingService for EmbeddingModel {
 
     /// Counts through the serving image budget, so an image over it is refused
     /// with `HTTP 400` before the route embeds anything.
-    fn image_scaffold_len(&self, image: &[u8]) -> Result<usize, InferenceError> {
+    pub(crate) fn image_scaffold_len(&self, image: &[u8]) -> Result<usize, InferenceError> {
         self.scaffold_token_count_with(image, "", true)
-    }
-
-    fn embed_text(&self, text: &str, pooling: PoolingStrategy) -> Result<Vec<f32>, InferenceError> {
-        EmbeddingModel::embed_text(self, text, pooling)
-    }
-
-    fn embed_image(
-        &self,
-        image: &[u8],
-        pooling: PoolingStrategy,
-    ) -> Result<Vec<f32>, InferenceError> {
-        self.embed_image_best_effort(image, "", pooling)
-    }
-
-    fn embed_text_identified(
-        &self,
-        text: &str,
-        pooling: PoolingStrategy,
-    ) -> Result<(Vec<f32>, EmbeddingSpaceIdentity, Backend), InferenceError> {
-        EmbeddingModel::embed_text_identified(self, text, pooling)
-    }
-
-    fn embed_image_identified(
-        &self,
-        image: &[u8],
-        pooling: PoolingStrategy,
-    ) -> Result<(Vec<f32>, EmbeddingSpaceIdentity, Backend), InferenceError> {
-        self.embed_image_best_effort_identified(image, pooling)
     }
 }
 

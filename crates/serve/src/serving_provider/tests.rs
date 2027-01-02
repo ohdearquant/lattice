@@ -225,7 +225,7 @@ fn gemma_identity_is_selected_even_for_an_unsupported_or_malformed_profile() {
 
 #[test]
 fn provider_route_projections_match_the_existing_route_functions() {
-    let family_providers: [(&dyn RegisteredProvider, ModelFamily, &str); 2] = [
+    let family_providers: [(&dyn ServingProvider, ModelFamily, &str); 2] = [
         (&providers::QWEN_PROVIDER, ModelFamily::Qwen35, "qwen3_5"),
         (&providers::GEMMA_PROVIDER, ModelFamily::Gemma4, "gemma4"),
     ];
@@ -379,8 +379,8 @@ fn provider_standalone_descriptions_keep_the_existing_labels_and_markers() {
 fn ambiguity_is_sorted_duplicate_sensitive_and_order_independent() {
     let alpha = TestProvider::new("alpha", true, Ok(Some(ServedRoute::QWEN35_CPU)));
     let zeta = TestProvider::new("zeta", true, Ok(Some(ServedRoute::GEMMA4_CPU)));
-    let forward = [&zeta as &dyn RegisteredProvider, &alpha];
-    let reverse = [&alpha as &dyn RegisteredProvider, &zeta];
+    let forward = [&zeta as &dyn ServingProvider, &alpha];
+    let reverse = [&alpha as &dyn ServingProvider, &zeta];
     let legacy = TestProvider::new("legacy", false, Ok(None));
 
     let forward_error = select_with_registry(
@@ -420,7 +420,7 @@ fn ambiguity_is_sorted_duplicate_sensitive_and_order_independent() {
     assert_eq!(alpha.admission_calls.load(Ordering::SeqCst), 0);
     assert_eq!(zeta.admission_calls.load(Ordering::SeqCst), 0);
 
-    let duplicated = [&alpha as &dyn RegisteredProvider, &alpha];
+    let duplicated = [&alpha as &dyn ServingProvider, &alpha];
     let duplicate_error = select_with_registry(
         empty_evidence(),
         ServingEntry::Lattice,
@@ -445,7 +445,7 @@ fn ambiguity_is_sorted_duplicate_sensitive_and_order_independent() {
 fn positive_claim_refusal_does_not_reach_the_legacy_provider() {
     let claimant = TestProvider::new("claimant", true, Err(RouteRefusal::GemmaMetalUnsupported));
     let legacy = TestProvider::new("legacy", false, Ok(None));
-    let providers = [&claimant as &dyn RegisteredProvider, &legacy];
+    let providers = [&claimant as &dyn ServingProvider, &legacy];
     let error = select_with_registry(
         empty_evidence(),
         ServingEntry::Lattice,
@@ -473,7 +473,7 @@ fn positive_claim_refusal_does_not_reach_the_legacy_provider() {
 fn legacy_provider_route_is_reached_only_when_no_provider_claims() {
     let nonclaimant = TestProvider::new("nonclaimant", false, Ok(None));
     let legacy = TestProvider::new("legacy", false, Ok(Some(ServedRoute::QWEN35_CPU)));
-    let providers = [&nonclaimant as &dyn RegisteredProvider, &legacy];
+    let providers = [&nonclaimant as &dyn ServingProvider, &legacy];
     let selected = select_with_registry(
         empty_evidence(),
         ServingEntry::Lattice,
@@ -703,65 +703,69 @@ fn empty_evidence() -> CheckpointEvidence {
 }
 
 #[test]
-fn pooled_selection_uses_one_claim_and_the_legacy_provider_for_zero_claims() {
-    let evidence = empty_evidence();
-    let claimant = PooledTestProvider::new("alpha", true);
-    let nonclaimant = PooledTestProvider::new("other", false);
-    let fallback = PooledTestProvider::new("legacy", false);
-    let one_provider: [&dyn RegisteredProvider; 1] = [&claimant];
-    let no_claim_providers: [&dyn RegisteredProvider; 1] = [&nonclaimant];
-
-    let selected = select_pooled_with_registry(&evidence, &one_provider, &fallback)
-        .expect("one pooled claim selects its provider");
-    assert_eq!(selected.name(), "alpha");
-
-    let selected = select_pooled_with_registry(&evidence, &no_claim_providers, &fallback)
-        .expect("zero pooled claims use the legacy provider");
-    assert_eq!(selected.name(), "legacy");
+fn the_mixed_route_leaves_unclaimed_directories_to_the_vision_loader() {
+    let root = tempfile::tempdir().unwrap();
+    for (model_type, claimed) in [
+        ("bert", true),
+        ("xlm-roberta", true),
+        ("embedding_gemma2", true),
+        ("qwen3_5", false),
+        ("qwen3_5_text", false),
+        ("unknown", false),
+    ] {
+        fs::write(
+            root.path().join("config.json"),
+            serde_json::json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan_claimed_text_embeddings(root.path()).unwrap().is_some(),
+            claimed,
+            "{model_type}"
+        );
+    }
 }
 
 #[test]
-fn pooled_selection_refuses_two_claims_in_sorted_order() {
-    let evidence = empty_evidence();
-    let zeta = PooledTestProvider::new("zeta", true);
-    let alpha = PooledTestProvider::new("alpha", true);
-    let fallback = PooledTestProvider::new("legacy", false);
-    let providers: [&dyn RegisteredProvider; 2] = [&zeta, &alpha];
-
-    let error = select_pooled_with_registry(&evidence, &providers, &fallback)
-        .err()
-        .expect("two pooled claims are ambiguous");
-    assert_eq!(
-        error,
-        EmbeddingSelectionError::Ambiguous {
-            providers: vec!["alpha", "zeta"]
+fn qwen3_generation_weights_are_refused_even_in_an_embedding_directory() {
+    use EmbeddingModel::{Qwen3Embedding0_6B, Qwen3Embedding4B};
+    let root = tempfile::tempdir().unwrap();
+    for (model, layers, vocab) in [
+        (Qwen3Embedding0_6B, 28, 151_669),
+        (Qwen3Embedding4B, 36, 151_665),
+    ] {
+        let dir = root.path().join(model.to_string());
+        fs::create_dir(&dir).unwrap();
+        let write = |vocab_size| {
+            let config = serde_json::json!({
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": model.dimensions(),
+                "num_hidden_layers": layers,
+                "vocab_size": vocab_size,
+            });
+            fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        };
+        write(151_936);
+        for plan in [
+            plan_claimed_text_embeddings(&dir).unwrap().unwrap(),
+            plan_text_embeddings(&dir, None).unwrap(),
+        ] {
+            let error = plan.load().err().unwrap();
+            assert!(error.contains("Qwen3 generation"), "{error}");
         }
-    );
-}
 
-#[test]
-fn text_selection_uses_one_claim_and_refuses_two_in_sorted_order() {
-    let evidence = empty_evidence();
-    let alpha = TextTestProvider::new("alpha", true);
-    let zeta = TextTestProvider::new("zeta", true);
-    let other = TextTestProvider::new("other", false);
-    let fallback = TextTestProvider::new("legacy", false);
-
-    let one_claim: [&dyn RegisteredProvider; 2] = [&other, &alpha];
-    let selected = select_text_with_registry(&evidence, &one_claim, &fallback)
-        .expect("one text claim selects its provider");
-    assert_eq!(selected.name(), "alpha");
-
-    let two_claims: [&dyn RegisteredProvider; 2] = [&zeta, &alpha];
-    let error = select_text_with_registry(&evidence, &two_claims, &fallback)
-        .err()
-        .expect("two text claims are ambiguous");
-    assert_eq!(
-        error,
-        EmbeddingSelectionError::Ambiguous {
-            providers: vec!["alpha", "zeta"]
-        }
-    );
+        write(vocab);
+        let renamed = root.path().join(format!("local-{layers}"));
+        fs::rename(&dir, &renamed).unwrap();
+        let plan = plan_claimed_text_embeddings(&renamed).unwrap().unwrap();
+        assert_eq!(plan.family, TextFamily::Native(model));
+        let wrong = plan_text_embeddings(&renamed, Some("mean".into())).unwrap();
+        assert_eq!(
+            wrong.load().err().unwrap(),
+            "invalid --embedding-pooling 'mean'; Qwen3-Embedding takes 'last_token' only"
+        );
+    }
 }
 
 #[cfg(feature = "test-utils")]
@@ -822,9 +826,6 @@ fn bert_text_loader_accepts_a_missing_model_type_and_refuses_an_unknown_one() {
 
 #[test]
 fn text_registration_does_not_change_qwen_or_gemma_generation_selection() {
-    assert!(providers::BERT_PROVIDER.generation().is_none());
-    assert!(providers::BERT_PROVIDER.pooled_embeddings().is_none());
-
     for (model_type, expected) in [("qwen3_5", "qwen"), ("gemma4", "gemma")] {
         let selected = select(
             CheckpointEvidence {
@@ -890,7 +891,7 @@ fn lattice_plan_opens_without_a_legacy_route_projection() {
     let provider = PlanOnlyProvider {
         opened: Arc::clone(&opened),
     };
-    let registered: [&dyn RegisteredProvider; 1] = [&provider];
+    let registered: [&dyn ServingProvider; 1] = [&provider];
     let selected = select_with_registry(
         CheckpointEvidence {
             directory: PathBuf::from("checkpoint"),
@@ -1034,75 +1035,6 @@ impl ServingProvider for PlanOnlyProvider {
     }
 }
 
-impl RegisteredProvider for PlanOnlyProvider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        Some(self)
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn PooledEmbeddingProvider> {
-        None
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn TextEmbeddingProvider> {
-        None
-    }
-}
-
-struct PooledTestProvider {
-    name: &'static str,
-    claim: bool,
-}
-
-impl PooledTestProvider {
-    fn new(name: &'static str, claim: bool) -> Self {
-        Self { name, claim }
-    }
-}
-
-impl RegisteredProvider for PooledTestProvider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        None
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn PooledEmbeddingProvider> {
-        Some(self)
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn TextEmbeddingProvider> {
-        None
-    }
-}
-
-impl PooledEmbeddingProvider for PooledTestProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn claims(&self, _evidence: &CheckpointEvidence) -> bool {
-        self.claim
-    }
-
-    fn plan(&self, _directory: PathBuf) -> Box<dyn PooledEmbeddingLoadPlan> {
-        Box::new(TestPooledLoadPlan)
-    }
-}
-
-struct TestPooledLoadPlan;
-
-impl PooledEmbeddingLoadPlan for TestPooledLoadPlan {
-    fn load(
-        self: Box<Self>,
-        _identified: bool,
-    ) -> Result<
-        crate::serving_embeddings::PooledEmbeddingHandle,
-        lattice_inference::error::InferenceError,
-    > {
-        Err(lattice_inference::error::InferenceError::Inference(
-            "test pooled service is not loadable".to_owned(),
-        ))
-    }
-}
-
 struct TestProvider {
     name: &'static str,
     claim: bool,
@@ -1239,87 +1171,3 @@ impl ServingProvider for TestProvider {
         Err("test provider does not build a factory".to_owned())
     }
 }
-
-impl RegisteredProvider for TestProvider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        Some(self)
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn PooledEmbeddingProvider> {
-        Some(self)
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn TextEmbeddingProvider> {
-        None
-    }
-}
-
-impl PooledEmbeddingProvider for TestProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn claims(&self, _evidence: &CheckpointEvidence) -> bool {
-        self.claim
-    }
-
-    fn plan(&self, _directory: PathBuf) -> Box<dyn PooledEmbeddingLoadPlan> {
-        Box::new(TestPooledLoadPlan)
-    }
-}
-
-struct TextTestProvider {
-    name: &'static str,
-    claim: bool,
-}
-
-impl TextTestProvider {
-    fn new(name: &'static str, claim: bool) -> Self {
-        Self { name, claim }
-    }
-}
-
-impl RegisteredProvider for TextTestProvider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        None
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn PooledEmbeddingProvider> {
-        None
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn TextEmbeddingProvider> {
-        Some(self)
-    }
-}
-
-impl TextEmbeddingProvider for TextTestProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn claims(&self, _evidence: &CheckpointEvidence) -> bool {
-        self.claim
-    }
-
-    fn plan(
-        &self,
-        _directory: PathBuf,
-        _pooling_override: Option<String>,
-    ) -> Box<dyn TextEmbeddingLoadPlan> {
-        Box::new(TestTextLoadPlan)
-    }
-}
-
-struct TestTextLoadPlan;
-
-impl TextEmbeddingLoadPlan for TestTextLoadPlan {
-    fn load(
-        self: Box<Self>,
-        _identified: bool,
-    ) -> Result<crate::serving_embeddings::TextEmbeddingHandle, String> {
-        Err("test text service is not loadable".to_owned())
-    }
-}
-
-mod lattice_route_markers;

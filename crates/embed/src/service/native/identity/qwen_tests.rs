@@ -27,6 +27,42 @@ async fn result(service: &NativeEmbeddingService) -> IdentifiedEmbeddings {
         .unwrap()
 }
 
+#[cfg(feature = "serving-support")]
+#[tokio::test]
+async fn directory_qwen_keeps_the_native_vectors_eos_window_and_identity() {
+    #[cfg(target_os = "macos")]
+    let _guard = lattice_metal_runtime::measurement::gpu_test_lock();
+    let root = tempfile::tempdir().unwrap();
+    checkpoint(root.path(), false);
+    let expected = result(
+        &service(root.path(), IdentityMode::Full)
+            .without_saved_embeddings()
+            .unwrap(),
+    )
+    .await;
+    for identified in [false, true] {
+        let model = NativeEmbeddingService::load_directory(
+            EmbeddingModel::Qwen3Embedding0_6B,
+            root.path(),
+            identified,
+        )
+        .unwrap();
+        assert_eq!(model.max_context(), 8);
+        assert_eq!(model.dimensions(), 32);
+        let mut counts = Vec::new();
+        model.count_batch(&["a".into(), "a ".repeat(9)], |c| counts.push(c));
+        assert_eq!(counts[0].embedded, 3);
+        assert!(counts[1].before_truncation > model.max_context());
+        let got = model.encode_identified(&["a"]).unwrap();
+        assert_eq!(got.embeddings, expected.embeddings);
+        assert!(got.backends[0].is_some());
+        assert_eq!(got.identity.known_match(&expected.identity), identified);
+        if !identified {
+            assert!(matches!(got.identity, EmbeddingSpaceIdentity::Unavailable));
+        }
+    }
+}
+
 #[tokio::test]
 async fn ordered_l2_separates_qwen_identities_and_saved_embeddings() {
     #[cfg(target_os = "macos")]

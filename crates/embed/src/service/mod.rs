@@ -38,6 +38,9 @@ pub use native::NativeEmbeddingService;
 #[cfg(feature = "service")]
 #[doc(hidden)]
 pub use native::block_on;
+#[cfg(feature = "serving-support")]
+#[doc(hidden)]
+pub use native::directory;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use native::identify_bytes;
 

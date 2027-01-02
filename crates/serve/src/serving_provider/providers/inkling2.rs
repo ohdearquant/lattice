@@ -12,7 +12,7 @@ use crate::serving_factory::ServingFactory;
 use crate::serving_host::ServingHandle;
 use crate::serving_provider::{
     CheckpointEvidence, ImplicitPooledEmbeddingPlan, LatticeOpenOptions, LatticeRoutePlan,
-    RegisteredProvider, ServingEntry, ServingProvider,
+    ServingEntry, ServingProvider,
 };
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_provider::{
@@ -162,18 +162,4 @@ fn standalone_refusal() -> String {
         "{INKLING2_STANDALONE_UNSUPPORTED_CODE}: Inkling 2 checkpoints are served by `lattice \
          serve` on the CPU backend, not by the standalone lattice_serve binary"
     )
-}
-
-impl RegisteredProvider for Inkling2Provider {
-    fn generation(&self) -> Option<&dyn ServingProvider> {
-        Some(self)
-    }
-
-    fn pooled_embeddings(&self) -> Option<&dyn crate::serving_provider::PooledEmbeddingProvider> {
-        None
-    }
-
-    fn text_embeddings(&self) -> Option<&dyn crate::serving_provider::TextEmbeddingProvider> {
-        None
-    }
 }

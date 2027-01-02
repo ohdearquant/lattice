@@ -2,8 +2,12 @@
 
 use std::sync::Arc;
 
+use crate::serving_provider::providers::qwen::embedding::EmbeddingModel;
 use lattice_arch::embedding_space::EmbeddingSpaceIdentity;
 use lattice_arch::family::Backend;
+use lattice_embed::service::{
+    EmbeddingBackend, IdentifiedEmbeddings, directory::DirectoryEmbeddings,
+};
 use lattice_inference::error::InferenceError;
 use lattice_inference::forward::cpu_f16::PoolingStrategy;
 
@@ -29,51 +33,17 @@ pub struct TokenCounts {
 
 type IdentifiedPooledEmbedding = (Vec<f32>, EmbeddingSpaceIdentity, Backend);
 
-pub(crate) trait PooledEmbeddingService: Send + Sync {
-    fn representation(&self) -> EmbeddingRepresentation;
-    fn max_context(&self) -> usize;
-    fn text_counts(&self, text: &str) -> TokenCounts;
-    fn image_scaffold_len(&self, image: &[u8]) -> Result<usize, InferenceError>;
-    fn embed_text(&self, text: &str, pooling: PoolingStrategy) -> Result<Vec<f32>, InferenceError>;
-    fn embed_image(
-        &self,
-        image: &[u8],
-        pooling: PoolingStrategy,
-    ) -> Result<Vec<f32>, InferenceError>;
-    fn embed_text_identified(
-        &self,
-        text: &str,
-        pooling: PoolingStrategy,
-    ) -> Result<IdentifiedPooledEmbedding, InferenceError>;
-    fn embed_image_identified(
-        &self,
-        image: &[u8],
-        pooling: PoolingStrategy,
-    ) -> Result<IdentifiedPooledEmbedding, InferenceError>;
-}
-
 pub(crate) type IdentifiedTextBatch = (Vec<Vec<f32>>, EmbeddingSpaceIdentity, Option<Backend>);
-
-pub(crate) trait TextEmbeddingService: Send + Sync {
-    fn representation(&self) -> EmbeddingRepresentation;
-    fn max_context(&self) -> usize;
-    fn count_batch(&self, input: &[String]) -> Vec<TokenCounts>;
-    fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError>;
-    fn encode_batch_identified(
-        &self,
-        input: &[String],
-    ) -> Result<IdentifiedTextBatch, InferenceError>;
-}
 
 /// Shared access to a loaded pooled embedding service.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct PooledEmbeddingHandle {
-    inner: Arc<dyn PooledEmbeddingService>,
+    pub(crate) inner: Arc<EmbeddingModel>,
 }
 
 impl PooledEmbeddingHandle {
-    pub(crate) fn new(inner: Arc<dyn PooledEmbeddingService>) -> Self {
+    pub(crate) fn new(inner: Arc<EmbeddingModel>) -> Self {
         Self { inner }
     }
 
@@ -112,7 +82,7 @@ impl PooledEmbeddingHandle {
         image: &[u8],
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
-        self.inner.embed_image(image, pooling)
+        self.inner.embed_image_best_effort(image, "", pooling)
     }
 
     /// Returns the text vector, its space and the backend used. Rejects input over the context limit.
@@ -132,53 +102,8 @@ impl PooledEmbeddingHandle {
         image: &[u8],
         pooling: PoolingStrategy,
     ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
-        self.inner.embed_image_identified(image, pooling)
-    }
-}
-
-impl PooledEmbeddingService for PooledEmbeddingHandle {
-    fn representation(&self) -> EmbeddingRepresentation {
-        self.inner.representation()
-    }
-
-    fn max_context(&self) -> usize {
-        self.inner.max_context()
-    }
-
-    fn text_counts(&self, text: &str) -> TokenCounts {
-        self.inner.text_counts(text)
-    }
-
-    fn image_scaffold_len(&self, image: &[u8]) -> Result<usize, InferenceError> {
-        self.inner.image_scaffold_len(image)
-    }
-
-    fn embed_text(&self, text: &str, pooling: PoolingStrategy) -> Result<Vec<f32>, InferenceError> {
-        self.inner.embed_text(text, pooling)
-    }
-
-    fn embed_image(
-        &self,
-        image: &[u8],
-        pooling: PoolingStrategy,
-    ) -> Result<Vec<f32>, InferenceError> {
-        self.inner.embed_image(image, pooling)
-    }
-
-    fn embed_text_identified(
-        &self,
-        text: &str,
-        pooling: PoolingStrategy,
-    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
-        self.inner.embed_text_identified(text, pooling)
-    }
-
-    fn embed_image_identified(
-        &self,
-        image: &[u8],
-        pooling: PoolingStrategy,
-    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
-        self.inner.embed_image_identified(image, pooling)
+        self.inner
+            .embed_image_best_effort_identified(image, pooling)
     }
 }
 
@@ -186,17 +111,31 @@ impl PooledEmbeddingService for PooledEmbeddingHandle {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct TextEmbeddingHandle {
-    inner: Arc<dyn TextEmbeddingService>,
+    inner: Arc<DirectoryEmbeddings>,
+    loader_format: &'static str,
+}
+
+pub(crate) fn device(backend: EmbeddingBackend) -> Backend {
+    match backend {
+        EmbeddingBackend::Cpu => Backend::Cpu,
+        EmbeddingBackend::Metal => Backend::Metal,
+    }
 }
 
 impl TextEmbeddingHandle {
-    pub(crate) fn new(inner: Arc<dyn TextEmbeddingService>) -> Self {
-        Self { inner }
+    pub(crate) fn new(service: DirectoryEmbeddings, loader_format: &'static str) -> Self {
+        Self {
+            inner: Arc::new(service),
+            loader_format,
+        }
     }
 
     /// Returns the loader identifier and vector width.
     pub fn representation(&self) -> EmbeddingRepresentation {
-        self.inner.representation()
+        EmbeddingRepresentation {
+            loader_format: self.loader_format,
+            dimensions: self.inner.dimensions(),
+        }
     }
 
     /// Returns the maximum accepted text input length.
@@ -206,21 +145,41 @@ impl TextEmbeddingHandle {
 
     /// Returns each input's raw pre-truncation and embedded token lengths.
     pub fn count_batch(&self, input: &[String]) -> Vec<TokenCounts> {
-        self.inner.count_batch(input)
+        let mut counts = Vec::with_capacity(input.len());
+        self.inner.count_batch(input, |n| {
+            counts.push(TokenCounts {
+                pre_truncation: n.before_truncation,
+                embedded: n.embedded,
+            })
+        });
+        counts
     }
 
     /// Computes one embedding vector for each input string.
     pub fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError> {
-        self.inner.encode_batch(input)
+        let views: Vec<_> = input.iter().map(String::as_str).collect();
+        self.inner.encode(&views)
     }
 
-    /// Returns ordered vectors, their shared space identity and the batch backend.
-    /// Empty batches have no backend. An empty batch, ordinary load or missing
-    /// evidence yields an unavailable identity.
+    pub(crate) fn rows(&self, input: &[String]) -> Result<IdentifiedEmbeddings, InferenceError> {
+        let views: Vec<_> = input.iter().map(String::as_str).collect();
+        self.inner.encode_identified(&views)
+    }
+
+    /// Returns ordered vectors and their shared space identity. Empty batches or rows
+    /// produced on different devices have no single batch backend.
     pub fn encode_batch_identified(
         &self,
         input: &[String],
     ) -> Result<IdentifiedTextBatch, InferenceError> {
-        self.inner.encode_batch_identified(input)
+        let batch = self.rows(input)?;
+        let backend = batch
+            .backends
+            .first()
+            .copied()
+            .flatten()
+            .filter(|b| batch.backends.iter().all(|x| *x == Some(*b)))
+            .map(device);
+        Ok((batch.embeddings, batch.identity, backend))
     }
 }
