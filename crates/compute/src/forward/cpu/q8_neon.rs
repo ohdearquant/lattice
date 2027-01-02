@@ -61,6 +61,7 @@ fn validate_q8_args(
 ///
 /// Returns `(quantized_vector, scale)` where `x[i] ≈ quantized[i] * scale`.
 /// Tiny inputs use a representable scale large enough to cover the peak.
+/// An input with a NaN has the scale NaN, so every output of a product over it is NaN.
 pub fn quantize_vec_q8(x: &[f32]) -> (Vec<i8>, f32) {
     let mut x_q = Vec::with_capacity(x.len());
     let x_scale = quantize_vec_q8_into(x, &mut x_q);
@@ -360,17 +361,24 @@ pub fn matmul_q8_neon(x: &[f32], weights: &[u8], n: usize, k: usize) -> Vec<f32>
 
 /// **Unstable**: Q8_0 quantize into a pre-allocated buffer; may change with block format.
 ///
-/// Quantize `x` into `x_q`, reusing its allocated capacity. Returns x_scale.
+/// Quantize `x` into `x_q`, reusing its allocated capacity. Returns x_scale,
+/// which is NaN if `x` has a NaN.
 pub fn quantize_vec_q8_into(x: &[f32], x_q: &mut Vec<i8>) -> f32 {
     x_q.resize(x.len(), 0);
     quantize_q8(x, x_q, |q| q)
 }
 
 fn quantize_q8<T: Copy>(input: &[f32], codes: &mut [T], encode: impl Fn(i8) -> T) -> f32 {
-    let peak = input.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    if peak == 0.0 {
+    // Magnitudes order like their bits, with NaN above infinity. `f32::max`
+    // would drop a NaN, and its code would be an ordinary zero.
+    let peak = f32::from_bits(
+        input
+            .iter()
+            .fold(0, |m: u32, v| m.max(v.to_bits() & 0x7fff_ffff)),
+    );
+    if peak == 0.0 || peak.is_nan() {
         codes.fill(encode(0));
-        return 0.0;
+        return peak;
     }
     let mut scale = peak / 127.0;
     let inv = scale.recip();
