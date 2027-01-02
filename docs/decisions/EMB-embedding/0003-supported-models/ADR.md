@@ -134,9 +134,10 @@ full length. The vector is cut and then brought to length one again. For any oth
 range, `ModelConfig::try_new` returns an error.
 
 The makers of Qwen3-Embedding name every length from 32 up. The makers of EmbeddingGemma 2 name 128, 256, 512 and 768.
-The service takes the others too and promises nothing about them. The encoder without packages offers the four named
-lengths alone, and 512 unless it is asked for another (EMB0009/D6). In both the name of the vector space holds the length,
-so an application can tell vectors of two lengths apart.
+From 32 up to the full length the service takes every other number too and promises nothing about its quality. A number
+below 32 or above the full length is the error named above. The encoder without packages offers the four named lengths
+alone, and 512 unless it is asked for another (EMB0009/D6). In both the name of the vector space holds the length, so an
+application can tell vectors of two lengths apart.
 
 Comes from: the model cards (A4) for the lengths. The 512 of the encoder and the length in the name are a decision of the
 maintainers and no measurement. That an error comes before the first text is a choice of this record, and the tests hold
