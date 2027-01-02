@@ -353,17 +353,17 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code   | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ------ | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 221   | 111756 | 20799   | 9254  | 1629  | 543         | 190      |
+| `src/`      | 221   | 111785 | 20795   | 9252  | 1630  | 543         | 190      |
 | `tests/`    | 3     | 262    | 7       | 16    | 7     | 0           | 0        |
 | `examples/` | 2     | 167    | 4       | 10    | 1     | 0           | 0        |
-| total       | 226   | 112185 | 20810   | 9280  | 1637  | 543         | 190      |
+| total       | 226   | 112214 | 20806   | 9278  | 1638  | 543         | 190      |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 4     | 28.2 KiB  |
-| `.md`     | 1     | 233 B     |
+| `.md`     | 1     | 1.1 KiB   |
 | `.metal`  | 9     | 186.3 KiB |
 | `.toml`   | 1     | 2.0 KiB   |
 
@@ -373,7 +373,7 @@ Other tracked files (the README excluded):
 
 ### In-crate documentation
 
-No Markdown files besides this README.
+- [Changelog](CHANGELOG.md) (`CHANGELOG.md`)
 
 <!-- generated:docs:end -->
 
