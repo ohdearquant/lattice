@@ -77,18 +77,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Text generation
 
-| Model                           | CPU       | Metal      | `lattice serve` | Notes                                                          |
-| ------------------------------- | --------- | ---------- | --------------- | -------------------------------------------------------------- |
-| Qwen3.5 0.8B, 2B                | yes       | yes        | CPU, Metal      | 4-bit and 8-bit weights, LoRA, image input on Metal            |
-| Qwen3.6 27B                     | yes       | yes, 4-bit | CPU, Metal      | Dense; text only                                               |
-| Qwen3.6 35B-A3B                 | yes       | partial    | CPU             | Mixture of experts; Metal does not read a whole prompt at once |
-| Gemma 4 E2B                     | yes       | no         | CPU             | Text only; also `lattice generate` and `lattice score`         |
-| Inkling 2                       | yes       | library    | CPU             | Looped mixture of experts; text only                           |
-| Qwen4 35B-A3B                   | reference | library    | no              | Mixture of experts; text only; build from this repository      |
-| Nemotron Labs Cascade 3 30B A3B | reference | library    | no              | Mamba-2, attention and experts; build from this repository     |
-| Muse Glimmer 1.5 30B            | reference | no         | no              | Text only; build from this repository                          |
+| Model                           | CPU       | Metal      | `lattice serve` | LoRA                    | Notes                                                          |
+| ------------------------------- | --------- | ---------- | --------------- | ----------------------- | -------------------------------------------------------------- |
+| Qwen3.5 0.8B, 2B                | yes       | yes        | CPU, Metal      | yes                     | 4-bit and 8-bit weights, image input on Metal                  |
+| Qwen3.6 27B                     | yes       | yes, 4-bit | CPU, Metal      | yes                     | Dense; text only                                               |
+| Qwen3.6 35B-A3B                 | yes       | partial    | CPU             | yes, not in the experts | Mixture of experts; Metal does not read a whole prompt at once |
+| Gemma 4 E2B                     | yes       | no         | CPU             | no                      | Text only; also `lattice generate` and `lattice score`         |
+| Inkling 2                       | yes       | library    | CPU             | no                      | Looped mixture of experts; text only                           |
+| Qwen4 35B-A3B                   | reference | library    | no              | no                      | Mixture of experts; text only; build from this repository      |
+| Nemotron Labs Cascade 3 30B A3B | reference | library    | no              | no                      | Mamba-2, attention and experts; build from this repository     |
+| Muse Glimmer 1.5 30B            | reference | no         | no              | no                      | Text only; build from this repository                          |
 
 "Reference" is a CPU decoder written for checking results, with no work done on its speed.
+
+"LoRA" says whether the model can run with an adapter. The server applies adapters on Metal; on the CPU
+they run through the library. BERT cross-encoders take one through the library too, and no other model
+does. [docs/models.md](docs/models.md#lora-adapters) has the details.
 
 ### Embeddings
 
@@ -120,8 +124,8 @@ shorter vectors, down to 32 dimensions.
   routes, with streaming. See the [HTTP API](docs/serve-http-api.md).
 - **Quantization.** `lattice quantize` writes 4-bit copies, plain or with
   [QuaRot](docs/q4-quantization.md) rotations.
-- **LoRA.** Train adapters with `lattice-tune`, load PEFT files, and switch adapters per request
-  without reloading the model.
+- **LoRA.** For Qwen3.5: train adapters with `lattice-tune`, load PEFT files, and switch adapters per
+  request without reloading the model.
 - **Structured output.** Decoding constrained by JSON Schema or GBNF.
 - **Vector math.** Runtime-dispatched SIMD for cosine, dot product, L2 and quantized vectors in
   `lattice-simd`.

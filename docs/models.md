@@ -207,6 +207,35 @@ These variables change how a model runs:
   a few greedy outputs, so it is off by default.
 - `LATTICE_GDN_CHUNKED=0`: turn off the chunked Qwen3.5 prefill, which is on by default.
 
+## LoRA adapters
+
+A LoRA adapter is a small file of trained changes that runs on top of an unchanged model. These models
+can use one:
+
+| Model               | On the CPU                  | On Metal                                                          | With `lattice serve`         | Training with `lattice-tune` |
+| ------------------- | --------------------------- | ----------------------------------------------------------------- | ---------------------------- | ---------------------------- |
+| Qwen3.5 0.8B, 2B    | library                     | yes, also with 4-bit and QuaRot weights                           | on Metal, chosen per request | yes                          |
+| Qwen3.6 27B         | library                     | yes, with 4-bit weights                                           | on Metal, chosen per request | not tested                   |
+| Qwen3.6 35B-A3B     | library, not in the experts | library, not in the experts; reads the prompt one token at a time | no                           | no                           |
+| BERT cross-encoders | library                     | no                                                                | no                           | no                           |
+
+All other models run without adapters: Gemma 4, Inkling 2, Qwen4, Nemotron Labs Cascade 3, Muse Glimmer,
+every embedding model, PaddleOCR-VL and the forecasting models. Where such a model is served, a request
+with an adapter gets an error. An adapter on one of the full Qwen3.6 checkpoints has not been tested.
+The `/v1/systemone` route of decider-0.8b has no field for an adapter.
+
+- **Files.** Qwen3.5 and Qwen3.6 load PEFT and MLX safetensors files.
+- **Layers.** In the softmax-attention layers an adapter can change `q_proj`, `k_proj`, `v_proj` and
+  `o_proj`, and in the linear-attention layers `in_proj_qkv`, `in_proj_z` and `out_proj`. The CPU also
+  takes `in_proj_a` and `in_proj_b`, which Metal refuses. In dense models `gate_proj`, `up_proj` and
+  `down_proj` work in every layer. An adapter for a layer that the model does not have is refused.
+- **In the library.** On the CPU, `Qwen35Model::set_lora` takes an adapter, for example a `LoraAdapter` of
+  `lattice-tune`. On Metal, `MetalQwen35State::load_lora_adapter_with_descriptor` does. A cross-encoder
+  takes one in `CrossEncoderModel::score_with_hook`. The `lattice` command has no option for an adapter
+  outside `serve`.
+- **Over HTTP.** Several adapters can be loaded at once, and each chat request picks its own, see
+  [the HTTP API](serve-http-api.md#resident-lora-adapters-and-per-request-selection).
+
 ## Weight formats
 
 Most models load safetensors files with F32, F16 or BF16 values. Muse Glimmer and Nemotron-H accept
@@ -226,15 +255,13 @@ depend on the model:
 
 ## Features around the models
 
-| Feature                 | State                                                                                                      |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
-| LoRA inference          | Qwen3.5 on the CPU and on Metal, with PEFT safetensors files. Per-request selection over HTTP is on Metal. |
-| LoRA on 4-bit weights   | Works on Metal, including QuaRot checkpoints. An adapter for an unknown layer is refused.                  |
-| Half-precision KV cache | Qwen3.5 on Metal with `LATTICE_KV_F16=1`. Off by default.                                                  |
-| Reuse of earlier turns  | Text requests on the Metal routes, see [cross-turn-cache.md](cross-turn-cache.md).                         |
-| Constrained decoding    | A subset of JSON Schema, and GBNF, through the Rust API.                                                   |
-| Speculative decoding    | Experimental: n-gram drafts and multi-token prediction on Metal, greedy only.                              |
-| Batching                | The `batch` module has a scheduler for library use. The HTTP server does not use it.                       |
+| Feature                 | State                                                                              |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| LoRA adapters           | Qwen3.5 and Qwen3.6, and BERT cross-encoders, see [LoRA adapters](#lora-adapters). |
+| Half-precision KV cache | Qwen3.5 on Metal with `LATTICE_KV_F16=1`. Off by default.                          |
+| Reuse of earlier turns  | Text requests on the Metal routes, see [cross-turn-cache.md](cross-turn-cache.md). |
+| Constrained decoding    | A subset of JSON Schema, and GBNF, through the Rust API.                           |
+| Speculative decoding    | Experimental: n-gram drafts and multi-token prediction on Metal, greedy only.      |
 
 Which option each HTTP server accepts is in the [capability matrix](capability-matrix.md).
 
