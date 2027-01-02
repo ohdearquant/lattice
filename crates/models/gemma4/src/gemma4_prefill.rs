@@ -406,7 +406,7 @@ fn rope_tables(inv_freq: &[f32], position: usize, rows: usize, cos: &mut [f32], 
         let pos = (position + row) as u32;
         for i in 0..half {
             let angle = pos as f32 * inv_freq[i];
-            let (s, c) = angle.sin_cos();
+            let (s, c) = lattice_compute::gemma_rope::rope_sin_cos(angle);
             cos[row * width + i] = c;
             cos[row * width + half + i] = c;
             sin[row * width + i] = s;
