@@ -10,8 +10,9 @@ copied_from: the measuring log of 2026-10-07
 
 ## Question
 
-The service takes texts of up to 32,768 bytes, and EmbeddingGemma 2 reads up to 8,192 tokens. Does a text that passes
-the first limit always stay below the second?
+At the time of this measurement the service took texts of up to 32,768 bytes, and EmbeddingGemma 2 read up to 8,192
+tokens. Did a text that passed the first limit always stay below the second? Since 0.26 the first limit is 1 MiB
+(EMB0002, D2).
 
 ## Change
 
