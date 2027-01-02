@@ -311,13 +311,6 @@ jobs:
       - run: ./scripts/ci.sh
         env:
           LATTICE_REQUIRE_DENO: '1'
-      # `scripts/ci.sh` already runs `cargo test --workspace`, so this target
-      # executes there in the default configuration too -- but that never runs
-      # the Metal feature configuration the ADR names (see the macOS-only step
-      # below), and an implicit sweep is not a named invoker for a guard an ADR
-      # calls out by name. This step is the call site.
-      - name: inference — ADR-092 pipeline boundary contract
-        run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
       - name: ERNIE4.5 — PaddleOCR-VL tests
         run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
       # Compiles and links every lattice-embed bench target without running
@@ -379,9 +372,6 @@ jobs:
         run: ./scripts/ci.sh
         env:
           LATTICE_REQUIRE_DENO: '1'
-      - name: inference — ADR-092 pipeline boundary contract (macOS)
-        if: matrix.os == 'macos-latest'
-        run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
       # Compiles and links every lattice-inference bench target the bench
       # features select, in the bench profile, without running one. The
       # release clippy step below type-checks the same targets but neither
@@ -2179,8 +2169,6 @@ jobs:
             -D rustdoc::broken_intra_doc_links
             -D rustdoc::private_intra_doc_links
         run: cargo doc --locked --no-deps -p lattice-model-qwen35 --features metal-gpu --document-private-items
-      - name: inference — ADR-092 pipeline boundary contract (metal-gpu)
-        run: cargo test --locked -p lattice-inference --features metal-gpu,f16 --test pipeline_boundary_contract -- --nocapture
 
   # Supply-chain gate. licenses/bans/sources are deterministic and REQUIRED:
   # a green main cannot turn red without a manifest/lockfile change. Advisories

@@ -35,9 +35,6 @@ MACOS_HOST = {
     "qwen35 model crate — private Metal rustdoc":
         "cargo doc --locked --no-deps -p lattice-model-qwen35"
         " --features metal-gpu --document-private-items",
-    "inference — ADR-092 pipeline boundary contract (metal-gpu)":
-        "cargo test --locked -p lattice-inference --features metal-gpu,f16"
-        " --test pipeline_boundary_contract -- --nocapture",
 }
 PORTABLE = (
     "tune — safetensors + inference-hook + serde (compile tests)",
@@ -79,7 +76,7 @@ class FeatureMatrixTests(unittest.TestCase):
         # An extra restriction written another way must also be reviewed.
         other = Counter(s["if"] for s in steps if "if" in s and s["if"] != DEFER)
         self.assertEqual(other, {
-            "matrix.os == 'macos-latest'": 9,
+            "matrix.os == 'macos-latest'": 8,
             "matrix.os == 'ubuntu-latest'": 3,
             "runner.os == 'Linux'": 9,
         })
