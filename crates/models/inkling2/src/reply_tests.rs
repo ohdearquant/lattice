@@ -1,9 +1,10 @@
 //! The reply split on hand-written id sequences, with the published marker ids.
 
+use lattice_arch::decoder::ReplyField;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::BpeTokenizer;
 
-use crate::reply::{ReplyField, ReplyMarkers, ReplySplit};
+use crate::reply::{ReplyMarkers, ReplySplit};
 
 const MODEL: u32 = 200_001;
 const XML: u32 = 200_024;
@@ -70,7 +71,7 @@ fn a_reply_that_ends_inside_reasoning_has_no_content() {
 #[test]
 fn a_tool_call_message_is_split_off_from_the_content() {
     let ids = [MODEL, JSON, 400, 401, END, MODEL, TEXT, 200, END];
-    assert_eq!(of(ReplyField::ToolCall, &ids), [400, 401]);
+    assert_eq!(fields(&ids)[..5], [None; 5]);
     assert_eq!(of(ReplyField::Content, &ids), [200]);
 }
 

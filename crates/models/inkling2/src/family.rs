@@ -1,19 +1,18 @@
 //! The loaded model and its tokenizer behind `lattice_arch::decoder::DecoderModel`, its
 //! generation entry points, and the family descriptor for `model_type` `inkling2_loop`.
 
-use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
 use lattice_arch::__internal::check_prompt_not_empty;
 use lattice_arch::decoder::driver::DriverTrace;
 use lattice_arch::decoder::{
-    Cancellation, DecoderModel, DecoderSession, SessionRequest, TextDecoder, TextStream, driver,
+    DecoderModel, DecoderSession, Reply, ReplyField, ScoresSession, SessionRequest, TextDecoder,
+    TextStream, TokenScores, generate_reply,
 };
 use lattice_arch::family::{FamilyDescriptor, LoadRequest};
 use lattice_arch::generation::{GenerateConfig, GenerateOutput};
 use lattice_arch::inkling2_config::parse_config;
-use lattice_arch::stop_reason::StopReason;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::__internal::{
     IncrementalDetokenizer, decode_tokens, encode_text_without_added_tokens,
@@ -22,11 +21,35 @@ use lattice_tokenizer::__internal::{
 };
 use lattice_tokenizer::BpeTokenizer;
 
+use crate::cache::Inkling2Cache;
 use crate::loader::Inkling2Checkpoint;
 use crate::model::Inkling2Model;
-use crate::reply::{ReplyField, ReplyMarkers, ReplySplit};
-use crate::session::Inkling2CpuSession;
+use crate::reply::{ReplyMarkers, ReplySplit};
 use crate::weights::Inkling2Weights;
+
+/// Prompt tokens per forward call during prefill. Cancellation is checked between calls.
+pub(crate) const PREFILL_CHUNK: usize = 64;
+
+/// The model with the cache of one sequence.
+pub(crate) struct Scores<'model> {
+    model: &'model Inkling2Model,
+    cache: Inkling2Cache,
+}
+
+impl<'model> Scores<'model> {
+    pub(crate) fn new(model: &'model Inkling2Model) -> Self {
+        Self {
+            model,
+            cache: model.new_cache(),
+        }
+    }
+}
+
+impl TokenScores for Scores<'_> {
+    fn run(&mut self, tokens: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        self.model.forward(tokens, &mut self.cache)
+    }
+}
 
 /// A chat reply from [`Inkling2CpuDecoder::generate_reply`]: the output, whose text is the
 /// content field, the reasoning field, and the decoder driver's counters for the request.
@@ -117,6 +140,12 @@ impl Inkling2CpuDecoder {
         &self.tokenizer
     }
 
+    /// The model's state for a new sequence, for
+    /// [`lattice_arch::decoder::ScoresSession`].
+    pub fn scores(&self) -> impl TokenScores + '_ {
+        Scores::new(&self.model)
+    }
+
     /// The end-of-sequence token id.
     pub fn eos_token_id(&self) -> u32 {
         self.eos_token_id
@@ -181,7 +210,7 @@ impl Inkling2CpuDecoder {
     /// Generates from `prompt_ids`, passing each piece of text to `on_token` as it is
     /// confirmed. `should_cancel` is polled before the prefill, between prefill chunks and
     /// before each decode step; it, or `on_token` returning `false`, ends generation with
-    /// [`StopReason::Interrupt`]. Special tokens decode to no text, so the returned text joins
+    /// [`lattice_arch::stop_reason::StopReason::Interrupt`]. Special tokens decode to no text, so the returned text joins
     /// the reasoning and the answer; the token ids keep them apart. The end-of-sequence and stop
     /// ids are not part of the output.
     ///
@@ -203,8 +232,15 @@ impl Inkling2CpuDecoder {
         F: FnMut(&str) -> bool,
         C: FnMut() -> bool,
     {
-        self.run(prompt_ids, gen_cfg, |_| true, on_token, should_cancel)
-            .map(|(output, _)| output)
+        self.reply(
+            prompt_ids,
+            gen_cfg,
+            |_| Some(ReplyField::Content),
+            on_token,
+            |_| true,
+            should_cancel,
+        )
+        .map(|reply| reply.output)
     }
 
     /// Generates a chat reply from `prompt_ids` as
@@ -219,8 +255,8 @@ impl Inkling2CpuDecoder {
     ///
     /// `on_content` receives each piece of content and `on_reasoning` each piece of reasoning, in
     /// the order they are generated; a reasoning piece is passed as soon as its token is decoded.
-    /// Either returning `false` ends generation with [`StopReason::Interrupt`] before the next
-    /// decode step.
+    /// Either returning `false` ends generation with
+    /// [`lattice_arch::stop_reason::StopReason::Interrupt`] before the next decode step.
     ///
     /// # Errors
     ///
@@ -231,9 +267,9 @@ impl Inkling2CpuDecoder {
         &self,
         prompt_ids: &[u32],
         gen_cfg: &GenerateConfig,
-        mut on_content: F,
-        mut on_reasoning: R,
-        mut should_cancel: C,
+        on_content: F,
+        on_reasoning: R,
+        should_cancel: C,
     ) -> Result<Inkling2Reply, InferenceError>
     where
         F: FnMut(&str) -> bool,
@@ -241,111 +277,48 @@ impl Inkling2CpuDecoder {
         C: FnMut() -> bool,
     {
         let mut split = ReplySplit::new(ReplyMarkers::from_tokenizer(&self.tokenizer)?);
-        let reasoning = RefCell::new(Reasoning {
-            stream: BpeStream {
-                tokenizer: &self.tokenizer,
-                detokenizer: incremental_detokenizer_new(),
-            },
-            text: String::new(),
-            open: false,
-            stop: false,
-        });
-        let (output, trace) = self.run(
+        let reply = self.reply(
             prompt_ids,
             gen_cfg,
-            |id| {
-                let field = split.push(id);
-                reasoning.borrow_mut().push(
-                    id,
-                    field == Some(ReplyField::Reasoning),
-                    &mut on_reasoning,
-                );
-                field == Some(ReplyField::Content)
-            },
-            |piece| piece.is_empty() || on_content(piece),
-            || reasoning.borrow().stop || should_cancel(),
+            |id| split.push(id),
+            on_content,
+            on_reasoning,
+            should_cancel,
         )?;
-        let mut reasoning = reasoning.into_inner();
-        reasoning.close(&mut on_reasoning);
         Ok(Inkling2Reply {
-            output,
-            reasoning: reasoning.text,
-            trace,
+            output: reply.output,
+            reasoning: reply.reasoning,
+            trace: reply.trace,
         })
     }
 
-    /// Generation through the driver; only ids `keep` accepts reach the text.
-    fn run<K, F, C>(
+    /// Admits a prompt and generates, with `field` naming the field of each generated id.
+    fn reply(
         &self,
         prompt_ids: &[u32],
         gen_cfg: &GenerateConfig,
-        mut keep: K,
-        mut on_token: F,
-        should_cancel: C,
-    ) -> Result<(GenerateOutput, DriverTrace), InferenceError>
-    where
-        K: FnMut(u32) -> bool,
-        F: FnMut(&str) -> bool,
-        C: FnMut() -> bool,
-    {
-        let prompt_tokens = prompt_ids.len();
-        check_prompt_not_empty(prompt_tokens)?;
+        field: impl FnMut(u32) -> Option<ReplyField>,
+        on_content: impl FnMut(&str) -> bool,
+        on_reasoning: impl FnMut(&str) -> bool,
+        should_cancel: impl FnMut() -> bool,
+    ) -> Result<Reply, InferenceError> {
+        check_prompt_not_empty(prompt_ids.len())?;
         self.check_prompt_ids(prompt_ids)?;
-        if gen_cfg.max_new_tokens == 0 {
-            let output = GenerateOutput {
-                text: String::new(),
-                token_ids: Vec::new(),
-                prompt_tokens,
-                generated_tokens: 0,
-                stopped: false,
-                stop_reason: Some(StopReason::Length),
-                token_logprobs: Vec::new(),
-            };
-            return Ok((output, DriverTrace::default()));
+        if gen_cfg.max_new_tokens > 0 {
+            self.check_context(prompt_ids.len(), gen_cfg)?;
         }
-        self.check_context(prompt_tokens, gen_cfg)?;
-        let mut session = Inkling2CpuSession::new(
-            &self.model,
-            prompt_ids.to_vec(),
-            gen_cfg.temperature,
-            gen_cfg.seed,
-        )?;
-        let should_cancel = RefCell::new(should_cancel);
-        let cancel = FnMutCancellation(&should_cancel);
-        let stream = RefCell::new(BpeStream {
-            tokenizer: &self.tokenizer,
-            detokenizer: incremental_detokenizer_new(),
-        });
-        let mut text = String::new();
-        let mut token_logprob_end_offsets = Vec::new();
         let request = SessionRequest::new(prompt_ids.to_vec(), gen_cfg.clone(), self.eos_token_id);
-        let result = driver::run_into(
-            &mut session,
+        generate_reply(
+            &mut ScoresSession::new(self.scores(), &request, PREFILL_CHUNK)?,
             &request,
-            true,
-            &cancel,
-            |_| {},
-            |id, out| {
-                if keep(id) {
-                    stream.borrow_mut().push_into(id, out);
-                }
+            &BpeText {
+                tokenizer: self.tokenizer.clone(),
             },
-            &mut text,
-            &mut token_logprob_end_offsets,
-            |delta, _| on_token(delta),
-            || {},
-            || stream.borrow_mut().finish(),
-        )?;
-        let output = GenerateOutput {
-            text,
-            generated_tokens: result.generated_ids.len(),
-            token_ids: result.generated_ids,
-            prompt_tokens,
-            stopped: result.stopped,
-            stop_reason: Some(result.stop_reason),
-            token_logprobs: result.token_logprobs,
-        };
-        Ok((output, result.trace))
+            field,
+            on_content,
+            on_reasoning,
+            should_cancel,
+        )
     }
 
     fn check_prompt_ids(&self, prompt_ids: &[u32]) -> Result<(), InferenceError> {
@@ -448,23 +421,11 @@ impl DecoderModel for Inkling2CpuDecoder {
         if config.max_new_tokens > 0 {
             self.check_decode(prompt.len(), config)?;
         }
-        let session = Inkling2CpuSession::new(
-            &self.model,
-            prompt.to_vec(),
-            config.temperature,
-            config.seed,
-        )?;
-        Ok(Box::new(session))
-    }
-}
-
-/// Adapts a polled `FnMut() -> bool` to [`Cancellation`], whose blanket implementation covers
-/// only `Fn` closures.
-struct FnMutCancellation<'a, F: FnMut() -> bool>(&'a RefCell<F>);
-
-impl<F: FnMut() -> bool> Cancellation for FnMutCancellation<'_, F> {
-    fn is_cancelled(&self) -> bool {
-        (self.0.borrow_mut())()
+        Ok(Box::new(ScoresSession::new(
+            self.scores(),
+            request,
+            PREFILL_CHUNK,
+        )?))
     }
 }
 
@@ -499,52 +460,6 @@ impl TextStream for BpeStream<'_> {
 
     fn finish(&mut self) -> String {
         incremental_detokenizer_finish(&mut self.detokenizer)
-    }
-}
-
-/// The reasoning field of a reply as it is generated, decoded by a stream of its own so its bytes
-/// never join a content byte in one character.
-struct Reasoning<'t> {
-    stream: BpeStream<'t>,
-    text: String,
-    /// The last token was a reasoning token, so the stream may hold the start of a character.
-    open: bool,
-    /// The sink declined a piece; generation stops before the next decode step.
-    stop: bool,
-}
-
-impl Reasoning<'_> {
-    /// Takes the next generated id. A reasoning id is decoded and its text passed to `sink`.
-    /// The first id after a reasoning body flushes the stream, so the body's last character
-    /// reaches `sink` before anything generated after it.
-    fn push(&mut self, id: u32, reasoning: bool, sink: &mut impl FnMut(&str) -> bool) {
-        let start = self.text.len();
-        if reasoning {
-            self.stream.push_into(id, &mut self.text);
-            self.open = true;
-        } else if self.open {
-            let tail = self.stream.finish();
-            self.text.push_str(&tail);
-            self.open = false;
-        }
-        self.emit(start, sink);
-    }
-
-    /// Flushes a body that generation ended inside.
-    fn close(&mut self, sink: &mut impl FnMut(&str) -> bool) {
-        if self.open {
-            let start = self.text.len();
-            let tail = self.stream.finish();
-            self.text.push_str(&tail);
-            self.open = false;
-            self.emit(start, sink);
-        }
-    }
-
-    fn emit(&mut self, start: usize, sink: &mut impl FnMut(&str) -> bool) {
-        if self.text.len() > start && !sink(&self.text[start..]) {
-            self.stop = true;
-        }
     }
 }
 

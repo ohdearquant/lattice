@@ -12,7 +12,9 @@
 //! may still change in a minor release. A model family implements [`DecoderSession`] and runs it
 //! with [`driver::run`]; the records the trait exchanges are `#[non_exhaustive]` and built with
 //! their constructors, so an implementation outside this crate can return every value the trait
-//! asks for.
+//! asks for. A model that returns the scores of every vocabulary id needs no session of its own:
+//! it implements [`TokenScores`], and [`ScoresSession`] samples and keeps the order of calls.
+//! [`generate_reply`] runs one chat reply on a session and keeps its reasoning apart.
 //!
 //! **One request per session.** A session serves one request and [`DecoderSession::finish`] ends
 //! it; the call order and what an implementation must refuse are stated once, on
@@ -36,6 +38,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The autoregressive driver (ADR-090 row C): one loop over `&mut dyn DecoderSession`
 /// that drives the shared decode policy unchanged.
 pub mod driver;
+
+mod reply;
+mod session;
+
+pub use reply::{Reply, ReplyField, generate_reply};
+pub use session::{ScoresSession, TokenScores};
 
 /// The speculative extension of the session contract and its driver (ADR-090 D2, D6). Internal:
 /// reached by the facade through `__internal`, never re-exported here.
@@ -790,5 +798,7 @@ pub trait DecoderModel {
     ) -> Result<Box<dyn DecoderSession + 'm>, InferenceError>;
 }
 
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
