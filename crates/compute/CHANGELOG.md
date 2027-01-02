@@ -6,6 +6,10 @@ workspace version; the workspace release notes are in
 
 ## [Unreleased]
 
+### Fixed
+
+- A NaN in the input of a product over `Q8_0` or ternary weights gives NaN in every output. Before, the NaN counted as zero and the product returned ordinary numbers. Finite inputs keep their results.
+
 ### Removed
 
 - **Breaking:** the paged key/value cache in `kv_cache` (`PagedKVCache`, `PagedKVCacheConfig`, `PagePool`, `PageTable`, `CacheType`, `EvictionPolicy`, `PrefixPageCache`, `PrefixPageCacheConfig`, `PrefixKey`, `PrefixEntry` and `SharedPageRef`). Only the batch scheduler used it. `FlatKVCache`, `AdapterId` and the reuse of a conversation's cache between turns stay. A program that used the paged cache stays on 0.25 or takes `FlatKVCache`.

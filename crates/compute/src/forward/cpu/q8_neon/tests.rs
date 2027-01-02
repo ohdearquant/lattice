@@ -292,6 +292,29 @@ fn test_quantize_vec_into_zero_input_clears_reused_scratch() {
     assert_eq!(scratch, vec![0, 0]);
 }
 
+#[test]
+fn a_nan_in_the_input_reaches_every_output() {
+    let (n, k) = (5, 96);
+    let weights = raw_blocks(n, k, |_, _| 0.5, |row, _, lane| (row + lane) as i8);
+    for index in [0, 40, k - 1] {
+        for nan in [f32::NAN, -f32::NAN] {
+            for rest in [0.0, 1.0, f32::INFINITY] {
+                let mut x = vec![rest; k];
+                x[index] = nan;
+                let case = format!("{nan} at {index} beside {rest}");
+                let (codes, scale) = quantize_vec_q8(&x);
+                assert!(scale.is_nan(), "{case}");
+                let mut scalar = vec![0.0; n];
+                matvec_q8_scalar(&codes, scale, &weights, n, k, &mut scalar);
+                assert!(scalar.iter().all(|y| y.is_nan()), "{case}: {scalar:?}");
+                let y = matmul_q8_neon(&x, &weights, n, k);
+                assert!(y.iter().all(|y| y.is_nan()), "{case}: {y:?}");
+                check_wrappers(&x, &weights, n);
+            }
+        }
+    }
+}
+
 fn raw_blocks(
     n: usize,
     k: usize,
