@@ -19,6 +19,16 @@ was: []
 A model spends most of its time multiplying matrices. Make these products as fast as each processor allows, for one row
 and for many, and let nobody get another result because their machine has more cores.
 
+This record was changed on 2027-01-02. What changed:
+
+- Every decision says where it comes from.
+- D1: a model may have a product of its own where that was measured as faster.
+- D2: a faster way to share out work may change the last bits, within the limits of EMB0005 and after a measurement.
+- D3: a limit without a run behind it is called provisional.
+- D5: a measurement decides which shapes get a kernel. Before, every row with at least 16 numbers needed one.
+- D6: a caller may ask for a copy of the weights in 32 bits, and how much of a matrix is widened at once is a matter of
+  measurement.
+
 ## Context
 
 A layer multiplies the numbers of its tokens, one row for each token, by a fixed matrix of weights. Every number of the
@@ -58,11 +68,18 @@ EMB0005 decides how an encoder uses these products: which level spreads its work
 The first line of the table does not apply inside a task of the pool or in a pool of one thread. With the feature for
 `gemm`, EMB0005 D3 says what changes.
 
-The caller asks for a product and does not choose. A model that keeps a second copy of its weights for macOS, in the
-order that Accelerate reads faster, uses `ProjectionWeight`, which follows the same table.
+The table is about the products that all models share. The caller asks for a product and does not choose. A model that
+keeps a second copy of its weights for macOS, in the order that Accelerate reads faster, uses `ProjectionWeight`, which
+follows the same table.
 
-Violated when: a model has a product of its own beside these, or a line of the table applies on a system for which it
-was not measured.
+A model may have a product of its own if it is faster in that model and a test compares it with the plain form. The
+encoders without packages have their own for another reason: they depend on no other crate that computes (EMB0001,
+EMB0009).
+
+Comes from: measurements ([appendix 03](appendix/03-rows-that-do-not-fill-a-tile.md), [appendix 04](appendix/04-a-few-rows-against-many-weights.md)).
+
+Violated when: a model has a product of its own and neither a measurement nor a record gives the reason, or a line of
+the table applies on a system for which it was not measured.
 
 ### D2: Work is cut between two results and never inside a sum
 
@@ -77,8 +94,14 @@ This holds outside macOS. What Accelerate does inside is not known to us, and th
 first line of the table in D1 asks whether there is a pool to share with. So a product of 2 to 8 rows against a large
 matrix can have other last bits with a pool of one thread, or inside a task. Whether that stays is open.
 
-Violated when: a product outside macOS gives other bits with another number of threads, or a second exception appears on
-macOS.
+Equal bits are what we have, and they are not worth any price. A way that shares out better and gives other last bits
+may be added if a whole model gets faster with it and its vectors stay within the limits of EMB0005 D7. The record then
+names it beside the exception for macOS. A program that needs equal bits uses a pool of a fixed size.
+
+Comes from: the instruction.
+
+Violated when: a product outside macOS gives other bits with another number of threads and this record does not name the
+case, or a second exception appears on macOS in the same way.
 
 ### D3: Each limit stands on a run with products on both sides of it
 
@@ -96,8 +119,12 @@ one thread.
 A limit that was measured with one kernel says little about the next one. Whoever makes a kernel much faster measures
 the limits again that were set with the old one.
 
-Violated when: a limit has no run behind it that shows a loss on one side and a gain on the other, or a kernel gets much
-faster and its limits stay without a word.
+A limit that was set without such a run is provisional, and the issue that asks for the run is named in Open.
+
+Comes from: a measurement (appendix 01). The factor of two is a choice of this record.
+
+Violated when: a limit has no run behind it that shows a loss on one side and a gain on the other and is not called
+provisional, or a kernel gets much faster and its limits stay without a word.
 
 ### D4: A kernel keeps no more sums than there are registers
 
@@ -107,21 +134,29 @@ it reads as well. If they do not all fit, the processor writes sums to memory an
 Both of our tiles did that, with 32 sums. Cutting the tile into blocks that fit made the product for AVX2 twice as fast
 and a whole encoding on arm64 too, without changing a bit ([appendix 02](appendix/02-more-sums-than-registers.md)).
 
-Violated when: the inner loop of a kernel stores a running sum in memory.
+Comes from: a measurement (appendix 02).
+
+Violated when: the inner loop of a kernel stores a running sum in memory, and no measurement shows that it is faster
+that way.
 
 ### D5: Rows that are left over get a kernel too
 
 A tile covers a fixed number of rows. The rest is not handed to a plain loop, because one row at a time is the normal
 case for a language model and not a rest. On x86-64 such rows go to the direct kernel. The tile for NEON has
-instructions for its edges itself.
+instructions for its edges itself. Very short rows may stay in the plain loop if a measurement shows that nothing is
+lost.
 
-Violated when: a product whose shared side has at least 16 numbers runs a whole row in plain Rust on a processor with
-AVX2 or NEON.
+Comes from: a measurement (appendix 03).
+
+Violated when: a shape that a model uses runs in plain Rust on a processor with AVX2 or NEON, a kernel was measured as
+faster for it, and no issue names the gap.
 
 ### D6: Weights with fewer bits stay as they are in memory, and the kernel widens what it reads
 
-A model may keep its weights in 16 bits (`F16`, `BF16`) or in 8. Then no second copy of them in 32 bits is kept. A
-product may widen a part of a matrix into a buffer for its own use, and for a small matrix this part can be the whole.
+A model may keep its weights in 16 bits (`F16`, `BF16`) or in 8. Then no second copy of them in 32 bits is kept, unless
+the caller asks for one to trade memory for speed. A product may widen a part of a matrix into a buffer for its own use,
+and for a small matrix this part can be the whole. How large the part is follows from a measurement that shows the time
+and the size of the buffer.
 
 - **16 bits, few rows.** Each weight is widened in the register where it is used. For `BF16` this holds for up to 12
   rows ([appendix 05](appendix/05-weights-in-16-bits.md)).
@@ -137,8 +172,11 @@ no time. New code does not use it.
 Widening is exact. So a product with `F16` or `BF16` differs from the one with 32-bit weights of the same value only by
 the order of the sums.
 
-Violated when: a model keeps a 32-bit copy beside its short weights, a weight matrix that has more than 1,024 rows, of
-any length, is widened as a whole for one product, or widening changes a value.
+Comes from: what the short formats are for, which is less memory. The ways to widen come from measurements (appendices
+05 and 06).
+
+Violated when: a model keeps a 32-bit copy beside its short weights and nobody asked for it, or widening changes a
+value.
 
 ## Alternatives
 
@@ -192,14 +230,14 @@ Paths are relative to `crates/compute/src/forward/cpu`. Tests of one system or p
 ## Open
 
 - D3: the limit for cutting rows on x86-64 was measured before the kernel became twice as fast. So was the comparison
-  with `gemm` in EMB0005. For the limit of the tile we found no run at all. Issue 4151.
+  with `gemm` in EMB0005. For the limit of the tile we found no run at all, so it is provisional. Issue 4151.
 - D5: `F16` weights on arm64 under Linux, the general product `matmul_into` outside macOS, and AVX2 tiles with fewer
   than 8 columns still run in plain loops, whole or in part. Issue 4152.
 - D6: two products on macOS make new buffers in every call. Issue 4153.
 - D6: whether both forms with 8 bits are needed. Issue 2501.
 - D2: the exception on macOS. Issue 4155.
 - D1, D6: the dot products for macOS and for `BF16` are plain loops that the compiler turns into vector instructions.
-  KRN0001 D4 asks for more. Issue 4154.
+  KRN0001 D4 asks for a benchmark that watches them, or for the instructions. Issue 4154.
 - D2: on arm64 under Linux nothing is shared out until it was measured there (EMB0005 D4). Issue 4125.
 
 ## References
