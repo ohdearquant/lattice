@@ -17,10 +17,12 @@ was: []
 ## Instruction
 
 A model spends most of its time multiplying matrices. Make these products as fast as each processor allows, for one row
-and for many, and let nobody get another result because their machine has more cores.
+and for many.
 
 This record was changed on 2027-01-02. What changed:
 
+- The instruction also said that nobody may get another result because their machine has more cores. That was never
+  asked for. This record had added it. It is gone from the instruction, and what is left of it stands in D2 as a proposal.
 - Every decision says where it comes from.
 - D1: a model may have a product of its own where that was measured as faster.
 - D2: a faster way to share out work may change the last bits, within the limits of EMB0005 and after a measurement.
@@ -98,10 +100,14 @@ Equal bits are what we have, and they are not worth any price. A way that shares
 may be added if a whole model gets faster with it and its vectors stay within the limits of EMB0005 D7. The record then
 names it beside the exception for macOS. A program that needs equal bits uses a pool of a fixed size.
 
-Comes from: the instruction.
+Comes from: a proposal of this record. Nobody asked for equal bits, and no measurement calls for them. What the rule
+costs: a product cannot be shared out into more parts than it has rows, or groups of 16 results for a single row, and
+every way that adds up in pieces has to pass the two conditions above first. How much speed that leaves unused has not
+been measured.
 
 Violated when: a product outside macOS gives other bits with another number of threads and this record does not name the
-case, or a second exception appears on macOS in the same way.
+case, a second exception appears on macOS in the same way, or a way with other last bits is added without a measurement
+in which a whole model got faster, or while a vector of that model is outside the limits of EMB0005 D7.
 
 ### D3: Each limit stands on a run with products on both sides of it
 
