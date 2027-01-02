@@ -47,6 +47,32 @@ fn norm(length: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
+/// A prompt read in blocks and one read token by token rotate by the same bits.
+#[test]
+fn block_and_single_token_rope_tables_are_equal() {
+    let local = gemma4_rope_inv_freq(256, 10_000.0, None);
+    let global = gemma4_rope_inv_freq(512, 1_000_000.0, Some(0.25));
+    for inv_freq in [local, global] {
+        let width = inv_freq.len() * 2;
+        for (position, rows) in [(0, 512), (511, 3), (8_000, 512)] {
+            let mut cos = vec![0.0; rows * width];
+            let mut sin = vec![0.0; rows * width];
+            rope_tables(&inv_freq, position, rows, &mut cos, &mut sin);
+            for row in 0..rows {
+                let (c, s) = gemma4_rope_cos_sin(&inv_freq, &[(position + row) as u32]);
+                let range = row * width..(row + 1) * width;
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&cos[range.clone()]),
+                    bits(&c),
+                    "cos at {position}+{row}"
+                );
+                assert_eq!(bits(&sin[range]), bits(&s), "sin at {position}+{row}");
+            }
+        }
+    }
+}
+
 fn fixture() -> Gemma4Model {
     let mut model = super::super::tiny_zero_model_with_vocab(29);
     let mut cfg = model.config.clone();
