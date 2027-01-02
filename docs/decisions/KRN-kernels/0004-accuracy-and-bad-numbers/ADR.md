@@ -19,12 +19,18 @@ was: [ADR-084]
 A fast function may be a little wrong, and we say how much. A number that is not a number must never come out looking
 like a good result.
 
+This record was changed on 2027-01-02. What changed:
+
+- Every decision says where it comes from.
+- D3: the result of a layer norm is fixed, and no longer the way to it.
+- D4: any function may build a table, if a test shows that the tables that have to be equal are equal.
+- D5: a call may also report that it wrote zeros because of a bad number.
+
 ## Context
 
 Some functions are too slow to compute exactly for every number of a model: the exponential, the hyperbolic tangent, the
 sine and the cosine. A kernel uses a formula that comes close. Nobody sees from outside how close. Two such formulas
-were far worse than their comments said, for months, and all tests passed
-([appendix 01](appendix/01-a-tanh-that-was-wrong-between-the-points.md), [appendix 02](appendix/02-a-fast-exponential-in-attention.md)).
+were far worse than their comments said, for months, and all tests passed ([appendix 01](appendix/01-a-tanh-that-was-wrong-between-the-points.md), [appendix 02](appendix/02-a-fast-exponential-in-attention.md)).
 
 The other danger is a value that is no number at all. A damaged weight file or an overflow gives an infinity or a NaN,
 which means "not a number". Arithmetic passes it on, and that is good, because somebody can see it at the end. It is
@@ -63,6 +69,9 @@ to 88. Below and above it stays at its value there.
 A few chosen points are not a test. The old tangent was tested up to 3, at 5 and at 10. Its plain form was wrong by
 0.0027 at 8 and by 0.009 just below 10.
 
+Comes from: a measurement ([appendix 01](appendix/01-a-tanh-that-was-wrong-between-the-points.md)). The limits in the
+table are choices of this record, and the tests hold them.
+
 Violated when: a formula that stands in for a function has no such test, or a comment gives a smaller error than the
 test.
 
@@ -78,29 +87,50 @@ The error of a formula can be inside its own limit and still move a finished vec
 the reference program. For encoders with 32-bit weights the cosine has to be at least 0.99999. The older limit of 0.9990
 had let this exponential pass.
 
+Another fast formula is welcome if it meets a limit as in D1.
+
+Comes from: a measurement ([appendix 02](appendix/02-a-fast-exponential-in-attention.md)). The limit of 0.99999 is a
+choice of this project (EMB0003).
+
 Violated when: a kernel that a model runs uses an exponential outside D1, or the limit for a 32-bit encoder is set below
 0.99999.
 
-### D3: The mean of a layer norm is added up in 64 bits
+### D3: A layer norm is right also for a row of nearly equal numbers
 
 A layer norm subtracts the mean of a row and divides by its spread. In 32 bits the mean of a long row can be off in its
 last bit. If all numbers of the row are nearly equal, that bit is larger than their real distance from the mean, and the
 result is wrong by half and more ([appendix 03](appendix/03-the-mean-of-a-row.md)).
 
-The sum is kept in 64 bits. What is lost when the mean is rounded to 32 bits is kept as well, and taken out of the
+What counts is the result: for rows of equal and of nearly equal numbers it agrees with the same calculation in 64 bits,
+also where the mean is a number that 32 bits cannot hold. Each kernel may take its own way.
+
+The calculation in 64 bits takes the mean of the row, the mean of the squared distances from it, adds the small constant
+of the layer, and divides each distance by the root. Then it multiplies by the scale of the layer and adds its offset. A
+row of equal numbers gives exactly the offset. In every other row a result may be off by 0.00001 plus 0.0001 of its
+value, as long as 32 bits can hold the spread of the row. If they cannot, the spread counts as infinite and the result is
+the offset.
+
+Today the sum is kept in 64 bits. What is lost when the mean is rounded to 32 bits is kept as well, and taken out of the
 spread and of each number. All forms in `lattice-compute` do this: plain, NEON and AVX2, alone and together with the
-addition before it. `lattice-encoder` has another way: it adds up in 32 bits, adds up what is left over in a second
-pass, and takes that out.
+addition before it, and their tests hold the limit. `lattice-encoder-e5-small` has another way: it adds up in 32 bits,
+adds up what is left over in a second pass, and takes that out.
 
-Violated when: a row of equal numbers gives something other than the offset of the layer.
+Comes from: a measurement (appendix 03). The limit is a choice of this record.
 
-### D4: Two tables that have to be equal come from one function
+Violated when: a row of equal numbers gives something other than the offset of the layer, or a result in another row is
+off by more than 0.00001 plus 0.0001 of its value.
+
+### D4: Two tables that have to be equal come from one function, or a test compares them
 
 The compiler may translate the same line in two places into different calls of the system library, and on macOS their
 results can differ in the last bit. If two parts of the code need the same table of sines and cosines, both call
-`rope_sin_cos`, and the compiler is told not to copy it into its callers.
+`rope_sin_cos`, and the compiler is told not to copy it into its callers. A faster way for one of them is fine if a test
+compares both tables bit by bit on every system where they are used.
 
-Violated when: a table of sines and cosines is built in two places for the same positions without this function.
+Comes from: a measurement (appendix 04).
+
+Violated when: a table of sines and cosines is built in two places for the same positions without this function and
+without such a test.
 
 ### D5: A row of attention that cannot be computed becomes all zeros
 
@@ -117,7 +147,10 @@ of AVX2 does not.
 This rule keeps a bad number from spreading. It does not report it: if everything after the row is finite, D6 has
 nothing to refuse. ADR-066 accepted that in July 2026. A kernel has no way to tell its caller, a row in which no
 position is allowed is normal and looks the same, and a wrong kernel is found by comparing whole models with a
-reference. Such a comparison does not see a file that is damaged later. Whether a call should report such a row is open.
+reference. Such a comparison does not see a file that is damaged later. A call that can tell its caller why a row is
+zero may do so. No call does yet (issue 4169).
+
+Comes from: a fault that was found, where a broken row looked clean ([appendix 05](appendix/05-rows-that-hid-a-bad-number.md)). That the row becomes zeros and not an error is a choice from ADR-066.
 
 Violated when: a NaN in one score leaves another weight of the same row different from 0, or a switched-off position
 gets a weight.
@@ -132,6 +165,8 @@ not an answer.
 
 A kernel that rounds its input to whole numbers loses the NaN at that moment. It has to refuse or mark such a row
 before.
+
+Comes from: the instruction.
 
 Violated when: a NaN goes into a product and a finite number comes out, or a caller of the library gets a vector with a
 NaN and no error.
@@ -148,6 +183,8 @@ Who made the mistake decides what happens:
 - A value from a model file, a tokenizer or a request gives an error that the caller can handle. So
   `GrammarEngine::mask_logits` and the packing of weights into two or eight bits return a `Result`. A weight that is not
   finite is refused there.
+
+Comes from: the instruction, and the rules of Rust for `unsafe` code.
 
 Violated when: a request or a file can stop the process, or a check is missing in a release build.
 
@@ -191,7 +228,8 @@ Paths are relative to `crates/compute/src`, if nothing else is said.
   `::fast_tanh_simd_matches_scalar_and_f64` and `::gelu_matches_f64_tanh_form_over_minus8_to_8`
 - D2 constant `COS_SIM_MIN_F32` in `crates/embed/tests/embed_parity_vs_hf.rs`, and appendix 02
 - D3 tests `forward/cpu/norm.rs::public_constant_rows_preserve_positive_beta`,
-  `::rounded_mean_simd_plain_matches_analytic` and `::rounded_mean_overflow_keeps_infinite_variance`
+  `::rounded_mean_simd_plain_matches_analytic`, `::rounded_mean_issue_rows_preserve_equivalence`,
+  `::rounded_mean_ordinary_rows_preserve_equivalence` and `::rounded_mean_overflow_keeps_infinite_variance`
 - D4 test `crates/models/ernie45/src/model/ernie45.rs::mrope_table_equals_1d_rope_when_rows_agree`
 - D5 the shared code in `attention/softmax_row.rs`
 - D5 tests `forward/cpu/softmax/tests.rs::scalar_nan_lane_zeros_whole_row`, `::neon_nan_in_tail_zeros_whole_row`,
@@ -215,7 +253,9 @@ Paths are relative to `crates/compute/src`, if nothing else is said.
 
 - D2: models compute the gate of attention exactly and one number at a time. A fast and exact enough form is missing,
   and the coarse one should go. Issue 4160.
-- D4: the block form of reading a prompt with Gemma 4 builds its tables without the shared function. Issue 4162.
+- D3: no test compares the layer norm of `lattice-encoder-e5-small` alone with the calculation in 64 bits. Issue 4280.
+- D4: the block form of reading a prompt with Gemma 4 builds its tables without the shared function, and no test compares
+  them with the tables of the other form. Issue 4162.
 - D4: the shared function costs a quarter to a third more for a small table. Issue 2523.
 - D5: whether a call should report that a row became zeros because of a bad number. Issue 4169.
 - D6: the product with the older 8-bit form of weights turns a NaN into a finite number. Issue 4156.
