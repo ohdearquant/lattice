@@ -316,7 +316,8 @@ pub struct MetalErnie45State {
 }
 
 impl MetalErnie45State {
-    /// Upload a complete decoder and allocate capacity for `max_seq_len` tokens.
+    /// Upload a decoder for up to `max_seq_len` tokens. Cached inference needs
+    /// only one row of logits, so the state starts with that row.
     ///
     /// # Errors
     /// Returns an error for unsupported geometry, invalid configuration, tensor
@@ -363,7 +364,7 @@ impl MetalErnie45State {
             gate: allocate(&device, max_seq_len * i, "ernie45.gate")?,
             up: allocate(&device, max_seq_len * i, "ernie45.up")?,
             ffn_out: allocate(&device, max_seq_len * h, "ernie45.ffn_out")?,
-            logits: allocate(&device, max_seq_len * cfg.vocab_size, "ernie45.logits")?,
+            logits: allocate(&device, cfg.vocab_size, "ernie45.logits")?,
             token_ids: allocate(&device, max_seq_len, "ernie45.token_ids")?,
         };
         let mut layers = Vec::new();
@@ -408,6 +409,11 @@ impl MetalErnie45State {
         })
     }
 
+    #[cfg(all(test, feature = "f16"))]
+    pub(super) fn logits_bytes(&self) -> u64 {
+        self.activations.logits.length()
+    }
+
     /// Counts from the last prefill, zero unless it completed successfully.
     #[cfg(all(test, feature = "f16"))]
     pub(super) fn last_dispatch_counts(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
@@ -418,13 +424,14 @@ impl MetalErnie45State {
     /// Prefill text tokens from position zero into contiguous `[ids.len(), vocab_size]` logits.
     ///
     /// `logits` must contain exactly `ids.len() * vocab_size` elements; every
-    /// position is returned in token-major order. Device buffers are reused and
-    /// the caller's output is changed only after successful GPU completion and
-    /// validation that all logits are finite.
+    /// position is returned in token-major order. The first valid multi-token
+    /// call reserves logits for the full capacity. All subsequent calls reuse
+    /// this buffer, including calls with a KV cache. The output changes only
+    /// after GPU completion and validation that all logits are finite.
     ///
     /// # Errors
     /// Returns an error for an empty or excessive sequence, out-of-vocabulary
-    /// token IDs, an incorrect output length, failed GPU execution, or non-finite
+    /// token IDs, a wrong output length, allocation or GPU failure, or non-finite
     /// logits. Errors leave `logits` unchanged; there is no CPU fallback.
     pub fn prefill(&mut self, ids: &[u32], logits: &mut [f32]) -> Result<(), InferenceError> {
         #[cfg(all(test, feature = "f16"))]
@@ -444,6 +451,13 @@ impl MetalErnie45State {
         }
         if ids.iter().any(|&id| id as usize >= self.cfg.vocab_size) {
             return Err(invalid("token ID is outside the vocabulary"));
+        }
+        if self.activations.logits.length() < size_of_val(logits) as u64 {
+            self.activations.logits = allocate(
+                &self._device,
+                self.max_seq_len * self.cfg.vocab_size,
+                "ernie45.logits",
+            )?;
         }
         #[cfg(all(test, feature = "f16"))]
         self.poison_destinations();
