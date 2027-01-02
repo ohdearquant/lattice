@@ -212,11 +212,11 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 103   | 34648 | 6322    | 3762  | 872   | 546         | 237      |
+| `src/`      | 103   | 34643 | 6322    | 3761  | 872   | 546         | 237      |
 | `tests/`    | 5     | 1470  | 465     | 222   | 21    | 0           | 0        |
 | `benches/`  | 1     | 54    | 5       | 7     | 0     | 0           | 0        |
 | `examples/` | 5     | 306   | 5       | 6     | 0     | 0           | 0        |
-| total       | 114   | 36478 | 6797    | 3997  | 893   | 546         | 237      |
+| total       | 114   | 36473 | 6797    | 3996  | 893   | 546         | 237      |
 
 Other tracked files (the README excluded):
 
@@ -224,7 +224,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | --------- |
 | `.bin`    | 29    | 133.1 KiB |
 | `.json`   | 8     | 16.9 KiB  |
-| `.md`     | 1     | 174 B     |
+| `.md`     | 1     | 636 B     |
 | `.toml`   | 1     | 2.6 KiB   |
 | `.tsv`    | 1     | 287 B     |
 | `.wgsl`   | 1     | 2.5 KiB   |
@@ -235,7 +235,7 @@ Other tracked files (the README excluded):
 
 ### In-crate documentation
 
-No Markdown files besides this README.
+- [Changelog](CHANGELOG.md) (`CHANGELOG.md`)
 
 <!-- generated:docs:end -->
 
@@ -273,7 +273,7 @@ Default set: `parallel`. Each description is the first sentence of the comment a
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-compute` or `crates/compute/`:
 
 <details>
-<summary>17 ADRs</summary>
+<summary>16 ADRs</summary>
 
 - [ADR-041: Differential Attention](../../docs/adr/ADR-041-differential-attention.md)
 - [ADR-042: Native Sparse Attention](../../docs/adr/ADR-042-native-sparse-attention.md)
@@ -287,7 +287,6 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-compute` or `cra
 - [EMB0001: A sentence encoder with no outside packages](../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
 - [EMB0004: The name of a vector space, and normalization](../../docs/decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)
 - [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
-- [GEN0001: Token sampling](../../docs/decisions/GEN-generation/0001-token-sampling/ADR.md)
 - [KRN0001: Which kernel runs on which processor](../../docs/decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)
 - [KRN0002: Comparing vectors, also compressed ones](../../docs/decisions/KRN-kernels/0002-comparing-vectors/ADR.md)
 - [KRN0003: Products of matrices on the processor](../../docs/decisions/KRN-kernels/0003-products-of-matrices/ADR.md)
