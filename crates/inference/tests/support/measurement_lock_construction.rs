@@ -299,11 +299,15 @@ pub(super) fn scan_constructions(
                         tally.classified.insert(site);
                         continue;
                     }
-                    match source.parsed.validate_work_sites(
-                        &[construction],
-                        SHARED_LOCK_SELECTOR,
-                        GuardRequirement::Lexical,
-                    ) {
+                    // A package below `lattice-inference` names the lock where it is defined.
+                    let held = |lock| {
+                        source.parsed.validate_work_sites(
+                            &[construction],
+                            lock,
+                            GuardRequirement::Lexical,
+                        )
+                    };
+                    match held(SHARED_LOCK_SELECTOR).or_else(|_| held(DEFINED_LOCK_SELECTOR)) {
                         Ok(()) => {
                             tally.classified.insert(site);
                         }

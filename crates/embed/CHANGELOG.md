@@ -14,14 +14,21 @@ workspace version; the workspace release notes are in
 
 - **Breaking:** the `local` feature, a no-op that enabled nothing. A manifest that lists `features = ["local"]` for `lattice-embed` drops it (#3098).
 
+### Added
+
+- The README says how to turn on the GPU for EmbeddingGemma 2 and Qwen3-Embedding on a Mac (`features = ["metal-gpu"]`) and why the feature is off by default (#4217).
+
 ### Fixed
 
+- Saved Qwen3-Embedding vectors carry the full identity of the model that made them, so vectors of another checkpoint or another configuration are no longer read back. Vectors saved by earlier versions are computed again once; the old `embed_qwen3-embedding-*.bin` files can be deleted (#4219).
 - `Int4Vector::from_f32` and `Int4Params::from_vector` keep the quantization levels of finite inputs whose largest magnitude exceeds `f32::MAX / 2`. The scale used to overflow to zero there and every value quantized to the same level. `Int4Vector::to_f32` dequantizes such a vector to finite values within `[-max_abs, max_abs]`. Inputs below that bound quantize and dequantize exactly as before (#3045).
 - `approximate_cosine_distance_prepared` returns `SimdError::PackedLengthMismatch` for a binary vector whose packed buffer is shorter than its dimension count needs, where it used to return a distance far above 2.0 as a result. `EmbedError` converts it to `InvalidInput` (#3038).
 - The prepared INT4 operations (`approximate_cosine_distance_prepared`, `approximate_dot_product_prepared`, `approximate_int4_batch_prepared` and `approximate_int4_batch_prepared_into`) return `SimdError::PackedLengthMismatch` for an INT4 vector whose packed buffer is shorter than its dimension count needs, where they used to return a cosine distance of 1.0 or a dot product of 0.0 as a result (#3184).
 
 ### Changed
 
+- **Breaking for stored vectors:** EmbeddingGemma 2 text runs on the CPU through `lattice-encoder-embeddinggemma2`, and its vectors belong to the space `embeddinggemma2-native-text-v2`. Stored vectors of `embeddinggemma2-native-text-v1` have to be computed again. The CPU path takes the published shape of the model only and refuses any other checkpoint (#4203). The mean of the output rows is summed in `f64` and rounded once, on the CPU and on Metal. In `f32` that sum alone moved single components of a long, repetitive text by up to 9.3e-6.
+- **Breaking for stored vectors:** vectors of the BERT-family models belong to `bert-native-output-v3`. Stored vectors of `bert-native-output-v2` have to be computed again.
 - `EmbedError` and `SimdError` now implement the standard error traits directly. Both crates drop `thiserror` while preserving error messages and conversions.
 - The crate's normal dependency graph is smaller. With `default-features = false, features = ["native"]` a macOS or Linux build has 21 external packages instead of 78, and with the default features 72 instead of 112 on macOS and 65 instead of 108 on Linux (distinct package versions in `cargo tree -e normal`).
 - Rayon is behind the new `parallel` feature, which is on by default. **A build with `default-features = false` runs on the calling thread until it names `parallel`.** On macOS Accelerate still uses its own threads.
@@ -29,7 +36,7 @@ workspace version; the workspace release notes are in
 - `NativeEmbeddingService` loads its model on a thread of its own instead of a `tokio` blocking task, so it works under any async runtime. Callers that arrive during the load share that one thread. A load that panics still returns `EmbedError::ModelInitialization`; the text of that error is different.
 - The crate no longer depends on `chrono`, `lru`, `parking_lot` or `tokio`. `ModelProvenance::loaded_at_iso` keeps its exact text, so `ModelProvenance::hash` is unchanged for the same instant. A crate that relied on this one to enable other `tokio` features must now request them itself.
 - Loading a BERT-family model from a managed cache directory now checks a `config.json` already in that directory against the model's pinned digest, for every managed model, and refuses the load when it does not match. The tokenizer's sequence-length cap there comes from `config.json` alone: a `tokenizer_config.json` beside it is no longer read, and without a `config.json` the cap is 512 tokens (#3064).
-- With the `metal-gpu` feature on macOS, the native embedding service runs EmbeddingGemma 2 text batches on Metal. A batch that fails on Metal is logged and runs again on the CPU as a whole, and when the Metal state does not build at load the CPU serves every batch. In the default full identity mode, `embed_identified` reports for each EmbeddingGemma 2 vector whether Metal or the CPU produced it (#3163).
+- With the `metal-gpu` feature on macOS, the native embedding service runs EmbeddingGemma 2 text batches on Metal. A batch that fails on Metal is logged and runs again on the CPU as a whole, and when the Metal state does not build at load the CPU serves every batch. Batches from several threads use the GPU one at a time, in the order in which they came. Both share one copy of the layers' weights and return the same bits, except for a text of 256 to 2,048 tokens on a GPU with matrix units (Metal 4). There a faster form runs and gives other last bits. In the texts measured, no number of a vector with 512 dimensions was further than 1.21e-6 from the one of the CPU, and the limit for text is 2e-6. Vectors with other dimensions come from the same form without that limit. `lattice embed` with one short sentence peaks at 331 MB on Metal on an Apple M6, where version 0.24 took 1,116 MB. In the default full identity mode, `embed_identified` reports for each EmbeddingGemma 2 vector whether Metal or the CPU produced it (#3163, #4203).
 - On Apple targets, model downloads (the default `download` feature) run over the system TLS library, Security.framework through `native-tls`, instead of rustls and ring. They still trust only the Mozilla root certificates, not the system keychain. The release `embed` binary for Apple silicon is 1,041,344 bytes smaller stripped (6,373,552 to 5,332,208). Other targets keep rustls (#3189).
 
 ## [0.13.0] - 2026-10-18

@@ -1,10 +1,15 @@
-//! EmbeddingGemma 2 text encoder, f32 forward pass on Metal.
+//! EmbeddingGemma 2 on Metal.
 //!
-//! An explicit backend: it requires macOS and the `metal-gpu` feature, and the CPU path in
-//! [`crate::model`] stays the default. Weights are f32 (the checkpoint is bf16 on disk and is
-//! widened when the model loads): the large matrices are wrapped in place from the model's
-//! page-aligned host storage, so the CPU and GPU paths share one resident copy, and the norm
-//! vectors are uploaded. Activations are f32 throughout; f16 activations overflow on this model.
+//! An explicit backend: it requires macOS and the `metal-gpu` feature. The text layers return the
+//! bits of the CPU path in [`crate::model`] and read the BF16 matrices of the loaded model, so both
+//! processors use one copy. Activations are f32, because f16 activations overflow on this model.
+//!
+//! On a GPU with matrix units a text of 256 to 2,048 tokens takes a quicker way, which gives the units
+//! each f32 operand as two f16 numbers and returns other last bits. In vectors of 512 columns and
+//! length one, no number of a measured text was further than 1.21e-6 from the one of the CPU, and the
+//! limit for text is 2e-6. Vectors of another width come the same way without that limit, and so do
+//! token ids that are no text. A text that mostly repeats one token, and one with a value that f16
+//! cannot hold, get the bits of the CPU.
 //!
 //! Build a state with [`MetalEmbeddingGemma2State::new`] from a loaded
 //! [`EmbeddingGemma2Model`](crate::model::EmbeddingGemma2Model) and run it with
@@ -12,6 +17,8 @@
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod state;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod text;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub use state::MetalEmbeddingGemma2State;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -43,7 +50,7 @@ pub struct VisionTimings {
 
 #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
 impl MetalEmbeddingGemma2State {
-    /// Upload a loaded model's text tower to the GPU.
+    /// Prepares the text layers of a loaded model for the GPU.
     ///
     /// # Errors
     /// Returns an availability error on this build.
@@ -60,18 +67,22 @@ impl MetalEmbeddingGemma2State {
         Err(unavailable())
     }
 
-    pub(crate) fn forward(
+    pub(crate) fn quick_sums(
         &mut self,
-        _embeddings: &[f32],
-        _seq_len: usize,
-    ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
+        _rows: &[f32],
+        _lengths: &[usize],
+        _width: usize,
+    ) -> Result<Vec<Vec<f32>>, lattice_inference_core::InferenceError> {
         Err(unavailable())
     }
 
-    pub(crate) fn forward_segments(
+    pub(crate) fn quick_from(&self) -> usize {
+        usize::MAX
+    }
+
+    pub(crate) fn states(
         &mut self,
-        _embeddings: &[f32],
-        _segments: &[usize],
+        _rows: &[f32],
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         Err(unavailable())
     }

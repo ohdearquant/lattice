@@ -3,9 +3,9 @@
 `lattice-simd` holds the vector operations, and `lattice-embed` re-exports the
 crate as `lattice_embed::simd`, so both paths name the same items. It has no
 internal dependencies. Each operation selects the best supported implementation
-for the running target. The public operations cover float dot products, cosine similarity, Euclidean distance,
-in-place normalization, and approximate operations over INT8, INT4, and binary
-vectors. Scalar implementations are always available as the fallback.
+for the running target. The public operations cover float dot products, cosine
+similarity, Euclidean and Manhattan distance, in-place normalization, and
+approximate operations over INT8, INT4, and binary vectors. Scalar implementations are always available as the fallback.
 
 The SIMD-facing API is marked unstable. Use the higher-level `lattice_embed::utils` wrappers
 where a stable API is required; use this module when the lower-level return
@@ -20,14 +20,15 @@ INT8 dot-product dispatch also cache their chosen function pointers. This keeps
 feature checks and `OnceLock` initialization out of inner batch loops. Distance
 and normalization reuse the cached configuration when they choose a kernel.
 
-| Operation family                         | x86_64 priority                                                 | aarch64 priority            | wasm32                   | fallback |
-| ---------------------------------------- | --------------------------------------------------------------- | --------------------------- | ------------------------ | -------- |
-| Float dot, cosine, squared L2, normalize | AVX-512F, then AVX2 + FMA                                       | NEON                        | SIMD128 when compiled in | scalar   |
-| Batch-four float dot                     | AVX2 + FMA                                                      | NEON                        | none                     | scalar   |
-| INT8 dot                                 | AVX-512 VNNI + BW when the `avx512` feature is built, then AVX2 | NEON only with FEAT_DotProd | none                     | scalar   |
-| INT8, INT4, and binary quantization      | AVX2                                                            | NEON                        | none                     | scalar   |
-| Binary Hamming                           | none                                                            | NEON `vcnt`                 | none                     | scalar   |
-| INT4 dot                                 | none                                                            | NEON                        | none                     | scalar   |
+| Operation family                         | x86_64 priority              | aarch64 priority            | wasm32                   | fallback |
+| ---------------------------------------- | ---------------------------- | --------------------------- | ------------------------ | -------- |
+| Float dot, cosine, squared L2, normalize | AVX-512F, then AVX2 + FMA    | NEON                        | SIMD128 when compiled in | scalar   |
+| Manhattan distance                       | AVX-512F, then AVX2          | NEON                        | SIMD128 when compiled in | scalar   |
+| Batch-four float dot                     | AVX2 + FMA                   | NEON                        | none                     | scalar   |
+| INT8 dot                                 | AVX-512 VNNI + BW, then AVX2 | NEON only with FEAT_DotProd | none                     | scalar   |
+| INT8, INT4, and binary quantization      | AVX2                         | NEON                        | none                     | scalar   |
+| Binary Hamming                           | none                         | NEON `vcnt`                 | none                     | scalar   |
+| INT4 dot                                 | none                         | NEON                        | none                     | scalar   |
 
 On `wasm32`, SIMD128 is a build property rather than a runtime capability. A
 module compiled with `-C target-feature=+simd128` contains the SIMD kernels;
@@ -92,8 +93,7 @@ prefer the cheaper dot-product operation instead of either cosine function.
 `batch_cosine_similarity` resolves the cosine kernel once before iterating.
 It deliberately does not scan each pair to discover unit normalization: an
 `O(pair_count * dimensions)` pre-scan would cost as much as the computation.
-Callers that know their vectors are normalized should use batch dot products or
-the prepared-query APIs with explicit normalization metadata.
+Callers that know their vectors are normalized should use batch dot products.
 
 For one query and many candidates, `batch_cosine_one_vs_many` calculates the
 query norm once. Each candidate still requires a dot product and its own norm;
@@ -109,6 +109,13 @@ When only ranking is required, use `squared_euclidean_distance`. Squaring is
 monotonic for non-negative distances, so it preserves the ordering of true L2
 distance while avoiding a square root per graph comparison. Apply `.sqrt()` at
 the output boundary only when callers need the actual distance.
+
+### Manhattan distance
+
+`manhattan_distance` is the sum of the absolute differences, `Σ |a[i] - b[i]|`.
+It returns `f32::MAX` for a length mismatch and `0.0` for empty input. Its
+kernels have the chunk/tail shape of the squared L2 kernels and use no fused
+multiply-add, so AVX2 alone is enough on x86_64.
 
 ### Normalization
 
@@ -146,12 +153,16 @@ part of the safety boundary for changes to the kernels.
 uses ceiling division for packed formats, so it is authoritative for odd
 dimensions.
 
-| Tier     | Representation                | Bytes per dimension | Compression vs. `f32` | Typical role                   |
-| -------- | ----------------------------- | ------------------: | --------------------: | ------------------------------ |
-| `Full`   | `Vec<f32>`                    |                   4 |                    1x | Hot data and exact search      |
-| `Int8`   | signed byte plus parameters   |                   1 |                    4x | Warm data and HNSW search      |
-| `Int4`   | two unsigned nibbles per byte |                 0.5 |                    8x | Cool data and pre-filtering    |
-| `Binary` | one sign bit per dimension    |               0.125 |                   32x | Cold data and coarse filtering |
+| Tier     | Representation                | Bytes per dimension | Compression vs. `f32` |
+| -------- | ----------------------------- | ------------------: | --------------------: |
+| `Full`   | `Vec<f32>`                    |                   4 |                    1x |
+| `Int8`   | signed byte plus parameters   |                   1 |                    4x |
+| `Int4`   | two unsigned nibbles per byte |                 0.5 |                    8x |
+| `Binary` | one sign bit per dimension    |               0.125 |                   32x |
+
+None of the compressed tiers has been measured with a real embedding model in
+this project. Measure retrieval with your own vectors and queries before you
+choose one.
 
 `QuantizationTier::from_age_seconds` is a placeholder recency heuristic with no
 retrieval-quality basis: under one hour selects `Full`; one hour through under
@@ -199,8 +210,8 @@ Such rankings are indistinguishable to this gate because it does not express
 top-k candidate identity or the complete rank permutation. A future top-k
 identity check would detect membership changes, while a rank fingerprint would
 also detect position changes that preserve both current counts. See
-[ADR-018](../../../docs/adr/ADR-018-quantized-vectors.md) for the gate decision and
-its limitations.
+[KRN0002, appendix 06](../../../docs/decisions/KRN-kernels/0002-comparing-vectors/appendix/06-the-fixed-ranking-test.md)
+for the whole test and its limitations.
 
 `QuantizedData` holds any tier behind one enum. Promoting or demoting it always
 dequantizes to `f32` and quantizes into the destination tier. Promotion does not
@@ -245,13 +256,13 @@ Batch prepared APIs exist both as allocating and buffer-reusing variants. The
 so they never publish a partial result set. Tier-specific INT8 and INT4 batch
 APIs similarly avoid per-candidate query quantization.
 
-`PreparedQueryWithMeta` adds a `NormalizationHint`. With `Unit` hints for both
-the query and stored `Full` vector, the metadata-aware cosine-distance function
-uses `1 - clamp(dot(query, stored), -1, 1)` and skips norm division. The hints
-are caller assertions; callers that need to establish the property can use
-`is_unit_norm`, whose squared-norm tolerance is `1e-4`. This shortcut applies
-only to the `Full` tier; all other combinations use the normal prepared
-distance dispatch.
+`PreparedQueryWithMeta` adds a `NormalizationHint`. The hint is accepted and does
+not select another computation:
+`approximate_cosine_distance_prepared_with_meta` returns what
+`approximate_cosine_distance_prepared` returns. An earlier shortcut for `Unit`
+hints was slower than the fused cosine and was removed. For vectors that are
+known to be normalized, use the dot product. `is_unit_norm` checks the property
+with a tolerance of `1e-4` on the squared norm.
 
 ## INT8 vectors
 
@@ -428,14 +439,14 @@ distance. `approximate_cosine_distance_prepared` does so: it returns
 
 Use the operation that matches the data and search stage:
 
-| Situation                                              | Recommended operation                                                     |
-| ------------------------------------------------------ | ------------------------------------------------------------------------- |
-| Unit-normalized float embeddings                       | `dot_product` or `batch_dot_product`                                      |
-| Float embeddings with unknown norms                    | `cosine_similarity_fused` or `cosine_similarity`                          |
-| ANN ranking where only L2 ordering matters             | `squared_euclidean_distance`                                              |
-| One query against many same-tier compressed candidates | prepare once, then use a prepared batch API                               |
-| Coarse candidate filter with maximum compression       | binary Hamming/cosine approximation, followed by a higher-fidelity rerank |
-| Reusing a caller-owned result buffer                   | a `*_into` prepared batch API                                             |
+| Situation                                                  | Recommended operation                                                     |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Unit-normalized float embeddings                           | `dot_product` or `batch_dot_product`                                      |
+| Float embeddings with unknown norms                        | `cosine_similarity_fused` or `cosine_similarity`                          |
+| ANN ranking where only L2 ordering matters                 | `squared_euclidean_distance`                                              |
+| One query against many same-tier compressed candidates     | prepare once, then use a prepared batch API                               |
+| Coarse candidate filter, if your own measurement allows it | binary Hamming/cosine approximation, followed by a higher-fidelity rerank |
+| Reusing a caller-owned result buffer                       | a `*_into` prepared batch API                                             |
 
 Do not compare float SIMD output for bit equality with the scalar reference, do
 not feed `i8::MIN` to an INT8 SIMD raw path, and do not count padding bits in

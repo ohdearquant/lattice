@@ -9,16 +9,14 @@ use super::{
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
-use lattice_arch::encoder::Normalization;
+use lattice_arch::family::Backend;
 use lattice_inference_core::{info, warn};
 use lattice_model_bert::BertModel;
-use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
-use lattice_model_embeddinggemma2::model::EmbeddingGemma2Model;
+use lattice_model_embeddinggemma2::{EmbeddingGemma2Embedder, EmbeddingGemma2Model};
 use lattice_model_qwen3_embedding::QwenModel;
 use lattice_tokenizer::EmbeddingTokenCounts;
-use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 mod identity;
 mod loading;
@@ -54,11 +52,9 @@ enum LoadedModel {
         identity: std::result::Result<EmbeddingSpaceIdentity, String>,
     },
     EmbeddingGemma2 {
-        model: Arc<EmbeddingGemma2Model>,
+        embedder: Box<EmbeddingGemma2Embedder>,
         output_dim: Option<usize>,
         identity: std::result::Result<EmbeddingSpaceIdentity, String>,
-        /// Metal text forward, present when this build has Metal and the state built at load.
-        metal: Option<Box<Mutex<MetalEmbeddingGemma2State>>>,
     },
 }
 
@@ -86,19 +82,25 @@ impl LoadedModel {
                 Ok((m.encode_batch(texts).map_err(|e| e.to_string())?, None))
             }
             LoadedModel::EmbeddingGemma2 {
-                model,
+                embedder,
                 output_dim,
-                metal,
                 ..
             } => {
+                let model = embedder.model();
                 let ids = texts
                     .iter()
                     .map(|text| model.tokenize(text))
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
                 let width = output_dim.unwrap_or_else(|| model.dimensions());
-                let (embeddings, backend) = gemma_encode_ids(model, metal.as_deref(), &ids, width)?;
-                Ok((embeddings, Some(backend)))
+                let (embeddings, backend) =
+                    embedder.embed_ids(&ids, width).map_err(|e| e.to_string())?;
+                let backend = match backend {
+                    Backend::Metal => Some(EmbeddingBackend::Metal),
+                    Backend::Cpu => Some(EmbeddingBackend::Cpu),
+                    _ => None,
+                };
+                Ok((embeddings, backend))
             }
         }
     }
@@ -114,10 +116,11 @@ impl LoadedModel {
                 .iter()
                 .map(|text| token_count(m.embedding_token_counts(text)))
                 .collect()),
-            LoadedModel::EmbeddingGemma2 { model, .. } => texts
+            LoadedModel::EmbeddingGemma2 { embedder, .. } => texts
                 .iter()
                 .map(|text| {
-                    model
+                    embedder
+                        .model()
                         .tokenize_with_counts(text)
                         .map(|(_, counts)| token_count(counts))
                         .map_err(|e| e.to_string())
@@ -150,11 +153,11 @@ impl LoadedModel {
                 Ok((self.encode_batch(texts)?, counts))
             }
             LoadedModel::EmbeddingGemma2 {
-                model,
+                embedder,
                 output_dim,
-                metal,
                 ..
             } => {
+                let model = embedder.model();
                 let mut batch = Vec::with_capacity(texts.len());
                 let mut counts = Vec::with_capacity(texts.len());
                 for text in texts {
@@ -165,7 +168,9 @@ impl LoadedModel {
                     counts.push(token_count(text_counts));
                 }
                 let width = output_dim.unwrap_or_else(|| model.dimensions());
-                let (embeddings, _) = gemma_encode_ids(model, metal.as_deref(), &batch, width)?;
+                let (embeddings, _) = embedder
+                    .embed_ids(&batch, width)
+                    .map_err(|e| e.to_string())?;
                 Ok((embeddings, counts))
             }
         }
@@ -177,54 +182,6 @@ impl LoadedModel {
             _ => 0,
         }
     }
-}
-
-/// Embeds the tokenized `batch` at `width` through packed forward passes: on Metal when `metal`
-/// is present, otherwise on the CPU. A failed Metal batch is logged and the whole batch runs
-/// again on the CPU, so the returned backend names the one that produced every vector.
-fn gemma_encode_ids(
-    model: &EmbeddingGemma2Model,
-    metal: Option<&Mutex<MetalEmbeddingGemma2State>>,
-    batch: &[Vec<u32>],
-    width: usize,
-) -> std::result::Result<(Vec<Vec<f32>>, EmbeddingBackend), String> {
-    if let Some(metal) = metal {
-        let mut state = metal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match model.encode_ids_batch_metal(&mut state, batch, width) {
-            Ok(embeddings) => return Ok((embeddings, EmbeddingBackend::Metal)),
-            Err(e) => warn!("EmbeddingGemma 2 Metal batch failed, running it on the CPU: {e}"),
-        }
-    }
-    model
-        .encode_ids_batch(batch, width)
-        .map(|embeddings| (embeddings, EmbeddingBackend::Cpu))
-        .map_err(|e| e.to_string())
-}
-
-/// The Metal text state for `model`, or None when it does not build; the CPU then serves
-/// every request.
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn gemma_metal_state(
-    model: &EmbeddingGemma2Model,
-) -> Option<Box<Mutex<MetalEmbeddingGemma2State>>> {
-    match MetalEmbeddingGemma2State::new(model) {
-        Ok(state) => Some(Box::new(Mutex::new(state))),
-        Err(e) => {
-            warn!("EmbeddingGemma 2 Metal state unavailable, using the CPU: {e}");
-            None
-        }
-    }
-}
-
-/// Without macOS and the `metal-gpu` feature there is no Metal state; the CPU serves every
-/// request.
-#[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
-fn gemma_metal_state(
-    _model: &EmbeddingGemma2Model,
-) -> Option<Box<Mutex<MetalEmbeddingGemma2State>>> {
-    None
 }
 
 fn token_count(counts: EmbeddingTokenCounts) -> TokenCount {
@@ -299,8 +256,8 @@ impl NativeEmbeddingService {
 
     /// **Unstable**: lazily load the requested model from this exact directory.
     ///
-    /// Construction skips environment lookup. Qwen can still restore saved
-    /// embeddings for the checkpoint revision, but never a legacy cache.
+    /// Construction skips environment lookup. Qwen can still restore embeddings
+    /// that [`Self::save_cache`] wrote for the same files and settings.
     pub fn with_model_directory(
         model: EmbeddingModel,
         directory: impl Into<std::path::PathBuf>,
@@ -350,25 +307,23 @@ impl NativeEmbeddingService {
     }
 
     /// **Unstable**: persistence API may be moved to a separate manager type.
+    ///
+    /// Writes the embeddings that the loaded Qwen model holds and returns their
+    /// count. Only a model with the same [`IdentityMode::Full`] identity reads
+    /// them back. Returns `0` if nothing is loaded or the model has no such identity.
     pub fn save_cache(&self) -> Result<usize> {
         let Some(Ok(model)) = self.model.get() else {
             return Ok(0);
         };
         match model {
-            LoadedModel::Qwen { model: m, .. } => {
-                let model_name = qwen_cache_name(self.model_config.model, m.normalization());
-                let config = m.effective_inference_config();
-                let path = match qwen_persistent_cache_path(
-                    &model_name,
-                    m.dimensions(),
-                    &config.base_model_rev,
-                    &config.tokenizer_rev,
-                ) {
-                    Ok(path) => path,
-                    Err(reason) => {
-                        warn!("persistent Qwen cache not saved: {reason}");
-                        return Ok(0);
-                    }
+            LoadedModel::Qwen { model: m, identity } => {
+                let Some(path) =
+                    saved_embeddings_path(self.model_config.model, m.dimensions(), identity)
+                else {
+                    warn!(
+                        "Qwen embeddings not saved: the model was loaded without a full identity"
+                    );
+                    return Ok(0);
                 };
                 m.cache_save(&path)
                     .map_err(|e| EmbedError::InferenceFailed(e.to_string()))
@@ -674,8 +629,8 @@ fn load_qwen_model(
         output_dim = ?model_config.output_dim,
         "loading Qwen embedding model"
     );
-    let (model_dir, env_override) = match directory {
-        Some(directory) => (directory.to_path_buf(), false),
+    let model_dir = match directory {
+        Some(directory) => directory.to_path_buf(),
         None => snapshot_model_dir(model_type)?,
     };
     let mut model = if mode == IdentityMode::Full {
@@ -696,58 +651,30 @@ fn load_qwen_model(
     if policy.ordered_l2 {
         model = model.with_ordered_l2();
     }
-    if restore_saved_embeddings {
-        restore_qwen_cache(
-            &model,
-            &qwen_cache_name(model_type, model.normalization()),
-            !policy.ordered_l2 && allow_legacy_cache(directory, env_override),
-        );
-    }
     let identity = identity::identify_qwen(&model, model_type, mode);
+    if restore_saved_embeddings {
+        restore_qwen_cache(&model, model_type, &identity);
+    }
     Ok(LoadedModel::Qwen {
         model: Arc::new(model),
         identity,
     })
 }
 
-fn qwen_cache_name(model: EmbeddingModel, normalization: Normalization) -> String {
-    if normalization == Normalization::L2 {
-        model.to_string()
-    } else {
-        format!("{model}_{}", normalization.policy_name(true))
-    }
-}
-
-fn restore_qwen_cache(model: &QwenModel, model_name: &str, managed: bool) {
-    let config = model.effective_inference_config();
-    match qwen_persistent_cache_path(
-        model_name,
-        model.dimensions(),
-        &config.base_model_rev,
-        &config.tokenizer_rev,
-    ) {
-        Ok(cache_path) => {
-            let legacy =
-                managed.then(|| legacy_embedding_cache_path(model_name, model.dimensions()));
-            match restore_embedding_cache(&cache_path, legacy.as_deref(), |path| {
-                model.cache_load(path)
-            }) {
-                Ok((n, source)) => {
-                    if n > 0 {
-                        info!(entries = n, path = %source.display(), "loaded embedding cache");
-                    }
-                    if source != cache_path
-                        && let Err(e) = model.cache_save(&cache_path)
-                    {
-                        warn!(path = %cache_path.display(), error = %e, "embedding cache migration could not be saved");
-                    }
-                }
-                Err((path, e)) => {
-                    warn!(path = %path.display(), error = %e, "embedding cache failed integrity check, ignoring (will regenerate on next save)");
-                }
-            }
+fn restore_qwen_cache(
+    model: &QwenModel,
+    model_type: EmbeddingModel,
+    identity: &std::result::Result<EmbeddingSpaceIdentity, String>,
+) {
+    let Some(path) = saved_embeddings_path(model_type, model.dimensions(), identity) else {
+        return;
+    };
+    match model.cache_load(&path) {
+        Ok(0) => {}
+        Ok(n) => info!(entries = n, path = %path.display(), "loaded embedding cache"),
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "embedding cache failed integrity check, ignoring (will regenerate on next save)");
         }
-        Err(reason) => warn!("persistent Qwen cache not restored: {reason}"),
     }
 }
 
@@ -763,7 +690,7 @@ fn load_embeddinggemma2_model(
     );
     let model_dir = match directory {
         Some(directory) => directory.to_path_buf(),
-        None => snapshot_model_dir(EmbeddingModel::EmbeddingGemma2)?.0,
+        None => snapshot_model_dir(EmbeddingModel::EmbeddingGemma2)?,
     };
     let mode = policy.mode;
     let mut model = if mode == IdentityMode::Full {
@@ -776,20 +703,15 @@ fn load_embeddinggemma2_model(
         model = model.with_ordered_l2();
     }
     let identity = identity::identify_gemma(&model, model_config.output_dim, mode);
-    let metal = gemma_metal_state(&model);
     Ok(LoadedModel::EmbeddingGemma2 {
-        model: Arc::new(model),
+        embedder: Box::new(EmbeddingGemma2Embedder::new(model)),
         output_dim: model_config.output_dim,
         identity,
-        metal,
     })
 }
 
-/// Locate an encoder without installing through a user override. A custom
-/// root must not inherit the revisionless embedding cache in HOME.
-fn snapshot_model_dir(
-    model: EmbeddingModel,
-) -> std::result::Result<(std::path::PathBuf, bool), String> {
+/// Locate an encoder without installing through a user override.
+fn snapshot_model_dir(model: EmbeddingModel) -> std::result::Result<std::path::PathBuf, String> {
     let key = match model {
         EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B => {
             "LATTICE_QWEN_MODEL_DIR"
@@ -798,22 +720,19 @@ fn snapshot_model_dir(
         _ => return Err(format!("no snapshot directory for {model}")),
     };
     if let Ok(directory) = std::env::var(key) {
-        return Ok((directory.into(), true));
+        return Ok(directory.into());
     }
 
-    let (root, custom) = match std::env::var("LATTICE_MODEL_CACHE") {
-        Ok(path) => (path.into(), true),
-        Err(reason) => (
-            lattice_model_io::default_cache_dir().map_err(|e| e.to_string())?,
-            matches!(reason, std::env::VarError::NotUnicode(_)),
-        ),
+    let root = match std::env::var("LATTICE_MODEL_CACHE") {
+        Ok(path) => path.into(),
+        Err(_) => lattice_model_io::default_cache_dir().map_err(|e| e.to_string())?,
     };
     let dir = root.join(model.to_string());
     if dir.join("model.safetensors").exists()
         || (model != EmbeddingModel::EmbeddingGemma2
             && dir.join("model.safetensors.index.json").exists())
     {
-        Ok((dir, custom))
+        Ok(dir)
     } else {
         Err(format!(
             "{model} not found at {}. Download it with:\n  embed --model {model} --download-only",
@@ -822,75 +741,38 @@ fn snapshot_model_dir(
     }
 }
 
-fn allow_legacy_cache(directory: Option<&std::path::Path>, env_override: bool) -> bool {
-    directory.is_none() && !env_override
-}
-
-fn cache_revisions_known(base: &str, tokenizer: &str) -> bool {
-    [base, tokenizer]
-        .iter()
-        .all(|revision| !revision.is_empty() && *revision != "none")
-}
-
-fn qwen_persistent_cache_path(
-    model: &str,
-    dim: usize,
-    base_revision: &str,
-    tokenizer_revision: &str,
-) -> std::result::Result<std::path::PathBuf, &'static str> {
-    if !cache_revisions_known(base_revision, tokenizer_revision) {
-        return Err("model or tokenizer revision is unknown");
-    }
-    Ok(embedding_cache_path(model, dim, base_revision))
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_CACHE_DIRECTORY: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-fn legacy_embedding_cache_path(model: &str, dim: usize) -> std::path::PathBuf {
+fn saved_embeddings_directory() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(directory) = TEST_CACHE_DIRECTORY.with(|value| value.borrow().clone()) {
-        return directory.join(format!("embed_{model}_{dim}d.bin"));
+        return directory;
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     std::path::PathBuf::from(home)
         .join(".lattice")
         .join("cache")
-        .join(format!("embed_{model}_{dim}d.bin"))
 }
 
-fn embedding_cache_path(model: &str, dim: usize, base_revision: &str) -> std::path::PathBuf {
-    let digest = lattice_inference_core::hex_lower(&Sha256::digest(base_revision.as_bytes()));
-    legacy_embedding_cache_path(model, dim)
-        .with_file_name(format!("embed_{model}_{dim}d_{digest}.bin"))
-}
-
-fn restore_embedding_cache<F>(
-    path: &std::path::Path,
-    legacy: Option<&std::path::Path>,
-    mut load: F,
-) -> std::result::Result<
-    (usize, std::path::PathBuf),
-    (std::path::PathBuf, lattice_inference_core::InferenceError),
->
-where
-    F: FnMut(
-        &std::path::Path,
-    ) -> std::result::Result<usize, lattice_inference_core::InferenceError>,
-{
-    let count = load(path).map_err(|error| (path.to_path_buf(), error))?;
-    if count == 0
-        && matches!(path.try_exists(), Ok(false))
-        && let Some(legacy) = legacy
-        && matches!(legacy.try_exists(), Ok(true))
-    {
-        return load(legacy)
-            .map(|count| (count, legacy.to_path_buf()))
-            .map_err(|error| (legacy.to_path_buf(), error));
+/// The file for the saved embeddings of one loaded model. Its name carries the
+/// identity of everything that decides a vector: all bytes of the weights, the
+/// tokenizer and the settings. A revision label does not prove any of them.
+fn saved_embeddings_path(
+    model: EmbeddingModel,
+    dimensions: usize,
+    identity: &std::result::Result<EmbeddingSpaceIdentity, String>,
+) -> Option<std::path::PathBuf> {
+    let Ok(EmbeddingSpaceIdentity::Known(id)) = identity else {
+        return None;
+    };
+    if id.mode() != IdentityMode::Full {
+        return None;
     }
-    Ok((count, path.to_path_buf()))
+    let digest = lattice_inference_core::hex_lower(&id.digest());
+    Some(saved_embeddings_directory().join(format!("embed_{model}_{dimensions}d_{digest}.bin")))
 }
 
 impl EmbeddingService for NativeEmbeddingService {
@@ -1102,13 +984,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_directory_can_skip_saved_qwen_embeddings() {
+    async fn saved_qwen_embeddings_return_only_to_the_same_files() {
         const CHILD: &str = "LATTICE_SAVED_EMBEDDINGS_TEST_HOME";
         let Some(home) = std::env::var_os(CHILD) else {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().to_str().unwrap();
             let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("explicit_directory_can_skip_saved_qwen_embeddings")
+                .arg("saved_qwen_embeddings_return_only_to_the_same_files")
                 .env(CHILD, home)
                 .env("HOME", home)
                 .env("LATTICE_NO_GPU", "1")
@@ -1128,45 +1010,54 @@ mod tests {
 
         let model = EmbeddingModel::Qwen3Embedding0_6B;
         let original = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
         let swapped = tempfile::tempdir().unwrap();
-        // Keep the cache key fixed while changing the expected forward result.
-        for (dir, swap) in [(original.path(), false), (swapped.path(), true)] {
-            qwen_fixture::checkpoint(dir, swap);
+        // The revisions say that all three are the same checkpoint. Only the weights differ.
+        for (dir, swap) in [(&original, false), (&copy, false), (&swapped, true)] {
+            qwen_fixture::checkpoint(dir.path(), swap);
             std::fs::write(
-                dir.join("inference_config.json"),
+                dir.path().join("inference_config.json"),
                 br#"{"eos_token_id":3,"base_model_rev":"fixture","tokenizer_rev":"fixture"}"#,
             )
             .unwrap();
         }
         let input = ["a".to_owned()];
-        let seed = NativeEmbeddingService::with_model_directory(model, original.path());
-        let saved = seed.embed(&input, model).await.unwrap();
-        assert_eq!(seed.save_cache().unwrap(), 1);
-        let open = || NativeEmbeddingService::with_model_directory(model, swapped.path());
-        let restored = open();
-        restored.ensure_loaded().await.unwrap();
-        assert_eq!(restored.cache_size(), 1);
-        assert_eq!(restored.embed(&input, model).await.unwrap(), saved);
-        assert_restore_frozen(restored);
+        let open = |dir: &tempfile::TempDir| {
+            NativeEmbeddingService::with_model_directory(model, dir.path())
+        };
+        let first = open(&original);
+        let saved = first.embed(&input, model).await.unwrap();
+        assert_eq!(first.save_cache().unwrap(), 1);
 
-        let fresh = open().without_saved_embeddings().unwrap();
-        fresh.ensure_loaded().await.unwrap();
-        assert_eq!(fresh.cache_size(), 0);
-        let computed = fresh.embed(&input, model).await.unwrap();
+        let same = open(&copy);
+        same.ensure_loaded().await.unwrap();
+        assert_eq!(same.cache_size(), 1);
+        assert_eq!(same.embed(&input, model).await.unwrap(), saved);
+        assert_restore_frozen(same);
+
+        let other = open(&swapped);
+        other.ensure_loaded().await.unwrap();
+        assert_eq!(other.cache_size(), 0);
+        let computed = other.embed(&input, model).await.unwrap();
         assert_eq!(computed[0].len(), 32);
         assert!(computed[0].iter().all(|x| x.is_finite()));
         assert_ne!(computed, saved);
-        assert_eq!(fresh.cache_size(), 1);
+        assert_eq!(other.save_cache().unwrap(), 1);
+        let files = std::fs::read_dir(saved_embeddings_directory()).unwrap();
+        assert_eq!(files.count(), 2);
 
-        let name = model.to_string();
-        let current = embedding_cache_path(&name, 32, "fixture");
-        std::fs::rename(&current, legacy_embedding_cache_path(&name, 32)).unwrap();
-        let explicit = open();
-        explicit.ensure_loaded().await.unwrap();
-        assert_eq!(explicit.cache_size(), 0);
-        assert_eq!(explicit.embed(&input, model).await.unwrap(), computed);
-        assert!(!current.exists());
-        assert_eq!(fresh.save_cache().unwrap(), 1);
+        let fresh = open(&copy).without_saved_embeddings().unwrap();
+        fresh.ensure_loaded().await.unwrap();
+        assert_eq!(fresh.cache_size(), 0);
+
+        // Without the full identity nothing says which files made a vector.
+        let header = open(&copy)
+            .with_identity_mode(IdentityMode::Header)
+            .unwrap();
+        header.ensure_loaded().await.unwrap();
+        assert_eq!(header.cache_size(), 0);
+        assert_eq!(header.embed(&input, model).await.unwrap(), saved);
+        assert_eq!(header.save_cache().unwrap(), 0);
     }
 
     #[test]
@@ -1269,102 +1160,40 @@ mod tests {
                 }
                 populate(std::env::var_os("LATTICE_MODEL_CACHE").unwrap().into())
             };
-            assert_eq!(snapshot_model_dir(model).unwrap(), (expected, true));
+            assert_eq!(snapshot_model_dir(model).unwrap(), expected);
         }
     }
 
     #[test]
-    fn test_cache_path_contains_dim_in_filename() {
-        let path = embedding_cache_path("qwen3-embedding-4b", 1024, "revision-4b");
-        let filename = path.file_name().unwrap().to_str().unwrap();
-        assert!(filename.starts_with("embed_qwen3-embedding-4b_1024d_"));
-        assert!(filename.ends_with(".bin"));
-        let odd_revision = embedding_cache_path("qwen3-embedding-4b", 1024, "../odd/revision");
-        assert_eq!(odd_revision.parent(), path.parent());
-    }
-
-    #[test]
-    fn test_cache_path_different_dims_produce_different_paths() {
-        let path_1024 = embedding_cache_path("qwen3-embedding-4b", 1024, "revision-4b");
-        let path_2560 = embedding_cache_path("qwen3-embedding-4b", 2560, "revision-4b");
-        assert_ne!(path_1024, path_2560);
-        assert!(path_1024.to_string_lossy().contains("1024d"));
-        assert!(path_2560.to_string_lossy().contains("2560d"));
-    }
-
-    #[test]
-    fn test_cache_path_model_slug_differentiates_variants() {
-        let path_4b = embedding_cache_path("qwen3-embedding-4b", 2560, "revision-4b");
-        let path_06b = embedding_cache_path("qwen3-embedding-0.6b", 1024, "revision-06b");
-        assert_ne!(path_4b, path_06b);
-        assert!(path_4b.to_string_lossy().contains("qwen3-embedding-4b"));
-        assert!(path_06b.to_string_lossy().contains("qwen3-embedding-0.6b"));
-    }
-
-    #[test]
-    fn test_cache_path_same_model_same_dim_same_path() {
-        let p1 = embedding_cache_path("qwen3-embedding-4b", 1024, "revision-4b");
-        let p2 = embedding_cache_path("qwen3-embedding-4b", 1024, "revision-4b");
-        assert_eq!(p1, p2);
-    }
-
-    #[test]
-    fn persistent_cache_requires_known_revisions_and_managed_legacy() {
-        assert!(cache_revisions_known("base", "tokenizer"));
-        for (base, tokenizer) in [
-            ("none", "tokenizer"),
-            ("", "tokenizer"),
-            ("base", "none"),
-            ("base", ""),
+    fn saved_embeddings_path_needs_a_full_identity_and_names_all_that_decides_a_vector() {
+        use lattice_arch::embedding_space::KnownEmbeddingSpaceId;
+        let model = EmbeddingModel::Qwen3Embedding4B;
+        let path = |model, dimensions, mode, digest| {
+            let id = KnownEmbeddingSpaceId::from_digest(mode, digest);
+            saved_embeddings_path(model, dimensions, &Ok(EmbeddingSpaceIdentity::Known(id)))
+        };
+        let first = path(model, 1024, IdentityMode::Full, [1; 32]).unwrap();
+        let name = first.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            name,
+            format!("embed_qwen3-embedding-4b_1024d_{}.bin", "01".repeat(32))
+        );
+        for other in [
+            path(
+                EmbeddingModel::Qwen3Embedding0_6B,
+                1024,
+                IdentityMode::Full,
+                [1; 32],
+            ),
+            path(model, 2560, IdentityMode::Full, [1; 32]),
+            path(model, 1024, IdentityMode::Full, [2; 32]),
         ] {
-            assert!(!cache_revisions_known(base, tokenizer));
-            assert_eq!(
-                qwen_persistent_cache_path("fixture", 32, base, tokenizer).unwrap_err(),
-                "model or tokenizer revision is unknown"
-            );
+            assert_ne!(other.unwrap(), first);
         }
-        assert!(allow_legacy_cache(None, false));
-        assert!(!allow_legacy_cache(None, true));
-        assert!(!allow_legacy_cache(
-            Some(std::path::Path::new("/explicit")),
-            false
-        ));
-    }
-
-    #[test]
-    fn legacy_cache_fallback_requires_absent_new_file_and_propagates_refusals() {
-        let dir = tempfile::tempdir().unwrap();
-        let new_path = dir.path().join("new.bin");
-        let legacy = dir.path().join("old.bin");
-        std::fs::write(&legacy, b"fixture").unwrap();
-        let mut calls = Vec::new();
-        let (count, source) = restore_embedding_cache(&new_path, Some(&legacy), |path| {
-            calls.push(path.to_path_buf());
-            Ok(if path == legacy.as_path() { 3 } else { 0 })
-        })
-        .unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(source, legacy);
-        assert_eq!(calls, [new_path.clone(), legacy.clone()]);
-        std::fs::write(&new_path, b"fixture").unwrap();
-        calls.clear();
-        let (count, source) = restore_embedding_cache(&new_path, Some(&legacy), |path| {
-            calls.push(path.to_path_buf());
-            Ok(0)
-        })
-        .unwrap();
-        assert_eq!(count, 0);
-        assert_eq!(source, new_path);
-        assert_eq!(calls, std::slice::from_ref(&new_path));
-        calls.clear();
-        let (failed_path, _) = restore_embedding_cache(&new_path, Some(&legacy), |path| {
-            calls.push(path.to_path_buf());
-            Err(lattice_inference_core::InferenceError::Inference(
-                "refused".into(),
-            ))
-        })
-        .unwrap_err();
-        assert_eq!(failed_path, new_path);
-        assert_eq!(calls, [new_path]);
+        assert!(path(model, 1024, IdentityMode::Header, [1; 32]).is_none());
+        assert!(
+            saved_embeddings_path(model, 1024, &Ok(EmbeddingSpaceIdentity::Unavailable)).is_none()
+        );
+        assert!(saved_embeddings_path(model, 1024, &Err("failed".into())).is_none());
     }
 }

@@ -192,6 +192,23 @@ fn test_sanitize_truncates_long_prompt() {
 }
 
 #[test]
+fn long_prompt_is_cut_between_characters() {
+    // Four-byte characters, shifted by 0 to 3 bytes, so that the limit falls on every position
+    // inside a character.
+    for shift in 0..4 {
+        let mut context = vec!["\u{1F980}".repeat(MAX_MESSAGE_LENGTH / 4); 6];
+        context[0] = "a".repeat(shift);
+        let prompt = RawExample::new(context, "Final message").to_prompt();
+
+        let kept = prompt
+            .strip_suffix("\n[truncated]")
+            .expect("a prompt over the limit carries the marker");
+        assert!(kept.len() <= MAX_PROMPT_LENGTH, "shift {shift}");
+        assert!(kept.len() > MAX_PROMPT_LENGTH - 4, "shift {shift}");
+    }
+}
+
+#[test]
 fn label_source_reflects_construction_path() {
     let teacher_result = LabelingResult::success(
         Uuid::new_v4(),

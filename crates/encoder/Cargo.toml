@@ -9,7 +9,6 @@ repository.workspace = true
 description = "Kernels, file reading and checks that the sentence encoders without outside packages share"
 keywords = ["embeddings", "sentence-encoder", "semantic-search", "no-dependencies"]
 categories = ["mathematics", "science", "text-processing"]
-publish = false
 
 [lints]
 workspace = true

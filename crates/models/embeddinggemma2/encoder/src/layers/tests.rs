@@ -19,7 +19,9 @@ impl Pass for Check {
                 unit_scale::<L>(512);
                 attention::<L>(12, true);
                 attention::<L>(21, false);
-                matrix::<L>();
+                for rows in [12, 13, 16, 17, 32, 33] {
+                    matrix::<L>(rows);
+                }
             }
             Which::Window => {
                 for n in [513, 514, 1025, 2048] {
@@ -74,15 +76,17 @@ fn gate_bounds() {
 
 #[test]
 fn positions_match_the_model_angle() {
-    let angles = Positions::new();
+    const ROWS: usize = 8192;
+    let angles = Positions::new(ROWS);
+    assert_eq!(angles.full.len(), ROWS * W);
     for (table, d, theta) in [
         (&angles.sliding, 256, 1e4_f64),
         (&angles.full, 512, 1e6_f64),
     ] {
-        assert_eq!(table.len(), MAX_TOKENS * d);
+        assert_eq!(table.len(), ROWS * d);
         for i in 0..d / 2 {
             let f = (1. / theta.powf(2. * i as f64 / d as f64)) as f32;
-            for t in 0..MAX_TOKENS {
+            for t in 0..ROWS {
                 let (s, c) = f64::from(t as f32 * f).sin_cos();
                 assert!((f64::from(table[t * d + i]) - c).abs() <= 6e-8);
                 assert!((f64::from(table[t * d + i + d / 2]) - s).abs() <= 6e-8);
@@ -93,7 +97,8 @@ fn positions_match_the_model_angle() {
             *v = (i % 31) as f32 - 15.;
         }
         let before = a.clone();
-        angles.turn(&mut a, 2 * d, d);
+        angles.turn(&mut a[2 * d..], 2 * d, d, 1);
+        angles.turn(&mut a[..2 * d], 2 * d, d, 0);
         for t in 0..3 {
             for h in 0..2 {
                 for i in 0..d / 2 {
@@ -107,34 +112,33 @@ fn positions_match_the_model_angle() {
     }
 }
 
-fn matrix<L: Lanes>() {
-    let (m, k, n) = (13, 64, 128);
+fn matrix<L: Lanes>(m: usize) {
+    let (k, n) = (64, 128);
     let a: Vec<f32> = (0..m * k)
         .map(|i| ((i * 53 + 1) % 59) as f32 / 29.2 - 1.)
         .collect();
     let b: Vec<u16> = (0..k * n)
         .map(|i| ((((i * 7) % 53) as f32 / 29. - 1.).to_bits() >> 16) as u16)
         .collect();
-    let mut buf = vec![f32::NAN; 16 * k];
+    let mut buf = vec![f32::NAN; m.next_multiple_of(PANEL) * k];
     let mut panel = vec![f32::NAN; k * GROUP];
-    let mut w = Matrices {
+    let mut w = Cursor {
         weights: &b,
+        gains: &[],
         rows: m,
         panel: (&mut panel, None),
-        team: None,
     };
     let mut out = vec![f32::NAN; m * n];
-    w.project::<L>(&a, &mut out, &mut buf).unwrap();
+    w.project::<L>(&a, &mut out, &mut buf);
     assert!(w.weights.is_empty());
     w.weights = &b;
     let mut left = vec![f32::NAN; m * GROUP];
     let mut right = left.clone();
-    w.columns::<L>(&a, &mut [&mut left, &mut right], &mut buf)
-        .unwrap();
+    w.columns::<L>(&a, &mut [&mut left, &mut right], &mut buf);
     for i in 0..m {
         for j in 0..n {
             let expected = (0..k).fold(0f32, |sum, x| {
-                a[i * k + x].mul_add(widen(b[(j / PANEL * k + x) * PANEL + j % PANEL]), sum)
+                a[i * k + x].mul_add(widen(b[(j / 32 * k + x) * 32 + j % 32]), sum)
             });
             assert_eq!(out[i * n + j].to_bits(), expected.to_bits());
             let half = if j < GROUP { &left } else { &right };
@@ -148,8 +152,8 @@ fn matrix<L: Lanes>() {
 // boundary without sharing any of the production packing or window arithmetic.
 fn unit_scale<L: Lanes>(dim: usize) {
     let mut q = vec![0.; 2 * H * dim];
-    let mut kv = vec![0.; (6 + PANEL) * W];
-    let mut room = vec![0.; PANEL * W];
+    let mut kv = vec![0.; 4 * W];
+    let mut room = vec![0.; slots(2, 2, true).attention];
     q[0] = 1.;
     kv[0] = 1.;
     kv[2 * W] = 1.;
@@ -158,20 +162,26 @@ fn unit_scale<L: Lanes>(dim: usize) {
         queries: H,
         local: dim == 256,
     }
-    .apply::<L>(&mut q, &mut kv, &mut [0.; 2 * PANEL], &mut room)
+    .apply::<L>(&mut q, (0, 2), &whole(&[&kv]), &mut room)
     .unwrap();
     // The first coordinate selects the first value. Its two raw scores are 1 and 0.
     let expected = (1. + (-1f64).exp()).recip();
     assert!((f64::from(q[0]) - expected).abs() < 2e-5, "dim {dim}");
 }
 
+fn whole<'a>(parts: &'a [&'a [f32]]) -> Store<'a> {
+    Store {
+        parts,
+        rows: parts[0].len() / (2 * W),
+        first: 0,
+    }
+}
+
 fn attention<L: Lanes>(n: usize, local: bool) {
     let dim = if local { 256 } else { 512 };
     let width = dim * H;
-    let padded = n.next_multiple_of(PANEL);
     let mut q = vec![0.; width * n];
-    let mut kv = vec![f32::NAN; (3 * n + padded) * W];
-    kv[..2 * n * W].fill(0.);
+    let mut kv = vec![0.; 2 * n * W];
     for t in 0..n {
         for h in 0..H {
             let i = t * width + h * dim;
@@ -187,14 +197,13 @@ fn attention<L: Lanes>(n: usize, local: bool) {
         }
     }
     let old = q.clone();
-    let mut scores = vec![f32::NAN; n.min(TILE) * padded];
-    let mut room = vec![f32::NAN; n.min(TILE).next_multiple_of(PANEL) * padded.max(dim)];
+    let mut room = vec![f32::NAN; slots(n, n, true).attention];
     Heads {
         dim,
         queries: H,
         local,
     }
-    .apply::<L>(&mut q, &mut kv, &mut scores, &mut room)
+    .apply::<L>(&mut q, (0, n), &whole(&[&kv]), &mut room)
     .unwrap();
     for t in 0..n {
         for h in 0..H {
@@ -244,34 +253,27 @@ fn local_and_global_edges() {
 }
 
 #[test]
-fn refuses_lengths_and_invalid_shapes_and_checks_stop() {
+fn refuses_invalid_shapes_and_checks_stop() {
     assert!(matches!(Tower::new(Vec::new(), &[]), Err(Error::Shape)));
     let tiny = Tower {
-        matrices: Vec::new(),
+        matrices: Box::new(Vec::new()),
         gains: vec![1.; W],
-        positions: Positions {
-            sliding: Vec::new(),
-            full: Vec::new(),
-        },
+        positions: OnceLock::new(),
     };
     let mut work = Workspace::default();
-    for count in [0, 1, MAX_TOKENS + 1] {
+    for rows in [&[][..], &[0.; 3], &[0.; W + 1]] {
         assert_eq!(
-            tiny.sum(&vec![0.; count * W], &mut work, &mut || false),
-            Err(Error::Length(count))
+            tiny.sum(rows, W, &mut work, &mut || false),
+            Err(Error::Shape)
         );
     }
     assert_eq!(
-        tiny.sum(&[0.; 3], &mut work, &mut || false),
-        Err(Error::Shape)
-    );
-    assert_eq!(
-        tiny.sum(&[f32::NAN; 2 * W], &mut work, &mut || false),
+        tiny.sum(&[f32::NAN; 2 * W], W, &mut work, &mut || false),
         Err(Error::Number)
     );
     let mut polls = 0;
     assert_eq!(
-        tiny.sum(&[0.; 2 * W], &mut work, &mut || {
+        tiny.sum(&[0.; 2 * W], W, &mut work, &mut || {
             polls += 1;
             true
         }),
@@ -280,14 +282,61 @@ fn refuses_lengths_and_invalid_shapes_and_checks_stop() {
     assert_eq!(polls, 1);
 }
 
+/// Small values of both signs and of several exponents.
+pub(super) fn tower() -> Tower {
+    let weight = |i: usize| {
+        let mixed = i.wrapping_mul(0x9e37_79b9) >> 7;
+        (mixed & 0x8000) as u16 | (0x3c00 + (mixed & 0x01ff) as u16)
+    };
+    let matrices: Vec<u16> = (0..MATRICES).map(weight).collect();
+    Tower::new(matrices, &[0x3f80; GAINS]).unwrap()
+}
+
+pub(super) fn rows(m: usize) -> Vec<f32> {
+    (0..m * W)
+        .map(|i| ((i * 37) % 101) as f32 / 50. - 1.)
+        .collect()
+}
+
+#[test]
+fn every_width_adds_up_the_same_output_rows() {
+    let (tower, rows) = (tower(), rows(5));
+    let mut work = Workspace::default();
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let narrow = tower.sum(&rows, W, &mut work, &mut || false).unwrap();
+    let wide = tower.sum(&rows, OUT, &mut work, &mut || false).unwrap();
+    let states = tower.states(&rows, &mut work, &mut || false).unwrap();
+    assert_eq!(states.len(), 5 * OUT);
+    assert_ne!(states[..OUT], states[OUT..2 * OUT]);
+    let mut added = [0f64; OUT];
+    for row in states.chunks_exact(OUT) {
+        for (sum, value) in added.iter_mut().zip(row) {
+            *sum += f64::from(*value);
+        }
+    }
+    assert_eq!(bits(&narrow), bits(&wide[..W]));
+    assert_eq!(bits(&wide), bits(&added.map(|x| x as f32)));
+}
+
+#[test]
+fn blocks_of_rows_add_up_without_rounding_in_between() {
+    let rows = [16_777_216f32, 1e20, 1., -1e20, -16_777_216., 1.];
+    for cut in [2, 4] {
+        let mut sum = [0.; 2];
+        add_rows(&mut sum, &rows[..cut]);
+        add_rows(&mut sum, &rows[cut..]);
+        assert_eq!(rounded(&sum).unwrap(), [1., 1.]);
+    }
+}
+
 #[test]
 fn scratch_covers_every_phase_without_retaining_separate_maxima() {
     for matrix in [false, true] {
         let mut previous = 0;
-        for m in 2..=MAX_TOKENS {
+        for m in 1..=8192 {
             let n = m * W;
             let p = m.next_multiple_of(PANEL);
-            let s = slots(m, matrix);
+            let s = slots(m, m, matrix);
             let turn = |rows: usize, inner: usize| {
                 if matrix {
                     rows.next_multiple_of(PANEL) * inner
@@ -296,18 +345,19 @@ fn scratch_covers_every_phase_without_retaining_separate_maxima() {
                 }
             };
             let tile = m.min(TILE);
-            assert_eq!(s.kv, 2 * n + (p + m) * W);
+            assert_eq!(s.packs, (p + m) * W);
             assert_eq!(s.scores, tile * p);
+            assert_eq!(s.attention, s.packs + s.scores + turn(tile, W.max(p)));
             let live = [
-                3 * n + turn(m, W),
-                s.kv + s.scores + turn(tile, W.max(p)),
+                n + turn(m, W),
                 n + turn(m, F),
                 n + m * F + turn(m, W),
                 2 * n + turn(m, W),
             ];
-            assert_eq!(s.shared, *live.iter().max().unwrap());
-            assert!(s.shared >= previous);
-            previous = s.shared;
+            assert_eq!(s.steps, *live.iter().max().unwrap());
+            let shared = (2 * n + s.attention).max(s.steps);
+            assert!(shared >= previous);
+            previous = shared;
         }
     }
 }
@@ -394,7 +444,7 @@ pub(super) mod probes {
         let input = vec![1.; 12 * W];
         COUNTS.set([0; 4]);
         let plain = tower
-            .sum(&input, &mut Workspace::default(), &mut || false)
+            .sum(&input, W, &mut Workspace::default(), &mut || false)
             .unwrap();
         assert_eq!(COUNTS.get(), [1, 241, 241, 241]);
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
@@ -406,18 +456,12 @@ pub(super) mod probes {
                 reports: Arc::default(),
             };
             COUNTS.set([0; 4]);
-            let sum = tower.sum_parallel(&input, &host).unwrap();
+            let sum = tower.sum_parallel(&input, W, &host, &mut || false).unwrap();
             assert_eq!(bits(sum), want);
             let mut reports = host.reports.lock().unwrap();
             reports.push(COUNTS.get());
-            let people = if refuse { 1 } else { width };
-            assert_eq!(reports.len(), people);
-            let mut total = 0;
-            for &[n, calls, borrowed, grants] in reports.iter() {
-                assert_eq!([n, borrowed, grants], [1, calls, calls]);
-                total += calls;
-            }
-            assert_eq!(total, if people == 1 { 241 } else { 3336 });
+            // The unit does the work of several threads, so the caller keeps the whole text.
+            assert_eq!(*reports, [[1, 241, 241, 241]]);
         }
     }
 }

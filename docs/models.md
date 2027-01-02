@@ -127,9 +127,12 @@ Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
   `document_instruction()` return the text, and `embed_query()` and `embed_passage()` add it.
 - **Length.** Longer input is cut at the limit in the table. Qwen3-Embedding's own configuration
   allows more positions than the 2,048 tokens used here.
-- **Images.** EmbeddingGemma 2 embeds images and text in one space. `lattice serve` can also embed
-  text and images through a Qwen3.5 vision-language embedding checkpoint, see
-  [`/v1/embeddings`](serve-http-api.md#post-v1embeddings).
+- **Images.** EmbeddingGemma 2 embeds images and text in one space, in the library and in the
+  `embed` program.
+- **Over HTTP and in the `lattice` command.** `lattice embed --model <dir>` and
+  `lattice serve --embedding-model <dir>` take EmbeddingGemma 2 and the BERT-family models for text.
+  `lattice serve` can also embed text and images through a Qwen3.5 vision-language embedding
+  checkpoint, see [`/v1/embeddings`](serve-http-api.md#post-v1embeddings).
 - **Your own checkpoint.** A `tokenizer.json` can declare its own regular expression, in the `Split`
   of a BPE tokenizer or in the `Replace` of a SentencePiece normalizer. Lattice runs the ones the
   models above use. For any other, turn on the `declared-patterns` feature of `lattice-embed`, which
@@ -142,10 +145,15 @@ Their crates are `lattice-model-bert`, `lattice-model-qwen3-embedding` and
   [supported settings](../crates/tokenizer/README.md#pre-tokenizers).
 - `TextEmbedding3Small` is a placeholder for a remote model. The native service refuses it.
 
-`lattice-encoder-e5-small` runs multilingual-e5-small on the CPU with only the standard library. It reads a
-converted model file and is built from this repository. `Encoder` cuts long text. `StrictEncoder` is
-for applications that store vectors: it opens only the exact file they name, refuses long text
-instead of cutting it, and returns the identity of the model with every batch.
+Two crates run an embedding model on the CPU with only the standard library. Both read a converted
+model file. Their `StrictEncoder` is for applications that store vectors: it opens only the exact file
+they name, refuses long text unless the caller asks for its beginning, and returns the identity of the
+model with every batch.
+
+- [`lattice-encoder-embeddinggemma2`](../crates/models/embeddinggemma2/encoder/README.md) runs
+  EmbeddingGemma 2. It returns 512 numbers for a text of up to 2,048 tokens.
+- [`lattice-encoder-e5-small`](../crates/models/bert/encoder/README.md) runs multilingual-e5-small and is
+  built from this repository. Its `Encoder` cuts long text.
 
 ## Reranking
 

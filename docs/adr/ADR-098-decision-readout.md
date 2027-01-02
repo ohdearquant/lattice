@@ -14,23 +14,14 @@ Metal worker's Q8_0 read-out is held to)\
 **Extends**: ADR-097\
 **Crate**: lattice-inference
 
-<!-- deno-fmt-ignore-start -->
-
 ## Context
 
-This record serves an instruction from the maintainer, at the console, 2026-10-10 15:09 and 15:27 (UTC-4):
+This record serves one requirement of the project: lattice itself supports decision models of the "System One" class.
+Metal prefill on a Mac is still slow and needs work, public models of this class from Hugging Face are benchmarked
+first, and the plan and its decisions are written down in detail.
 
-> on mac, the metal prefill is still slow, we will need to do a lot of work over there, I do wanna support those inside lattice, dig into these, do some research, you keep on playing with these then, lmk when you have a proper bench of various 'system one' models from hugging face first
-
-> plan stuff out, and make very detailed items, ［…］ and write down the plan, ［…］ maybe write some adr as well
-
-［…］ marks two elided clauses concerning internal work assignment. The complete instruction is held in the
-maintainer's internal record.
-
-<!-- deno-fmt-ignore-end -->
-
-This ADR serves the "support those inside lattice" part: how a decision model of this class is asked a question
-through lattice. The benchmark of public checkpoints that the instruction asks for first is measurement work, not a
+This ADR serves the support inside lattice: how a decision model of this class is asked a question
+through lattice. The benchmark of public checkpoints that the requirement asks for first is measurement work, not a
 design decision, and is not recorded here.
 
 A class of small models answers typed questions about a state (choose one of N options, yes/no, a score on an

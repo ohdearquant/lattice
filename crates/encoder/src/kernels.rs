@@ -5,6 +5,9 @@ use crate::lanes::{Lanes, Layout};
 /// Output columns that one pass over a matrix computes together.
 pub const PANEL: usize = 16;
 
+/// Columns packed together in a BF16 right operand.
+pub const BF16_COLS: usize = 2 * PANEL;
+
 pub type Block = [[f32; 4]; 4];
 
 pub fn blocks(values: &[f32]) -> &[Block] {
@@ -60,7 +63,7 @@ pub fn product<L: Lanes>(
                 1 => tile::<L, _>([x(0)], panel, &start, to),
                 2 => tile::<L, _>([x(0), x(1)], panel, &start, to),
                 3 => tile::<L, _>([x(0), x(1), x(2)], panel, &start, to),
-                4 => four::<L>([x(0), x(1), x(2), x(3)], panel, &start, to),
+                4 => tile::<L, _>([x(0), x(1), x(2), x(3)], panel, &start, to),
                 5 => tile::<L, _>([x(0), x(1), x(2), x(3), x(4)], panel, &start, to),
                 _ => tile::<L, _>([x(0), x(1), x(2), x(3), x(4), x(5)], panel, &start, to),
             }
@@ -69,15 +72,7 @@ pub fn product<L: Lanes>(
     }
 }
 
-// Inlined on Arm, two of the six call sites get slower loads of the inputs. On x86-64 a function of
-// its own would be compiled without the AVX2 and FMA that its caller enables.
-#[cfg_attr(target_arch = "aarch64", inline(never))]
-#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
-fn four<L: Lanes>(rows: [&[f32]; 4], panel: &[Block], start: &Block, to: (&mut [f32], usize)) {
-    tile::<L, 4>(rows, panel, start, to)
-}
-
-/// `R` rows of one panel. Six rows keep 24 sums, four panel values and one input in registers.
+/// `R` rows of one panel. Six rows are the most whose sums leave registers for the two factors.
 #[inline(always)]
 fn tile<L: Lanes, const R: usize>(
     rows: [&[f32]; R],
@@ -85,16 +80,13 @@ fn tile<L: Lanes, const R: usize>(
     start: &Block,
     (out, out_stride): (&mut [f32], usize),
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if L::wide_tile(rows, panel, start, out, out_stride) {
+    if L::own_tile(rows, panel, start, out, out_stride) {
         return;
     }
     let mut sums = [start.each_ref().map(L::load); R];
     for (k, b) in panel.iter().enumerate() {
         let b = b.each_ref().map(L::load);
-        for i in 0..R {
-            // Interleave the two halves so successive rows need not wait on one advancing address.
-            let r = if R >= 5 { [0, 3, 1, 4, 2, 5][i] } else { i };
+        for r in 0..R {
             let x = L::splat(rows[r][k]);
             for c in 0..4 {
                 sums[r][c] = sums[r][c].plus_product(b[c], x);

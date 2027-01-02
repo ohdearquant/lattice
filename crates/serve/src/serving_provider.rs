@@ -325,6 +325,19 @@ pub fn plan_text_embeddings(
     })
 }
 
+/// As [`plan_text_embeddings`] with the model's own pooling, or `None` when the checkpoint's model
+/// type belongs to no text embedding model.
+#[doc(hidden)]
+pub fn plan_claimed_text_embeddings(
+    directory: &Path,
+) -> Result<Option<TextEmbeddingPlan>, EmbeddingSelectionError> {
+    let evidence = inspect_checkpoint(directory);
+    let provider = claimed_text_provider(&evidence, &providers::PROVIDERS)?;
+    Ok(provider.map(|provider| TextEmbeddingPlan {
+        inner: provider.plan(evidence.directory, None),
+    }))
+}
+
 /// Presence of standalone flags that a provider may reject.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 #[doc(hidden)]
@@ -822,17 +835,21 @@ fn select_text_with_registry<'a>(
     providers: &'a [&'a dyn RegisteredProvider],
     legacy: &'a dyn TextEmbeddingProvider,
 ) -> Result<&'a dyn TextEmbeddingProvider, EmbeddingSelectionError> {
-    match unique_claim(
+    Ok(claimed_text_provider(evidence, providers)?.unwrap_or(legacy))
+}
+
+fn claimed_text_provider<'a>(
+    evidence: &CheckpointEvidence,
+    providers: &'a [&'a dyn RegisteredProvider],
+) -> Result<Option<&'a dyn TextEmbeddingProvider>, EmbeddingSelectionError> {
+    unique_claim(
         providers
             .iter()
             .filter_map(|provider| provider.text_embeddings()),
         |provider| provider.claims(evidence),
         TextEmbeddingProvider::name,
-    ) {
-        Ok(Some(provider)) => Ok(provider),
-        Ok(None) => Ok(legacy),
-        Err(providers) => Err(EmbeddingSelectionError::Ambiguous { providers }),
-    }
+    )
+    .map_err(|providers| EmbeddingSelectionError::Ambiguous { providers })
 }
 
 #[cfg(test)]

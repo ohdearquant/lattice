@@ -1,7 +1,8 @@
 //! Conversion of the pinned source pair. Only the converter needs these routines.
 use crate::WORDS;
 use crate::file::{MAGIC, manifest, sources};
-use crate::layers::{F, GAINS, LAYERS, MATRICES, W};
+use crate::layers::{F, GAINS, LAYERS, W};
+use crate::tensors::{self, PER_LAYER};
 use crate::tokenizer::{MERGES, RIGHT, SHIFT, Tables};
 use lattice_encoder::kernels::PANEL;
 use std::collections::HashMap;
@@ -101,23 +102,6 @@ impl<'a> Tensor<'a> {
     }
 }
 
-// A panel holds 16 output columns for one inner index at a time.
-fn pack(src: &[u8], inner: usize, panel: &mut [u8], out: &mut impl Write) -> Result<()> {
-    let n = inner * PANEL * 2;
-    for group in src.chunks_exact(n) {
-        for (i, row) in group.chunks_exact(2 * inner).enumerate() {
-            for (item, column) in row
-                .chunks_exact(2)
-                .zip(panel[..n].chunks_exact_mut(2 * PANEL))
-            {
-                column[i * 2..][..2].copy_from_slice(item);
-            }
-        }
-        out.write_all(&panel[..n])?;
-    }
-    Ok(())
-}
-
 /// Write the fixed text model to a fresh destination. The caller verifies both source
 /// digests against [`crate::pin`] before passing the vocabulary, ordered merges and tensor reader.
 /// Tensor names include the language model prefix. Keep the sources unchanged until return.
@@ -138,51 +122,19 @@ pub fn write<'a>(
             .check(shape)
     };
     let words = get("embed_tokens.weight", &[WORDS, W])?;
-    let ple = get("ple.per_layer_model_projection.weight", &[LAYERS * W, W])?;
+    let per_layer = get(PER_LAYER, &[LAYERS * W, W])?;
     let mut gains = Vec::with_capacity(2 * GAINS);
-    let mut matrices = Vec::with_capacity(LAYERS * 10 + 1);
-    gains.extend_from_slice(get("ple.per_layer_projection_norm.weight", &[W])?);
-    for l in 0..LAYERS {
-        let dim = if l % 6 == 5 { 512 } else { 256 };
-        let layer = |name: &str, shape: &[usize]| get(&format!("layers.{l}.{name}"), shape);
-        for (name, count) in [
-            ("input_layernorm.weight", W),
-            ("self_attn.q_norm.weight", dim),
-            ("self_attn.k_norm.weight", dim),
-            ("post_attention_layernorm.weight", W),
-            ("pre_feedforward_layernorm.weight", W),
-            ("post_feedforward_layernorm.weight", W),
-            ("ple_block.post_per_layer_input_norm.weight", W),
-            ("layer_scalar", 1),
-        ] {
-            gains.extend_from_slice(layer(name, &[count])?);
-        }
-        for (name, k, n) in [
-            ("self_attn.q_proj.weight", W, 4 * dim),
-            ("self_attn.k_proj.weight", W, W),
-            ("self_attn.v_proj.weight", W, W),
-            ("self_attn.o_proj.weight", 4 * dim, W),
-            ("mlp.gate_proj.weight", W, F),
-            ("mlp.up_proj.weight", W, F),
-            ("mlp.down_proj.weight", F, W),
-        ] {
-            matrices.push((layer(name, &[n, k])?, k));
-        }
-        let step = 2 * W * W;
-        matrices.push((&ple[l * step..][..step], W));
-        for name in [
-            "ple_block.per_layer_input_gate.weight",
-            "ple_block.per_layer_projection.weight",
-        ] {
-            matrices.push((layer(name, &[W, W])?, W));
-        }
+    for (name, count) in tensors::gains() {
+        gains.extend_from_slice(get(&name, &[count])?);
     }
-    gains.extend_from_slice(get("norm.weight", &[W])?);
-    matrices.push((get("embedding_projection.weight", &[768, W])?, W));
-    if gains.len() != GAINS * 2
-        || matrices.iter().map(|(v, _)| v.len()).sum::<usize>() != MATRICES * 2
-    {
-        return Err(invalid("wrong BF16 element counts"));
+    let mut matrices = Vec::with_capacity(LAYERS * 10 + 1);
+    for matrix in tensors::matrices() {
+        let bytes = if matrix.name == PER_LAYER {
+            per_layer
+        } else {
+            get(&matrix.name, &[matrix.outer, matrix.inner])?
+        };
+        matrices.push((&bytes.as_chunks::<2>().0[matrix.values()], matrix.inner));
     }
     let mut out = BufWriter::new(out);
     out.write_all(&MAGIC)?;
@@ -198,9 +150,13 @@ pub fn write<'a>(
         out.write_all(&x.to_le_bytes())?;
     }
     out.write_all(&gains)?;
-    let mut panel = vec![0; 2 * PANEL * F];
+    let mut panel = vec![[0; 2]; PANEL * F];
     for (src, k) in matrices {
-        pack(src, k, &mut panel, &mut out)?;
+        let panel = &mut panel[..k * PANEL];
+        for group in src.chunks_exact(k * PANEL) {
+            tensors::pack::<PANEL, _>(group, k, panel);
+            out.write_all(panel.as_flattened())?;
+        }
     }
     out.write_all(words)?;
     out.flush()
@@ -209,25 +165,6 @@ pub fn write<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn keeps_all_bits_in_rectangular_panels() {
-        let k = 13;
-        let src = (0..k * PANEL * 3)
-            .flat_map(|i| (i as u16).wrapping_mul(93).to_le_bytes())
-            .collect::<Vec<_>>();
-        let mut panel = vec![0; 2 * PANEL * k];
-        let mut dst = Vec::new();
-        pack(&src, k, &mut panel, &mut dst).unwrap();
-        assert_eq!(src.len(), dst.len());
-        for j in 0..3 * PANEL {
-            for i in 0..k {
-                let from = 2 * (j * k + i);
-                let to = 2 * ((j / PANEL * k + i) * PANEL + j % PANEL);
-                assert_eq!(&dst[to..to + 2], &src[from..from + 2]);
-            }
-        }
-    }
-
     #[test]
     fn rejects_non_bf16_bad_extents_and_nonfinite() {
         let a = [0x3f80u16, 0xbf80].map(u16::to_le_bytes);

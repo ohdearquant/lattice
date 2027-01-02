@@ -1,23 +1,25 @@
 //! Fixed arithmetic for a model whose output space is shared across machines.
-use super::{MAX_TOKENS, W};
+use super::W;
 use lattice_encoder::lanes::Lanes;
 
-pub(super) struct Positions {
+pub(crate) struct Positions {
     pub(super) sliding: Vec<f32>,
     pub(super) full: Vec<f32>,
 }
 
 impl Positions {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(rows: usize) -> Self {
         Self {
-            sliding: table(256, 10_000.),
-            full: table(512, 1_000_000.),
+            sliding: table(rows, 256, 10_000.),
+            full: table(rows, 512, 1_000_000.),
         }
     }
 
-    pub(super) fn turn(&self, rows: &mut [f32], width: usize, dim: usize) {
+    /// Rotates rows from the position `start` on.
+    pub(super) fn turn(&self, rows: &mut [f32], width: usize, dim: usize, start: usize) {
         let table = if dim == W { &self.full } else { &self.sliding };
-        for (row, pair) in rows.chunks_exact_mut(width).zip(table.chunks_exact(dim)) {
+        let pairs = table[start * dim..].chunks_exact(dim);
+        for (row, pair) in rows.chunks_exact_mut(width).zip(pairs) {
             let (cos, sin) = pair.split_at(dim / 2);
             for head in row.chunks_exact_mut(dim) {
                 let (a, b) = head.split_at_mut(dim / 2);
@@ -32,7 +34,7 @@ impl Positions {
 }
 
 // All half-widths are powers of two. Compute theta^(-1/half) without a system pow.
-fn table(dim: usize, theta: f64) -> Vec<f32> {
+fn table(rows: usize, dim: usize, theta: f64) -> Vec<f32> {
     let half = dim / 2;
     let step = (0..half.ilog2()).fold(theta.recip(), |x, _| x.sqrt());
     let mut inverse = [0f32; W / 2];
@@ -41,7 +43,7 @@ fn table(dim: usize, theta: f64) -> Vec<f32> {
         *x = base as f32;
         base *= step;
     }
-    let mut angles = vec![0.; MAX_TOKENS * dim];
+    let mut angles = vec![0.; rows * dim];
     for (t, row) in angles.chunks_exact_mut(dim).enumerate() {
         let (cos, sin) = row.split_at_mut(half);
         for j in 0..half {
@@ -53,7 +55,7 @@ fn table(dim: usize, theta: f64) -> Vec<f32> {
 
 // Round the angle in f32 as in the model. Keep pi/2 split at 30 fraction bits so that
 // the first subtraction is exact under cancellation. Absolute error at most 6e-8
-// against the f64 sine and cosine at the same angle over both position tables.
+// against the f64 sine and cosine at the same angle over 8,192 positions of both tables.
 fn circle(angle: f32) -> (f32, f32) {
     let z = f64::from(angle);
     let q = (z * std::f64::consts::FRAC_2_PI + 0.5) as u32;

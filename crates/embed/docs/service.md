@@ -267,17 +267,17 @@ the configured `ModelConfig` is the source of that identity.
 - Before a successful model load, `save_cache` returns `0` and `cache_size` is `0`.
 - BERT-family models do not use this persistent cache through the service, so both operations
   likewise report `0`.
-- Qwen persistence uses `embed_{model}_{dimension}d_{revision_sha256}.bin` below
-  `$HOME/.lattice/cache`, where the suffix is SHA-256 of the loaded base-model revision.
-  The cache-path helper falls back to `/tmp` when `HOME` is absent. Known model revisions and
-  output dimensions use separate paths; tokenizer revision is still checked in the manifest.
-- A load attempts to restore that cache. For the managed model directory with no explicit or
-  environment override, if the new file is absent it may read the old `embed_{model}_{dimension}d.bin`
-  through the same manifest checks, then save the verified entries under the new name. The old
-  file is not deleted. An integrity-check failure is logged and ignored.
-- If the loaded base-model or tokenizer revision is empty or `none`, persistent restore and
-  save are skipped; the model's in-memory cache continues to work. Explicitly supplied revision
-  strings and the existing sampled model fingerprint are not proofs of checkpoint identity.
+- Qwen persistence uses `embed_{model}_{dimension}d_{identity}.bin` below
+  `$HOME/.lattice/cache`. The last part is the digest of the full identity that the load computes:
+  every byte of the weights, the tokenizer and the settings. The directory falls back to `/tmp` when
+  `HOME` is absent.
+- A load reads the file of its own identity and no other. The same files in another directory read
+  the same saved vectors. Changed weights under an unchanged revision label do not.
+- A model that was loaded with `IdentityMode::Header`, or without a full identity for another
+  reason, neither saves nor restores. Its in-memory cache continues to work.
+- An integrity-check failure is logged and ignored.
+- Files that version 0.24 or an earlier one wrote are not read and not deleted. Their vectors are
+  computed again.
 
 This is distinct from `CachedEmbeddingService`'s in-memory LRU. The two can be used together:
 the outer LRU avoids service calls for repeated application requests, while Qwen can reuse
@@ -378,9 +378,8 @@ same fact in a returned value.
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | An input was cut at the token limit                                   | `count_tokens` and `embed_with_report`                                          |
 | A Metal batch failed, or Metal did not start, and the CPU ran instead | `embed_identified`, as the backend of each vector                               |
-| `save_cache` had no path to save to                                   | `save_cache` returns `0`, without the reason                                    |
+| `save_cache` had no full identity to save under                       | `save_cache` returns `0`, without the reason                                    |
 | The saved Qwen vectors were not restored                              | Nothing. `cache_size` is `0` after the load, and the vectors are computed again |
-| The saved Qwen vectors were read but not written under their new name | Nothing. The next load reads the old file again                                 |
 | A Qwen `inference_config.json` was not valid, and defaults were used  | Nothing                                                                         |
 | The vocabulary sizes of a BERT tokenizer and its model differ         | Nothing. A load fails if the model has too few rows for the tokenizer           |
 
