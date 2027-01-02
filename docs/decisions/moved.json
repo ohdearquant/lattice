@@ -9,7 +9,6 @@
   { "old": "ADR-016", "new": ["EMB0003"] },
   { "old": "ADR-017", "new": ["EMB0002"] },
   { "old": "ADR-018", "new": ["KRN0002"] },
-  { "old": "ADR-019", "new": ["EMB0007"] },
   { "old": "ADR-050", "new": ["GEN0002"] },
   { "old": "ADR-051", "new": ["GEN0002"] },
   { "old": "ADR-052", "new": ["GEN0002"] },

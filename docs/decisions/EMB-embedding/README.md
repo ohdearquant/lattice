@@ -14,5 +14,8 @@ searching over vectors is the work of the application.
 | [EMB0004](0004-name-of-a-vector-space/ADR.md)            | When two vectors may be compared, and how a vector is brought to length one  |
 | [EMB0005](0005-speed-on-the-processor/ADR.md)            | How a batch is computed, what uses several cores, and what is measured first |
 | [EMB0006](0006-products-in-8-bits/ADR.md)                | Which models may compute with 8-bit numbers, and what decides that           |
-| [EMB0007](0007-moving-to-another-model/ADR.md)           | How a store changes its model while it is in use                             |
 | [EMB0009](0009-embeddinggemma-2-without-packages/ADR.md) | Proposed: EmbeddingGemma 2 with the standard library alone                   |
+
+EMB0007 was about moving stored vectors to another model. It was removed in 0.26 together with the code it described,
+and its number is not used again. The record and what was tried for it are in
+[0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/docs/decisions/EMB-embedding/0007-moving-to-another-model).

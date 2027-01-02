@@ -310,13 +310,12 @@ path through a named re-export.
 
 ### lattice-embed — Embedding service
 
-| Module      | Purpose                        | Key Exports                                                        |
-| ----------- | ------------------------------ | ------------------------------------------------------------------ |
-| `model/`    | Model variant registry         | `EmbeddingModel` (9 variants), `ModelConfig`, `ModelProvenance`    |
-| `service/`  | Embedding service trait + impl | `EmbeddingService` trait, `NativeEmbeddingService`                 |
-| `cache.rs`  | Sharded LRU cache              | `EmbeddingCache`, `CachedEmbeddingService`, `CacheStats`           |
-| `simd`      | Re-export of `lattice-simd`    | `cosine_similarity`, `dot_product`, `normalize`, `QuantizedVector` |
-| `backfill/` | Model migration pipeline       | `BackfillCoordinator`                                              |
+| Module     | Purpose                        | Key Exports                                                        |
+| ---------- | ------------------------------ | ------------------------------------------------------------------ |
+| `model/`   | Model variant registry         | `EmbeddingModel` (9 variants), `ModelConfig`, `ModelProvenance`    |
+| `service/` | Embedding service trait + impl | `EmbeddingService` trait, `NativeEmbeddingService`                 |
+| `cache.rs` | Sharded LRU cache              | `EmbeddingCache`, `CachedEmbeddingService`, `CacheStats`           |
+| `simd`     | Re-export of `lattice-simd`    | `cosine_similarity`, `dot_product`, `normalize`, `QuantizedVector` |
 
 ### lattice-lora — LoRA adapter descriptor
 
