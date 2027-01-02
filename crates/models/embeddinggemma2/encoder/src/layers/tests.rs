@@ -252,14 +252,53 @@ fn local_and_global_edges() {
     dispatch(Check(Which::Window));
 }
 
-#[test]
-fn refuses_invalid_shapes_and_checks_stop() {
-    assert!(matches!(Tower::new(Vec::new(), &[]), Err(Error::Shape)));
-    let tiny = Tower {
+fn empty_tower() -> Tower {
+    Tower {
         matrices: Box::new(Vec::new()),
         gains: vec![1.; W],
         positions: OnceLock::new(),
-    };
+        short: OnceLock::new(),
+    }
+}
+
+#[test]
+fn short_positions_match_the_full_table() {
+    let tower = &empty_tower();
+    std::thread::scope(|s| {
+        for m in [1, 12, 108, SHORT_ROWS] {
+            s.spawn(move || {
+                let mut longer = None;
+                let early = tower.positions_for(m, &mut longer);
+                assert!(std::ptr::eq(early, tower.short.get().unwrap()));
+                assert!(longer.is_none());
+            });
+        }
+    });
+    assert!(tower.positions.get().is_none());
+    let early = tower.short.get().unwrap();
+    let mut buffer = None;
+    let full = tower.positions_for(SHORT_ROWS + 1, &mut buffer);
+    for (a, b, d) in [
+        (&early.sliding, &full.sliding, 256),
+        (&early.full, &full.full, W),
+    ] {
+        assert_eq!(a.len(), SHORT_ROWS * d);
+        assert_eq!(b.len(), MAX_TOKENS * d);
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+    assert!(std::ptr::eq(full, tower.positions_for(12, &mut None)));
+    let file = empty_tower();
+    assert!(std::ptr::eq(
+        file.positions(),
+        file.positions_for(12, &mut None)
+    ));
+    assert!(file.short.get().is_none());
+}
+
+#[test]
+fn refuses_invalid_shapes_and_checks_stop() {
+    assert!(matches!(Tower::new(Vec::new(), &[]), Err(Error::Shape)));
+    let tiny = empty_tower();
     let mut work = Workspace::default();
     for rows in [&[][..], &[0.; 3], &[0.; W + 1]] {
         assert_eq!(
@@ -280,6 +319,7 @@ fn refuses_invalid_shapes_and_checks_stop() {
         Err(Error::Stopped)
     );
     assert_eq!(polls, 1);
+    assert!(tiny.short.get().is_some() && tiny.positions.get().is_none());
 }
 
 /// Small values of both signs and of several exponents.
@@ -443,9 +483,9 @@ pub(super) mod probes {
         let tower = Tower::new(vec![0x3a80; MATRICES], &vec![0x3f80; GAINS]).unwrap();
         let input = vec![1.; 12 * W];
         COUNTS.set([0; 4]);
-        let plain = tower
-            .sum(&input, W, &mut Workspace::default(), &mut || false)
-            .unwrap();
+        let mut work = Workspace::default();
+        let plain = tower.sum(&input, W, &mut work, &mut || false).unwrap();
+        assert_eq!(work.panel.capacity(), 0);
         assert_eq!(COUNTS.get(), [1, 241, 241, 241]);
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
         let want = bits(plain);

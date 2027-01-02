@@ -183,7 +183,7 @@ impl TextState {
             let [shared, ..] = matrix(W, 2 * W);
             let out = matrix(heads, W);
             let [q_scale, k_scale, undo] = k.scales[layer as usize];
-            let angles = if d == W { scratch.rows as u32 * 256 } else { 0 };
+            let angles = scratch.angle_start(d);
             // The rows of `x` times `n` heads of the matrix, of which the first is `head`.
             let prepare = |first: u32, head: u32, n: u32, to: u32| {
                 let own = [

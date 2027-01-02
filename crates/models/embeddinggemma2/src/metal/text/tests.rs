@@ -125,7 +125,7 @@ fn every_output_row_and_narrow_sum_has_the_bits_of_the_cpu() {
     let rows = rows(33, 5);
     let want = bits(&pass().states(&rows, &mut || false).unwrap());
     for mut state in states() {
-        assert!(bits(&state.states(&rows).unwrap()) == want);
+        assert!(bits(&state.states(Input::Values(&rows)).unwrap()) == want);
         for width in [1, 511, 513] {
             let sums = state.sums(&rows, &[33], width).unwrap();
             assert!(bits(&sums[0]) == cpu_sums(&rows, width), "{width}");
@@ -141,8 +141,10 @@ fn texts_in_one_pass_do_not_see_each_other() {
     }
     let mut states = states();
     for lengths in [
+        &[12, 12, 12][..],
+        &[33, 5],
         // The buffers of this one stay, and have too little room for what some of the others need.
-        &[2048][..],
+        &[2048],
         &[800, 800],
         &[33, 991],
         &[991, 33],
@@ -188,6 +190,8 @@ fn a_long_text_is_quick_and_stays_within_the_limit_of_the_cpu() {
         return;
     }
     for mut state in states() {
+        // The full attention layers must use the angle offset, even in the split pass.
+        state.scratch = Some(Scratch::reserve(&state.ctx.device, None, 512, &[128; 4]).unwrap());
         for count in [255, 256, 257, 600, 1024, 1025, 1536, 2048, 2049] {
             let quick = state.kernels.units && split::ROWS.contains(&count);
             let mut turns = rows(2, 7).repeat(count / 2 + 1);
@@ -198,7 +202,9 @@ fn a_long_text_is_quick_and_stays_within_the_limit_of_the_cpu() {
                 (turns, 512),
             ] {
                 let want = pass().sums(&rows, width, &mut || false).unwrap();
-                let got = &state.quick_sums(&rows, &[count], width).unwrap()[0];
+                let got = &state
+                    .quick_sums(Input::Values(&rows), &[count], width)
+                    .unwrap()[0];
                 assert_eq!(bits(got) != bits(&want), quick, "{count} rows, {width}");
                 let far = distance(got, &want);
                 println!("{count} rows, {width}: {far:.2e}");
@@ -219,16 +225,39 @@ fn repeated_rows_and_several_texts_keep_the_bits_of_the_cpu() {
     // 151 of these 300 rows equal the one before.
     let mut same = rows(148, 5);
     same.extend(rows(1, 3).repeat(152));
-    let got = state.quick_sums(&same, &[300], 512).unwrap();
+    let got = state.quick_sums(Input::Values(&same), &[300], 512).unwrap();
     assert!(bits(&got[0]) == cpu_sums(&same, 512));
     let two = rows(600, 4);
-    let got = state.quick_sums(&two, &[300, 300], 512).unwrap();
+    let got = state
+        .quick_sums(Input::Values(&two), &[300, 300], 512)
+        .unwrap();
     let (a, b) = two.split_at(300 * W as usize);
     assert!([&got[0], &got[1]].map(|v| bits(v)) == [a, b].map(|v| cpu_sums(v, 512)));
     assert!(state.split.is_none());
 }
 
 /// The feed-forward values of the first layer are too large for 16 bits and fit 32.
+fn words<'a>(table: &'a crate::words::WordTable, ids: &'a [u32]) -> WordRows<'a> {
+    WordRows {
+        table,
+        ids,
+        scale: 1.,
+    }
+}
+
+fn table() -> (tempfile::TempDir, crate::words::WordTable) {
+    use crate::checkpoint::Checkpoint;
+    use crate::config::EmbeddingGemma2Config;
+    use crate::words::WordTable;
+    let dir = tempfile::tempdir().unwrap();
+    crate::test_support::write_checkpoint(dir.path()).unwrap();
+    let json = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+    let cfg = EmbeddingGemma2Config::from_config_json_str(&json).unwrap();
+    let checkpoint = Arc::new(Checkpoint::open(&dir.path().join("model.safetensors")).unwrap());
+    let table = WordTable::new(&mut checkpoint.parse().unwrap(), &checkpoint, &cfg).unwrap();
+    (dir, table)
+}
+
 #[test]
 fn an_operand_out_of_range_goes_through_32_bits() {
     let _gpu = gpu_test_lock();
@@ -256,9 +285,33 @@ fn an_operand_out_of_range_goes_through_32_bits() {
     let rows = rows(300, 6);
     let want = pass.sums(&rows, 512, &mut || false).unwrap();
     let mut state = TextState::new(&pass).unwrap();
-    let got = state.quick_sums(&rows, &[300], 512).unwrap();
+    let got = state.quick_sums(Input::Values(&rows), &[300], 512).unwrap();
     assert!(bits(&got[0]) == bits(&want));
     assert!(!state.kernels.units || matches!(state.split, Some(Some(_))));
+
+    let (_dir, table) = table();
+    let ids: Vec<_> = (0..300).map(|i| i % 32).collect();
+    let words = words(&table, &ids);
+    let mut saved = vec![0.; words.len()];
+    words.gather(&mut saved, |_, _| {}).unwrap();
+    let want = pass.sums(&saved, 512, &mut || false).unwrap();
+    let old = state
+        .quick_sums(Input::Values(&saved), &[300], 512)
+        .unwrap();
+    assert!(bits(&old[0]) == bits(&want));
+
+    let passes = std::cell::Cell::new(0usize);
+    let quick = state.kernels.units;
+    let got = state
+        .run(Input::Words(words), &[300], W, true, |out| {
+            let sums = finite_sums(out, W);
+            assert_eq!(sums.is_err(), quick && passes.get() == 0);
+            passes.set(passes.get() + 1);
+            sums
+        })
+        .unwrap();
+    assert_eq!(passes.get(), 1 + usize::from(quick));
+    assert!(bits(&got) == bits(&old[0]));
 }
 
 #[test]
@@ -289,6 +342,26 @@ fn refused_input_leaves_the_state_ready() {
         assert!(error.to_string().contains("non-finite"), "{error}");
         assert!(bits(&state.sums(&rows, &[12], 512).unwrap()[0]) == want);
     }
+}
+
+#[test]
+fn positions_grow_independently_of_the_pack() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let device = Device::system_default().unwrap();
+    let a = Scratch::reserve(&device, None, 384, &[12; 32]).unwrap();
+    assert_eq!((a.rows, a.angle_rows), (384, 32));
+    let input = a.input.clone();
+    let b = Scratch::reserve(&device, Some(a), 100, &[100]).unwrap();
+    assert_eq!((b.rows, b.angle_rows), (384, 128));
+    assert_eq!(input.contents(), b.input.contents());
+    let angles = b.angles.clone();
+    let c = Scratch::reserve(&device, Some(b), 512, &[64; 8]).unwrap();
+    assert_eq!((c.rows, c.angle_rows), (512, 128));
+    assert_eq!(angles.contents(), c.angles.contents());
+    assert_eq!((c.angle_start(256), c.angle_start(512)), (0, 128 * 256));
 }
 
 #[test]
@@ -354,6 +427,48 @@ fn a_sum_out_of_range_is_refused_as_on_the_cpu() {
         let mut state = TextState::with_units(&pass, units).unwrap();
         assert!(state.sums(&rows, &[1, 1], 1).is_ok());
         assert!(state.sums(&rows, &[2], 1).is_err());
-        assert!(state.states(&rows).is_err());
+        assert!(state.states(Input::Values(&rows)).is_err());
     }
+}
+
+#[test]
+fn a_partial_upload_does_not_survive_a_file_error() {
+    use std::io::Read;
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let (dir, table) = table();
+    let mut state = TextState::new(pass()).unwrap();
+    let fresh: Vec<_> = (0..17).collect();
+    let want = state.states(Input::Words(words(&table, &fresh))).unwrap();
+    // Only word zero is left. Fail on word one after growing input and writing 64 rows.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("model.safetensors"))
+        .unwrap();
+    let stamp = file.metadata().unwrap().modified().unwrap();
+    let mut header = [0; 8];
+    file.read_exact(&mut header).unwrap();
+    file.set_len(8 + u64::from_le_bytes(header) + 2 * u64::from(W))
+        .unwrap();
+    let mut partial = [0; 65];
+    partial[64] = 1;
+    let got = state.quick_sums(Input::Words(words(&table, &partial)), &[65], 512);
+    assert!(
+        matches!(got, Err(InferenceError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    assert!(state.scratch.is_none());
+    let changed = state.quick_sums(Input::Words(words(&table, &[0; 9])), &[9, 0], 512);
+    assert!(matches!(
+        changed,
+        Err(InferenceError::InvalidSafetensors(_))
+    ));
+    let unreadable = state.quick_sums(Input::Words(words(&table, &[1; 9])), &[9, 0], 512);
+    assert!(matches!(unreadable, Err(InferenceError::Io(_))));
+    crate::test_support::write_checkpoint(dir.path()).unwrap();
+    file.set_modified(stamp).unwrap();
+    let got = state.states(Input::Words(words(&table, &fresh))).unwrap();
+    assert!(bits(&got) == bits(&want));
 }

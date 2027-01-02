@@ -69,7 +69,7 @@ impl MetalEmbeddingGemma2State {
 
     pub(crate) fn quick_sums(
         &mut self,
-        _rows: &[f32],
+        _rows: crate::words::WordRows<'_>,
         _lengths: &[usize],
         _width: usize,
     ) -> Result<Vec<Vec<f32>>, lattice_inference_core::InferenceError> {
@@ -82,7 +82,7 @@ impl MetalEmbeddingGemma2State {
 
     pub(crate) fn states(
         &mut self,
-        _rows: &[f32],
+        _rows: crate::words::WordRows<'_>,
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         Err(unavailable())
     }

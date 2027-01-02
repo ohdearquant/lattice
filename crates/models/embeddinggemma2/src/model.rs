@@ -21,7 +21,7 @@ use crate::config::{EmbeddingGemma2Config, ImagePartsConfig, image_parts_config}
 use crate::image::{EmbeddingGemma2Rgb8Image, PreparedImage, prepare_image};
 use crate::metal::{MetalEmbeddingGemma2State, VisionTimings};
 use crate::vision::{LazyVision, VisionStages, VisionWeights};
-use crate::words::WordTable;
+use crate::words::{WordRows, WordTable};
 use lattice_arch::encoder::Normalization;
 use lattice_arch::multimodal::placeholder_scatter::scatter_rows;
 use lattice_compute::forward::cpu::{matmul_bt, matmul_into};
@@ -781,9 +781,8 @@ impl EmbeddingGemma2Model {
             let pack = &batch[range];
             let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
             let ids: Vec<u32> = pack.iter().flatten().copied().collect();
-            let embeddings = self.scaled_embeddings(&ids)?;
             for (sums, tokens) in state
-                .quick_sums(&embeddings, &segments, width)?
+                .quick_sums(self.word_rows(&ids)?, &segments, width)?
                 .iter()
                 .zip(segments)
             {
@@ -1135,8 +1134,7 @@ impl EmbeddingGemma2Model {
         ids: &[u32],
     ) -> Result<Vec<f32>, InferenceError> {
         state.check_model(self)?;
-        let embeddings = self.scaled_embeddings(ids)?;
-        state.states(&embeddings)
+        state.states(self.word_rows(ids)?)
     }
 
     /// As [`EmbeddingGemma2Model::encode_ids_at_widths`], with the text layers on the GPU. Mean
@@ -1150,17 +1148,22 @@ impl EmbeddingGemma2Model {
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.check_widths(widths)?;
         state.check_model(self)?;
-        let rows = self.scaled_embeddings(ids)?;
         let width = widths.iter().copied().max().unwrap_or(1);
-        let sums = state.quick_sums(&rows, &[ids.len()], width)?;
+        let sums = state.quick_sums(self.word_rows(ids)?, &[ids.len()], width)?;
         self.finish(&sums.concat(), ids.len(), widths)
     }
 
     /// Token embeddings times `embed_scale`, row-major `[ids.len(), hidden_size]`. Rejects an
     /// empty sequence and ids outside the vocabulary.
     pub(crate) fn scaled_embeddings(&self, ids: &[u32]) -> Result<Vec<f32>, InferenceError> {
+        let rows = self.word_rows(ids)?;
+        let mut out = vec![0.; rows.len()];
+        rows.gather(&mut out, |_, _| {})?;
+        Ok(out)
+    }
+
+    fn word_rows<'a>(&'a self, ids: &'a [u32]) -> Result<WordRows<'a>, InferenceError> {
         let cfg = &self.cfg;
-        let hidden = cfg.hidden_size;
         if ids.is_empty() {
             return Err(InferenceError::InvalidInput(
                 "cannot embed an empty token sequence".to_string(),
@@ -1172,9 +1175,11 @@ impl EmbeddingGemma2Model {
                 cfg.vocab_size
             )));
         }
-        let mut h = vec![0f32; ids.len() * hidden];
-        self.words.gather(ids, cfg.embed_scale, &mut h)?;
-        Ok(h)
+        Ok(WordRows {
+            table: &self.words,
+            ids,
+            scale: cfg.embed_scale,
+        })
     }
 }
 
