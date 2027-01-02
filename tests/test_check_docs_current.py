@@ -45,7 +45,7 @@ class CheckDocsCurrentTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "repo"
         manifests = [str(p.relative_to(REPO)) for p in (REPO / "crates").glob("*/Cargo.toml")]
-        manifests += [str(p.relative_to(REPO)) for p in (REPO / "crates/models").glob("*/Cargo.toml")]
+        manifests += [str(p.relative_to(REPO)) for p in (REPO / "crates/models").rglob("Cargo.toml")]
         for name in (*FILES, *manifests):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -151,7 +151,7 @@ class CheckDocsCurrentTests(unittest.TestCase):
 
     def test_published_column_follows_the_manifest(self) -> None:
         text = self.text(ARCHITECTURE)
-        for name, wrong, right in (("lattice-lora", "no", "yes"), ("lattice-encoder", "yes", "no")):
+        for name, wrong, right in (("lattice-lora", "no", "yes"), ("lattice-encoder-e5-small", "yes", "no")):
             with self.subTest(name=name):
                 changed, count = re.subn(
                     rf"(?m)^(\| \[`{name}`\].*\| ){right}( *\|)$", rf"\g<1>{wrong}\g<2>", text
@@ -259,8 +259,8 @@ class CheckDocsCurrentTests(unittest.TestCase):
         self.assert_problems(f"{PUBLISH}: lattice-lora is not published")
 
     def test_script_publishes_a_crate_that_must_stay(self) -> None:
-        self.edit(PUBLISH, "publish_crate lattice-lora\n", "publish_crate lattice-lora\npublish_crate lattice-encoder\n")
-        self.assert_problems(f"{PUBLISH}: publishes lattice-encoder")
+        self.edit(PUBLISH, "publish_crate lattice-lora\n", "publish_crate lattice-lora\npublish_crate lattice-encoder-e5-small\n")
+        self.assert_problems(f"{PUBLISH}: publishes lattice-encoder-e5-small, which is not a publishable")
 
     def test_commented_out_publish_does_not_count(self) -> None:
         self.edit(PUBLISH, "publish_crate lattice-lora\n", "# publish_crate lattice-lora\n")

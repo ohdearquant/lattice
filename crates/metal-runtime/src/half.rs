@@ -28,7 +28,11 @@ pub(crate) const MOST_VECTORS: u32 = 128;
 const TILES: [u32; 3] = [16, 32, 64];
 
 /// Whether the GPU has matrix units.
-fn matrix_units(
+///
+/// # Errors
+///
+/// Returns an error if the device does not answer.
+pub fn matrix_units(
     device: &Device,
     runtime: fn(String) -> InferenceError,
 ) -> Result<bool, InferenceError> {

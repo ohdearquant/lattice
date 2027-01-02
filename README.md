@@ -43,13 +43,13 @@ Raspberry Pi are covered in [Getting started](docs/getting-started.md).
 
 ### Embed text from Rust
 
-For offline `multilingual-e5-small` on Unix, link [lattice-encoder](crates/encoder/README.md#stored-vectors) from this
-checkout. It uses only the Rust standard library. Convert the model once, then share one encoder across indexing and
-search. For automatic downloads and more models, use `lattice-embed`.
+`lattice-embed` runs every embedding model [listed below](#embeddings). If your application accepts no outside
+packages, use [lattice-encoder-embeddinggemma2](crates/models/embeddinggemma2/encoder/README.md): EmbeddingGemma 2 on the
+CPU with the Rust standard library alone, from a model file you convert once.
 
 ```toml
 [dependencies]
-lattice-embed = "0.24"
+lattice-embed = "0.25"
 tokio = { version = "1", features = ["full"] }
 ```
 

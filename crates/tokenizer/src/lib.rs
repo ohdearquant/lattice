@@ -30,6 +30,7 @@ pub mod common;
 mod detokenize;
 pub mod gemma_bpe;
 mod normalization;
+mod piece_table;
 pub mod prompt;
 pub mod sentencepiece;
 pub mod wordpiece;

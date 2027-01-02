@@ -1,87 +1,26 @@
 # lattice-encoder
 
-The multilingual-e5-small sentence encoder on the CPU, with the Rust standard library alone. It is for applications that
-accept no outside packages. One call turns one text into a vector of 384 numbers and length 1.
+The parts that Lattice's sentence encoders without outside packages have in common. It uses the Rust standard library
+alone, and it names no model.
 
-```rust,no_run
-use lattice_encoder::{Encoder, Role};
+An application takes the crate of its model. That crate passes on every type a caller needs:
 
-fn main() -> Result<(), lattice_encoder::Error> {
-    let encoder = Encoder::open(std::fs::File::open("multilingual-e5-small.lattice")?)?;
-    let question = encoder.encode(Role::Query, "where is the harbour at night?")?;
-    let document = encoder.encode(Role::Passage, "A lighthouse shows the way in.")?;
-    let score: f32 = question.iter().zip(&document).map(|(a, b)| a * b).sum();
-    println!("{score}");
-    Ok(())
-}
-```
+| Model                 | Crate                                                                            |
+| --------------------- | -------------------------------------------------------------------------------- |
+| EmbeddingGemma 2      | [`lattice-encoder-embeddinggemma2`](../models/embeddinggemma2/encoder/README.md) |
+| multilingual-e5-small | [`lattice-encoder-e5-small`](../models/bert/encoder/README.md)                   |
 
-- **The same bits everywhere.** One model file and one text give the same vector on every processor and thread.
-- **One model file.** The crate reads a converted file, not the published ones. See
-  [Making the model file](#making-the-model-file).
-- **The caller owns threads, digests and logs.** Several threads can share one encoder. Check the digest of the model
-  file before you open it: the crate finds wrong sizes, but not a changed weight.
-- **Long texts are cut** after 510 word pieces, the prefix among them. `Encoder::pieces` counts the pieces before the
-  cut.
-- **Spaces at the end of a text are ignored**, as in the SentencePiece model that E5 was trained with. The published
-  `tokenizer.json` adds one piece for them when Hugging Face's `tokenizers` reads it, so the two differ for such texts.
+This crate has:
 
-## Making the model file
+- **The arithmetic**, on the vector instructions of the processor and on the matrix unit of Apple processors.
+- **Reading a model file** and its word rows, with checks of every size before it is used.
+- **The strict entry point** for stored vectors. It opens only the file that a pin names, refuses a text that is too
+  long, and returns the identity of the model with every batch.
 
-Download `model.safetensors` and `tokenizer.json` of
-[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) into one directory. Then run this in the
-repository, with the revision of the model that you downloaded as the last argument:
+The modules and the `Model` trait are for the model crates. They are hidden from the documentation and can change in any
+version.
 
-```sh
-cargo run --release -p lattice-model-bert --example convert_encoder -- MODEL_DIR multilingual-e5-small.lattice 614241f6
-```
-
-The same two files give the same bytes on every machine. The new file carries the SHA-256 of both. The converter refuses
-weights that half precision cannot hold exactly, and it never replaces an existing file.
-
-## Stored vectors
-
-Convert the checkpoint outside your application. Add `crates/encoder` from this checkout as a path dependency and leave
-the `write` feature off. At startup, open the file once using a `Pin` obtained independently and a fresh `Sha256` state.
-`StrictEncoder::open` checks length, digest, source hashes, label, width and prefixes. Share one encoder across requests.
-
-```rust,no_run
-use lattice_encoder::{Pin, Role, Sha256, StrictEncoder, WordStorage};
-
-fn run(
-    file: std::fs::File,
-    pin: Pin<'_>,
-    storage: WordStorage,
-    sha256: impl Sha256,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let encoder = StrictEncoder::open(file, pin, storage, sha256)?;
-    let saved = encoder.embed(Role::Passage, &["The lease is in drawer three."], || false)?;
-    let query = encoder.embed(Role::Query, &["Where is the lease?"], || false)?;
-    let q = &query.rows[0].vector;
-    let score: f32 = saved.rows[0].vector.iter().zip(q).map(|(d, q)| d * q).sum();
-    println!("{score}");
-    Ok(())
-}
-```
-
-- **Pass raw text.** The encoder adds the role prefix once. Bound input bytes and concurrent requests in the host.
-- **Nothing is cut.** One blank text or a text over 512 tokens rejects the whole batch with its index. `count` and
-  each row's `tokens` include the prefix and both boundary marks.
-- **Normalize once.** `embed` returns unit vectors. If your store applies L2 normalization, call `means` for both roles.
-  Pass each row's `values` to the store. Sum the squares in component order in `f64`, take the square root, divide each
-  value by that length in `f64` and round each quotient to `f32`.
-- **Cancellation discards the batch.** Both calls check for a stop before tokenizing each text, before reading its word
-  rows, between layers and before returning. A layer in progress finishes first.
-- **Save the batch's `Identity`.** Compare vectors only when all fields match. Keep vectors from `Encoder::encode` in a
-  separate space because its normalization can give different final bits.
-- **Choose the word storage at startup.** `WordStorage::PrivateFile` reads rows on demand. Prevent writes and
-  truncation from before opening the file through its last use. A read-only handle alone cannot ensure this.
-  Otherwise use `WordStorage::Snapshot`. It keeps the verified rows in memory (192,028,416 bytes for this model).
-
-The crate builds on Unix systems. For other models or automatic downloads, use
-[`lattice-embed`](https://crates.io/crates/lattice-embed).
-
-What the crate promises and why is in
+What the encoders promise and why is in
 [EMB0001](https://github.com/ohdearquant/lattice/blob/main/docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md).
 
 ## Crate reference
@@ -92,11 +31,12 @@ The sections below are generated by `scripts/crate-readme.py` from the source tr
 
 ### Facts
 
-- Version: `0.24.0`
+- Version: `0.25.0`
 - Minimum supported Rust version: `1.93`
 - Edition: `2024`
 - License: `MIT OR Apache-2.0`
-- Not published to crates.io (`publish = false`)
+- crates.io: <https://crates.io/crates/lattice-encoder>
+- API documentation: <https://docs.rs/lattice-encoder>
 
 <!-- generated:facts:end -->
 
@@ -106,15 +46,12 @@ The sections below are generated by `scripts/crate-readme.py` from the source tr
 
 The tracked files under `src/`; each Rust file shows the first sentence of its `//!` module documentation.
 
-- `file.rs`: The model file.
-- `forward.rs`: The layers of the encoder, for one text.
-- `kernels.rs`: The arithmetic of the encoder.
-- `lanes.rs`: Four `f32` lanes, and all unsafe code of this crate.
-- `lib.rs`: The multilingual-e5-small sentence encoder on the CPU, with the standard library alone.
+- `file.rs`: Reading a model file.
+- `kernels.rs`: The arithmetic that encoders share.
+- `lanes.rs`: Four `f32` lanes, with NEON, AVX2 and the matrix unit of Apple processors.
+- `lib.rs`: What the sentence encoders without outside packages share.
 - `strict.rs`: A blocking encoder for callers that compare vectors across requests.
 - `tests.rs`
-- `tokenizer.rs`: SentencePiece for multilingual-e5-small.
-- `write.rs`: Writing a model file.
 
 Targets declared by the manifest, including the ones Cargo discovers by directory:
 
@@ -130,14 +67,14 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 9     | 3973 | 404     | 236   | 38    | 34          | 33       |
-| total  | 9     | 3973 | 404     | 236   | 38    | 34          | 33       |
+| `src/` | 6     | 2833 | 292     | 158   | 18    | 59          | 37       |
+| total  | 6     | 2833 | 292     | 158   | 18    | 59          | 37       |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size  |
 | --------- | ----- | ----- |
-| `.toml`   | 1     | 590 B |
+| `.toml`   | 1     | 469 B |
 
 <!-- generated:stats:end -->
 
@@ -153,9 +90,7 @@ No Markdown files besides this README.
 
 ### Features
 
-Default set: empty. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
-
-- `write`: The function that writes a model file. Enables nothing.
+The manifest declares no features.
 
 <!-- generated:features:end -->
 
@@ -164,8 +99,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ### Workspace dependencies
 
 - Depends on: no other crate in this workspace
-- Used by: no other crate in this workspace
-- Used in tests by: `lattice-model-bert`
+- Used by: `lattice-encoder-e5-small`, `lattice-encoder-embeddinggemma2`
 
 <!-- generated:dependencies:end -->
 
@@ -177,6 +111,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-encoder` or `cra
 
 - [EMB0001: A sentence encoder with no outside packages](../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
 - [EMB0005: Speed of encoding on the processor](../../docs/decisions/EMB-embedding/0005-speed-on-the-processor/ADR.md)
+- [EMB0009: EmbeddingGemma 2 with no outside packages](../../docs/decisions/EMB-embedding/0009-embeddinggemma-2-without-packages/ADR.md)
 - [KRN0001: Which kernel runs on which processor](../../docs/decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)
 - [KRN0004: Accuracy and bad numbers in the kernels](../../docs/decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md)
 

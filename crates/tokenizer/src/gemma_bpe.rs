@@ -36,9 +36,10 @@
 
 use crate::bpe::{merge, parse_merges_json};
 use crate::common::{
-    JsonValue, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab, json_path,
-    known_special_id, pad_ids, parse_added_tokens, parse_json, parse_rendered_added_tokens,
+    BpeJson, JsonValue, TokenizedInput, Tokenizer, json_object_to_vocab, json_path, pad_ids,
+    parse_added_tokens, parse_bpe_json, parse_json, parse_rendered_added_tokens,
 };
+use crate::piece_table::PieceTable;
 use lattice_inference_core::InferenceError;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -60,8 +61,7 @@ pub struct GemmaBpeTokenizer {
 
 #[derive(Debug, Clone)]
 struct GemmaBpeInner {
-    vocab: HashMap<String, u32>,
-    id_to_token: Vec<String>,
+    vocab: PieceTable,
     vocab_size: usize,
     merges: merge::Ranks,
     special_tokens: HashMap<String, u32>,
@@ -172,9 +172,12 @@ impl GemmaBpeTokenizer {
     /// constructor makes an explicit structural claim about its input,
     /// rather than best-effort adapting.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        validate_gemma_bpe_shape(&root)?;
-        Self::build_from_validated(&root, DEFAULT_MAX_SEQ_LEN)
+        Self::from_gemma_json(parse_bpe_json(text)?)
+    }
+
+    fn from_gemma_json(json: BpeJson) -> Result<Self, InferenceError> {
+        validate_gemma_bpe_shape(&json.root)?;
+        Self::build_from_validated(json, DEFAULT_MAX_SEQ_LEN)
     }
 
     /// **Unstable**: load an ERNIE-family SentencePiece-BPE
@@ -188,10 +191,10 @@ impl GemmaBpeTokenizer {
         let text = fs::read_to_string(path).map_err(|e| {
             InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
         })?;
-        let root = parse_json(&text)?;
-        validate_ernie_bpe_shape(&root)?;
-        let max_seq_len = ernie_max_seq_len(&root, path)?;
-        Self::build_from_validated(&root, max_seq_len)
+        let json = parse_bpe_json(&text)?;
+        validate_ernie_bpe_shape(&json.root)?;
+        let max_seq_len = ernie_max_seq_len(&json.root, path)?;
+        Self::build_from_validated(json, max_seq_len)
     }
 
     /// **Unstable**: load an ERNIE-family SentencePiece-BPE `tokenizer.json`
@@ -226,26 +229,36 @@ impl GemmaBpeTokenizer {
                 "ERNIE tokenizer max_seq_len must be greater than zero".into(),
             ));
         }
-        let root = parse_json(text)?;
-        validate_ernie_bpe_shape(&root)?;
-        Self::build_from_validated(&root, max_seq_len)
+        let json = parse_bpe_json(text)?;
+        validate_ernie_bpe_shape(&json.root)?;
+        Self::build_from_validated(json, max_seq_len)
     }
 
     /// Shared constructor body for the validated Gemma/ERNIE shapes: both
     /// validators guarantee the identical effective pipeline this engine
     /// implements (metaspace replace -> BPE merges with byte fallback ->
     /// run-based fallback decode), so everything past validation is common.
-    fn build_from_validated(root: &JsonValue, max_seq_len: usize) -> Result<Self, InferenceError> {
-        let vocab =
-            json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
-                InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
-            })?)?;
-        let id_to_token = invert_vocab(&vocab)?;
+    fn build_from_validated(json: BpeJson, max_seq_len: usize) -> Result<Self, InferenceError> {
+        let root = &json.root;
+        let vocab = match json.vocab {
+            Some(vocab) => vocab,
+            None => {
+                let tree = json_path(root, &["model", "vocab"]).ok_or_else(|| {
+                    InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
+                })?;
+                PieceTable::from_vocab(&json_object_to_vocab(tree)?)?
+            }
+        };
 
-        let merges_value = json_path(root, &["model", "merges"]).ok_or_else(|| {
-            InferenceError::Tokenizer("tokenizer.json missing model.merges".into())
-        })?;
-        let merge_ranks = merge::build_ranks(parse_merges_json(merges_value)?);
+        let merge_ranks = match json.merges {
+            Some(ranks) => ranks,
+            None => {
+                let tree = json_path(root, &["model", "merges"]).ok_or_else(|| {
+                    InferenceError::Tokenizer("tokenizer.json missing model.merges".into())
+                })?;
+                merge::build_ranks(&parse_merges_json(tree)?)?
+            }
+        };
 
         let mut added = parse_added_tokens(root);
         added.retain(|name, _| !name.is_empty());
@@ -257,7 +270,7 @@ impl GemmaBpeTokenizer {
             .ok_or_else(|| {
                 InferenceError::Tokenizer("Gemma BPE vocabulary span overflow".into())
             })?;
-        let mut vocab_size = id_to_token.len();
+        let mut vocab_size = vocab.slots();
         for &id in &added_ids {
             let id = usize::try_from(id).map_err(|_| {
                 InferenceError::Tokenizer("Gemma BPE added token ID exceeds usize".into())
@@ -282,14 +295,14 @@ impl GemmaBpeTokenizer {
 
         let mut special_tokens = added;
         for name in ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>"] {
-            if let Some(&id) = vocab.get(name) {
+            if let Some(id) = vocab.id(name) {
                 special_tokens.entry(name.to_string()).or_insert(id);
             }
         }
         let special_token_trie = SpecialTokenTrie::from_tokens(&special_tokens);
 
-        let pad_id = known_special_id(&vocab, &["<pad>"]).unwrap_or(0);
-        let unk_id = known_special_id(&vocab, &["<unk>"]);
+        let pad_id = vocab.id("<pad>").unwrap_or(0);
+        let unk_id = vocab.id("<unk>");
         if json_path(root, &["model", "unk_token"]).and_then(JsonValue::as_str) == Some("<unk>")
             && unk_id.is_none()
         {
@@ -302,7 +315,6 @@ impl GemmaBpeTokenizer {
         Ok(Self {
             inner: Arc::new(GemmaBpeInner {
                 vocab,
-                id_to_token,
                 vocab_size,
                 merges: merge_ranks,
                 special_tokens,
@@ -317,12 +329,9 @@ impl GemmaBpeTokenizer {
     }
 
     /// **Unstable**: override the configured maximum sequence length.
-    pub fn with_max_seq_len(self, max_seq_len: usize) -> Self {
-        let mut inner = (*self.inner).clone();
-        inner.max_seq_len = max_seq_len;
-        Self {
-            inner: Arc::new(inner),
-        }
+    pub fn with_max_seq_len(mut self, max_seq_len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self
     }
 
     /// **Unstable**: returns the vocabulary spelling for `id`; added tokens
@@ -332,7 +341,7 @@ impl GemmaBpeTokenizer {
             .special_tokens
             .iter()
             .find_map(|(token, &token_id)| (token_id == id).then_some(token.as_str()))
-            .or_else(|| self.inner.id_to_token.get(id as usize).map(String::as_str))
+            .or_else(|| self.inner.vocab.piece(id))
     }
 
     /// Returns the tokenized IDs and the pre-truncation token count.
@@ -393,7 +402,7 @@ impl GemmaBpeTokenizer {
         for ch in text.chars() {
             let mapped = if ch == ' ' { METASPACE } else { ch };
             let single = mapped.to_string();
-            if self.inner.vocab.contains_key(single.as_str()) {
+            if self.inner.vocab.id(&single).is_some() {
                 if pending_unknown {
                     symbols.push("<unk>".to_string());
                     pending_unknown = false;
@@ -406,7 +415,7 @@ impl GemmaBpeTokenizer {
             let mut complete = true;
             for (index, &byte) in mapped.encode_utf8(&mut buf).as_bytes().iter().enumerate() {
                 let token = byte_fallback_token(byte);
-                if !self.inner.vocab.contains_key(token.as_str()) {
+                if self.inner.vocab.id(&token).is_none() {
                     complete = false;
                     break;
                 }
@@ -424,7 +433,7 @@ impl GemmaBpeTokenizer {
 
         // A byte fallback such as <0xA9> is one symbol even though it spans several characters.
         for token in merge::apply(&self.inner.merges, symbols) {
-            if let Some(&id) = self.inner.vocab.get(token.as_str()) {
+            if let Some(id) = self.inner.vocab.id(&token) {
                 out.push(id);
             } else if let Some(unk_id) = self.inner.unk_id {
                 out.push(unk_id);
@@ -448,7 +457,7 @@ impl GemmaBpeTokenizer {
             out.push_str(content);
             return;
         }
-        let Some(tok) = self.inner.id_to_token.get(id as usize) else {
+        let Some(tok) = self.inner.vocab.piece(id) else {
             return;
         };
         if tok.is_empty() {
@@ -995,7 +1004,7 @@ pub fn total_audio_marker_expansion_tokens(durations_ms: &[u32]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{GemmaBpeTokenizer, SpecialTokenTrie};
+    use super::{BpeJson, GemmaBpeTokenizer, SpecialTokenTrie, parse_bpe_json, parse_json};
     use crate::common::Tokenizer;
     use lattice_inference_core::InferenceError;
 
@@ -1055,6 +1064,83 @@ mod tests {
             assert_eq!(candidate.token_str(2), Some("<extra>"));
             assert_eq!(candidate.decode(&[2]), Some("<extra>".into()));
             assert_eq!(candidate.embedding_settings(), settings);
+        }
+    }
+
+    /// The tables read past the tree give what the tree gives, and the same refusals.
+    #[test]
+    fn tables_read_while_parsing_equal_the_ones_built_from_the_tree() {
+        let file = |model: &str| {
+            unknown_spelling_fixture("", "").replace(r#""vocab":{},"merges":[]"#, model)
+        };
+        let vocab = r#""vocab":{"<pad>":0,"b":1,"a":2,"\u2581":3,"\u2581ab":4,"ab":5,"<unk>":7}"#;
+        let lifted = [
+            format!(r#"{vocab},"merges":["a b",["\u2581","ab"],"a b"]"#),
+            format!(r#""merges": [ ["a" , "b"] , ] , {vocab}"#),
+            format!(r#""vocab":{{"a":0}},"merges":["b a"],{vocab},"merges":["a b"]"#),
+        ];
+        let from_tree = [
+            // Ids that do not rise.
+            r#""vocab":{"b":1,"a":0,"ab":2},"merges":["a b"]"#.to_owned(),
+            // A repeated piece keeps its last id.
+            r#""vocab":{"a":0,"b":1,"a":2},"merges":["a b"]"#.to_owned(),
+            r#""vocab":{"a":0,"b":0},"merges":["a b"]"#.to_owned(),
+            r#""vocab":{"a":0,"b":1.5},"merges":["a b"]"#.to_owned(),
+            r#""vocab":{"a":4294967296},"merges":["a b"]"#.to_owned(),
+            r#""vocab":{"a":400},"merges":["a b"]"#.to_owned(),
+            r#""vocab":[],"merges":["a b"]"#.to_owned(),
+            r#""vocab":{},"merges":["a b"]"#.to_owned(),
+            format!(r#"{vocab},"merges":["a"]"#),
+            format!(r#"{vocab},"merges":[["a","b","c"]]"#),
+            format!(r#"{vocab},"merges":[["a",1]]"#),
+            format!(r#"{vocab},"merges":{{}}"#),
+            vocab.to_owned(),
+            r#""merges":[]"#.to_owned(),
+            format!(r#"{vocab},"merges":["a b" "b a"]"#),
+            r#""vocab":{"a":0 "b":1},"merges":[]"#.to_owned(),
+            r#""vocab":{"a\x":0},"merges":[]"#.to_owned(),
+        ];
+        // Which of two pieces with one id is named depends on a map's order, so names are left out.
+        let message = |error: InferenceError| {
+            let text = error.to_string();
+            text.split(" for ").next().map(str::to_owned)
+        };
+        let describe = |tokenizer: Result<GemmaBpeTokenizer, InferenceError>| {
+            tokenizer.map_err(message).map(|t| {
+                let pieces: Vec<_> = (0..9)
+                    .map(|id| t.token_str(id).map(str::to_owned))
+                    .collect();
+                let ids =
+                    [" ab", "abab", "ba c"].map(|text| t.encode_text_without_added_tokens(text));
+                (t.vocab_size(), pieces, ids)
+            })
+        };
+        for (models, is_lifted) in [(&lifted[..], true), (&from_tree[..], false)] {
+            for model in models {
+                let text = file(model);
+                let read = parse_bpe_json(&text);
+                if let Ok(json) = &read {
+                    assert_eq!(
+                        json.vocab.is_some() && json.merges.is_some(),
+                        is_lifted,
+                        "{model}"
+                    );
+                }
+                let tree = parse_json(&text).map(|root| BpeJson {
+                    root,
+                    vocab: None,
+                    merges: None,
+                });
+                assert_eq!(
+                    describe(read.and_then(GemmaBpeTokenizer::from_gemma_json)),
+                    describe(tree.and_then(GemmaBpeTokenizer::from_gemma_json)),
+                    "{model}"
+                );
+            }
+            if is_lifted {
+                let t = GemmaBpeTokenizer::from_tokenizer_json_str(&file(&models[0])).unwrap();
+                assert_eq!(t.encode_text_without_added_tokens(" abab"), [4, 5]);
+            }
         }
     }
 

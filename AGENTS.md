@@ -370,20 +370,29 @@ No internal dependencies. AVX-512, AVX2+FMA, NEON and WASM SIMD128 kernels with 
 | `binary.rs`      | Binary vectors, Hamming distance     | `BinaryVector`                                              |
 | `tier.rs`        | Tiered storage and prepared queries  | `QuantizationTier`, `QuantizedData`, `PreparedQuery`        |
 
-### lattice-encoder — Sentence encoder without outside packages
+### lattice-encoder — Shared part of the sentence encoders without outside packages
 
-No dependencies at all, internal or external. Runs multilingual-e5-small on the CPU from one converted model file. What it promises is in `docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md`.
+No dependencies at all, internal or external. It names no model. A part goes here when a second model uses it. What the encoders promise is in `docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md`.
 
-| Module         | Purpose                                                 | Key Exports                                  |
-| -------------- | ------------------------------------------------------- | -------------------------------------------- |
-| `lib.rs`       | Public interface                                        | `Encoder`, `Role`, `Error`                   |
-| `file.rs`      | Reading the model file and its word rows                | `Encoder::open`                              |
-| `tokenizer.rs` | Unigram word pieces from the file's tables              | internal                                     |
-| `forward.rs`   | The layers, for one text                                | internal                                     |
-| `kernels.rs`   | Matrix product, softmax, GELU, norm, pool               | internal                                     |
-| `lanes.rs`     | Four `f32` lanes, all unsafe code                       | internal                                     |
-| `strict.rs`    | The entry for stored vectors: a pinned file, no cutting | `StrictEncoder`, `Pin`, `Identity`, `Sha256` |
-| `write.rs`     | Writing a model file (the feature `write`)              | `write::write`, `Parts`                      |
+| Module       | Purpose                                                 | Key Exports                                  |
+| ------------ | ------------------------------------------------------- | -------------------------------------------- |
+| `lib.rs`     | What a caller of every encoder uses                     | `Role`, `Error`                              |
+| `file.rs`    | Reading the tables of a file and its word rows          | for model crates                             |
+| `kernels.rs` | Matrix product, softmax, GELU                           | for model crates                             |
+| `lanes.rs`   | Four `f32` lanes, all unsafe code                       | for model crates                             |
+| `strict.rs`  | The entry for stored vectors: a pinned file, no cutting | `StrictEncoder`, `Pin`, `Identity`, `Sha256` |
+
+### lattice-encoder-e5-small — multilingual-e5-small without outside packages
+
+In `crates/models/bert/encoder`. Its only dependency is `lattice-encoder`, and it has no unsafe code. Runs the model on the CPU from one converted model file.
+
+| Module         | Purpose                                    | Key Exports                |
+| -------------- | ------------------------------------------ | -------------------------- |
+| `lib.rs`       | Public interface                           | `Encoder`, `StrictEncoder` |
+| `file.rs`      | The model file                             | `Encoder::open`            |
+| `tokenizer.rs` | Unigram word pieces from the file's tables | internal                   |
+| `forward.rs`   | The layers, for one text                   | internal                   |
+| `write.rs`     | Writing a model file (the feature `write`) | `write::write`, `Parts`    |
 
 ### lattice-transport — Optimal transport
 
@@ -407,8 +416,8 @@ No dependencies at all, internal or external. Runs multilingual-e5-small on the 
   (`OnceLock<SimdConfig>`), branch on capability flags. Always provide scalar
   fallback.
 - **Safetensors as the weight format**: Memory-mapped loading via `memmap2`. No
-  custom binary formats, except the converted model file of `lattice-encoder`,
-  which has no JSON parser.
+  custom binary formats, except the converted model files of the encoders
+  without outside packages, which have no JSON parser.
 - **Traits for extension points**: `EmbeddingService`, `LoraHook`, `Tokenizer`
   are trait objects. Implementations are concrete types behind the trait.
 

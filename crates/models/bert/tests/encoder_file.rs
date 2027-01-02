@@ -2,7 +2,7 @@
 mod convert;
 
 use lattice_compute::pool::BertPooling;
-use lattice_encoder::{Encoder, Role};
+use lattice_encoder_e5_small::{Encoder, Role};
 use lattice_model_bert::BertModel;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -258,7 +258,7 @@ fn synthetic_encoder_matches_bert() {
 fn strict_encoder_names_the_file_and_accepts_512_tokens() {
     struct FileHash(Sha256);
 
-    impl lattice_encoder::Sha256 for FileHash {
+    impl lattice_encoder_e5_small::Sha256 for FileHash {
         fn update(&mut self, bytes: &[u8]) {
             self.0.update(bytes);
         }
@@ -273,7 +273,7 @@ fn strict_encoder_names_the_file_and_accepts_512_tokens() {
     convert::convert(dir.path(), &path, "fixture").unwrap();
     let bytes = fs::read(&path).unwrap();
     let digest = |name: &str| Sha256::digest(fs::read(dir.path().join(name)).unwrap()).into();
-    let pin = lattice_encoder::Pin {
+    let pin = lattice_encoder_e5_small::Pin {
         bytes: bytes.len() as u64,
         sha256: Sha256::digest(&bytes).into(),
         weights: digest("model.safetensors"),
@@ -283,10 +283,10 @@ fn strict_encoder_names_the_file_and_accepts_512_tokens() {
         query_prefix: "query: ",
         passage_prefix: "passage: ",
     };
-    let encoder = lattice_encoder::StrictEncoder::open(
+    let encoder = lattice_encoder_e5_small::StrictEncoder::open(
         File::open(&path).unwrap(),
         pin,
-        lattice_encoder::WordStorage::PrivateFile,
+        lattice_encoder_e5_small::WordStorage::PrivateFile,
         FileHash(Sha256::new()),
     )
     .unwrap();
@@ -310,7 +310,7 @@ fn strict_encoder_names_the_file_and_accepts_512_tokens() {
     assert_eq!(batch.rows[0].tokens, 512);
     assert!(matches!(
         encoder.means(role, &["hello", &(text + " hello")], || false),
-        Err(lattice_encoder::RequestError::TooLong {
+        Err(lattice_encoder_e5_small::RequestError::TooLong {
             index: 1,
             actual: 513,
             limit: 512
@@ -380,7 +380,7 @@ fn real_encoder_matches_published() {
         sha(&dir.join("tokenizer.json")),
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
     );
-    // EMB0001 D2 compares the published GELU. The older BERT uses the tanh approximation.
+    // EMB0001 D2: both crates have to give the published vectors.
     let mut rows = published_rows(
         "../../embed/tests/fixtures/embed_parity_v1/multilingual_e5_small.json",
         "6a039c1fcd14f6621dd45f85ed13934b1ffd9c9e7a1e3df06108f6f42f9f8c97",
@@ -393,6 +393,18 @@ fn real_encoder_matches_published() {
         "a146ee26ebf04758f196ca43d6570318a8e61ff84dd85902fc34fca20057b24f",
         "query: ",
     ));
+    let mut bert = BertModel::from_directory(dir).unwrap();
+    bert.set_pooling(BertPooling::Mean);
+    for row in &rows {
+        let prompt = format!("{}{}", row.prompt_prefix, row.input);
+        let got = bert.encode(&prompt).unwrap();
+        assert_eq!(got.len(), row.embedding.len());
+        for (x, y) in got.iter().zip(&row.embedding) {
+            assert!((x - y).abs() <= 1e-6, "BERT_VECTOR {prompt:?}: {x} vs {y}");
+        }
+    }
+    drop(bert);
+
     let (bytes, sha256) = compare(dir, "614241f6", 384, rows);
     assert_eq!(bytes, 246_827_263);
     assert_eq!(

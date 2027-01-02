@@ -108,8 +108,8 @@ The crate has two different caches that should not be conflated:
    layer that preserves an application's request order across a mix of hits and misses.
 2. **The Qwen model cache** belongs to `QwenModel`, not to `EmbeddingCache`. When a Qwen model
    loads, the native service attempts to load a persistent cache whose file name includes the
-   model identifier and current vector dimension. `save_cache` persists that cache only for a
-   loaded Qwen model. A failed integrity check is logged and ignored so future inference can
+   model identifier, the current vector dimension and the full identity of the files and settings.
+   `save_cache` persists that cache only for a loaded Qwen model. A failed integrity check is logged and ignored so future inference can
    regenerate entries; it is not treated as a successful cache hit.
 
 The distinction matters during MRL use and model migration. The LRU key includes the active

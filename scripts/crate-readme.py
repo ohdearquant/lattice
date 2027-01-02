@@ -287,7 +287,7 @@ def load_crates(root: Path, metadata: dict) -> list[Crate]:
         if package["id"] not in members:
             continue
         directory = rel(root, str(Path(package["manifest_path"]).parent))
-        if not re.fullmatch(r"crates/(?:models/)?[^/]+", directory):
+        if not re.fullmatch(r"crates/(?:models/(?:[^/]+/)?)?[^/]+", directory):
             continue
         crates.append(Crate(name=package["name"], directory=directory, package=package))
     if not crates:
@@ -298,7 +298,8 @@ def load_crates(root: Path, metadata: dict) -> list[Crate]:
         if not path:
             continue
         parts = path.split("/")
-        crate = by_dir.get("/".join(parts[:3])) or by_dir.get("/".join(parts[:2]))
+        # The innermost crate: crates/models/bert/encoder has a manifest of its own.
+        crate = next((by_dir[d] for n in (4, 3, 2) if (d := "/".join(parts[:n])) in by_dir), None)
         if crate is not None:
             crate.files.append(path)
     for crate in crates:

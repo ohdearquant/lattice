@@ -4,7 +4,7 @@
 //! rustfmt splits `var_os(..).is_some()` chains across lines and a comment that names a
 //! variable must not satisfy either check:
 //!
-//! (a) No non-test source under `crates/*/src/` or `crates/models/*/src/` reads a
+//! (a) No non-test source of a crate under `crates/` or `crates/models/` reads a
 //!     `LATTICE_*` variable by presence (`NAME=0` would then enable the feature) unless the
 //!     name is on `PRESENCE_ALLOWLIST` with a reason. Switches go through
 //!     `crate::env_switch_enabled`.
@@ -542,10 +542,20 @@ fn closures(
 }
 
 fn scan_population_under(crates_dir: &Path) -> Population {
-    let mut crate_dirs: Vec<_> = [crates_dir.to_owned(), crates_dir.join("models")]
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read crate directories")
+            .map(|entry| entry.expect("crate directory entry").path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+    let models = folders(&crates_dir.join("models"));
+    // A model can have a second crate inside its folder, such as crates/models/bert/encoder.
+    let inner = models.iter().flat_map(|dir| folders(dir));
+    let mut crate_dirs: Vec<_> = folders(crates_dir)
         .into_iter()
-        .flat_map(|dir| std::fs::read_dir(dir).expect("read crate directories"))
-        .map(|entry| entry.expect("crate directory entry").path())
+        .chain(inner)
+        .chain(models.iter().cloned())
         .filter(|path| path.join("src").is_dir())
         .collect();
     crate_dirs.sort();

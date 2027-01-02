@@ -1,5 +1,7 @@
 //! SentencePiece for multilingual-e5-small.
 
+use lattice_encoder::Pieces;
+
 /// The most bytes that the normalization puts in for one part of a text.
 const MOST_PUT_IN: usize = 1024;
 
@@ -91,18 +93,11 @@ impl Cluster {
     }
 }
 
-pub(crate) struct Pieces {
-    pub(crate) ids: Vec<u32>,
-    pub(crate) count: usize,
-}
-
-impl Pieces {
-    fn push(&mut self, id: u32) {
-        // Exact counts can exceed the window. Their excess IDs will never be read.
-        self.count += 1;
-        if self.count <= crate::file::POSITIONS {
-            self.ids.push(id);
-        }
+fn push(pieces: &mut Pieces, id: u32) {
+    // Exact counts can exceed the window. Their excess IDs will never be read.
+    pieces.count += 1;
+    if pieces.count <= crate::file::POSITIONS {
+        pieces.ids.push(id);
     }
 }
 
@@ -352,17 +347,17 @@ impl Tokenizer<'_> {
             let id = self.piece(&bytes[start..end]);
             if id != self.unk {
                 if last_known != start {
-                    ids.push(self.piece(&bytes[last_known..start]));
+                    push(ids, self.piece(&bytes[last_known..start]));
                 }
                 if ids.count <= most {
-                    ids.push(id);
+                    push(ids, id);
                 }
                 last_known = end;
             }
             start = end;
         }
         if last_known < start && ids.count <= most {
-            ids.push(self.piece(&bytes[last_known..start]));
+            push(ids, self.piece(&bytes[last_known..start]));
         }
         Ok(())
     }
@@ -392,11 +387,11 @@ impl Tokenizer<'_> {
                 break;
             };
             if ids.count <= most {
-                ids.push(id);
+                push(&mut ids, id);
             }
             text = &text[i + n..];
         }
-        ids.push(self.eos);
+        push(&mut ids, self.eos);
         Ok(ids)
     }
 }

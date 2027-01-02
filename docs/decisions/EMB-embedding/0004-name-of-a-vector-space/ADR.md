@@ -95,8 +95,9 @@ name for that class of models. Four BERT models were measured on arm64 and x86-6
 it ([appendix 07](appendix/07-one-name-on-two-processors.md)). The other models are open.
 
 A change of the code can move vectors although nothing in the table changes. For that each family has an output
-revision, for example `bert-native-output-v2`. A change that moves vectors raises it. No test can find a forgotten one,
-so the description of such a change says which revision it raises or why it raises none.
+revision, for example `bert-native-output-v3`. A change that moves vectors raises it. No test can find a forgotten one,
+so the description of such a change says which revision it raises or why it raises none. The BERT models went from `v2`
+to `v3` when they got the exact form of GELU.
 
 Violated when: a change moves the vectors of a model and its name stays, a setting that was asked for and ignored changes
 the name, or a model reaches the limit on one kind of processor and the processor stays out of its name.
@@ -213,8 +214,6 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
 
 - D2: the cost of a load is not measured for a larger file, for weights in several files, or for the other families.
   Issue 3460.
-- D4: BERT models will move to the exact GELU function. That raises the revision of the BERT family, and every stored
-  vector of such a model has to be computed again. Issue 4114.
 - D4: the distance between processors is not measured for Qwen3-Embedding and EmbeddingGemma 2, and not between the
   processor and the graphics processor. Issue 4124.
 - D5: `EncoderIdentity` in `lattice-arch` describes the same settings for a model in memory. It is no name for storing.

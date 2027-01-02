@@ -1,8 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// EmbeddingGemma 2 text-encoder kernels, f32 throughout. The shared matmul, RMSNorm, copy, add
-// and stride-half RoPE kernels come from the other shader files; this file adds what they lack.
+// Kernels of the EmbeddingGemma 2 vision tower, f32 throughout. The shared matmul, RMSNorm, copy
+// and add kernels come from the other shader files; this file adds what they lack.
 
 // ===== GELU (tanh form) times a second operand =====
 // gate = gelu_tanh(gate) * other. The exact tanh is used on purpose: the rational
@@ -47,17 +47,6 @@ kernel void eg2_rms_norm_noweight(
     for (uint i = lid; i < row_len; i += tgs) {
         x[base + i] = x[base + i] * inv;
     }
-}
-
-// ===== x *= s =====
-kernel void eg2_scale(
-    device float* x          [[buffer(0)]],
-    constant float& s        [[buffer(1)]],
-    constant uint& count     [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
-{
-    if (gid >= count) return;
-    x[gid] = x[gid] * s;
 }
 
 // Parameters of eg2_attention_hd<N> (see embeddinggemma2_attention.metal).

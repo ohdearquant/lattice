@@ -349,10 +349,10 @@ impl EmbeddingModel {
             | EmbeddingModel::Qwen3Embedding0_6B
             | EmbeddingModel::Qwen3Embedding4B => "v3",
             EmbeddingModel::AllMiniLmL6V2 | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => {
-                "v2"
+                "v2.1"
             }
             EmbeddingModel::EmbeddingGemma2 => "v1",
-            _ => "v1.5",
+            _ => "v1.6",
         }
     }
 }

@@ -15,7 +15,7 @@ use lattice_weights::consumed::{
 use std::path::Path;
 
 /// Revision of BERT native output semantics not already distinguished by inputs.
-const OUTPUT_REVISION: &str = "bert-native-output-v2";
+const OUTPUT_REVISION: &str = "bert-native-output-v3";
 
 const fn identity_mode(mode: WeightDigestMode) -> IdentityMode {
     match mode {

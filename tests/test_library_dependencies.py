@@ -24,7 +24,8 @@ class LibraryDependencies(unittest.TestCase):
         cls.members = metadata["workspace_members"]
 
     def test_standalone_libraries(self):
-        for name in ("lattice-encoder", "lattice-simd"):
+        encoders = ("lattice-encoder-e5-small", "lattice-encoder-embeddinggemma2")
+        for name in ("lattice-encoder", *encoders, "lattice-simd"):
             with self.subTest(package=name):
                 self.assertIn(name, self.packages)
                 package = self.packages[name]
@@ -33,6 +34,8 @@ class LibraryDependencies(unittest.TestCase):
                     self.assertNotIn("custom-build", target["kind"], target["src_path"])
                 for dep in package["dependencies"]:
                     if name == "lattice-simd" and dep["kind"] == "dev":
+                        continue
+                    if name in encoders and dep["name"] == "lattice-encoder":
                         continue
                     self.fail(
                         f"{name} declares {dep['name']} ({dep['kind'] or 'normal'}, "

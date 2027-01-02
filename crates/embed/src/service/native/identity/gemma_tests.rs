@@ -1,9 +1,12 @@
 use super::*;
 use crate::model::ModelConfig;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-#[path = "gemma_fixture.rs"]
-mod fixture;
+use lattice_model_embeddinggemma2::test_support as fixture;
+
+/// Every load holds the text layers in their published size, so one test loads at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn service(dir: &Path, width: Option<usize>, mode: IdentityMode) -> NativeEmbeddingService {
     let config = ModelConfig::try_new(EmbeddingModel::EmbeddingGemma2, width).unwrap();
@@ -28,10 +31,11 @@ async fn embed(service: &NativeEmbeddingService, role: EmbeddingRole) -> Identif
 
 #[tokio::test]
 async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let fresh = || service(dir.path(), Some(32), IdentityMode::Full);
     let ordinary = embed(&fresh(), EmbeddingRole::Generic).await;
     let ordered = fresh().load_with_ordered_l2().await.unwrap();
@@ -43,19 +47,21 @@ async fn ordered_l2_changes_the_loaded_gemma_identity_at_the_same_width() {
     assert!(matches!(changed.identity, EmbeddingSpaceIdentity::Known(_)));
     assert!(!ordinary.identity.known_match(&changed.identity));
     assert_eq!(changed.embeddings[0].len(), 32);
-    let LoadedModel::EmbeddingGemma2 { model, .. } = ordered.ensure_model().await.unwrap() else {
+    let LoadedModel::EmbeddingGemma2 { embedder, .. } = ordered.ensure_model().await.unwrap()
+    else {
         panic!("Gemma load arm required")
     };
     assert_eq!(
-        model.normalization().policy_name(true),
+        embedder.model().normalization().policy_name(true),
         "l2-ordered-f64-v1-after-prefix-dimension"
     );
 }
 
 #[tokio::test]
 async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
     let (generic, concurrent) = tokio::join!(
         embed(&model, EmbeddingRole::Generic),
@@ -71,10 +77,10 @@ async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
     assert!(generic.identity.known_match(&query.identity));
     assert!(generic.identity.known_match(&passage.identity));
     assert_eq!(generic.embeddings.len(), 1);
-    assert_eq!(generic.embeddings[0].len(), 64);
+    assert_eq!(generic.embeddings[0].len(), 768);
     assert!(generic.embeddings[0].iter().all(|v| v.is_finite()));
     let explicit = embed(
-        &service(dir.path(), Some(64), IdentityMode::Full),
+        &service(dir.path(), Some(768), IdentityMode::Full),
         EmbeddingRole::Generic,
     )
     .await;
@@ -101,13 +107,14 @@ async fn gemma_identified_vectors_bind_full_load_and_effective_width() {
 
 #[tokio::test]
 async fn gemma_full_identity_changes_for_each_consumed_input() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let baseline_dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(baseline_dir.path());
+    fixture::write_checkpoint(baseline_dir.path()).unwrap();
     let baseline_service = service(baseline_dir.path(), None, IdentityMode::Full);
     let baseline = embed(&baseline_service, EmbeddingRole::Generic).await;
     for kind in ["config", "tokenizer", "weights"] {
         let dir = tempfile::tempdir().unwrap();
-        let mut weights = fixture::write_checkpoint(dir.path());
+        fixture::write_checkpoint(dir.path()).unwrap();
         match kind {
             "config" | "tokenizer" => {
                 let name = if kind == "config" {
@@ -121,9 +128,19 @@ async fn gemma_full_identity_changes_for_each_consumed_input() {
                 std::fs::write(path, bytes).unwrap();
             }
             "weights" => {
-                let header_len = u64::from_le_bytes(weights[..8].try_into().unwrap()) as usize;
-                weights[8 + header_len] ^= 1;
-                std::fs::write(dir.path().join("model.safetensors"), weights).unwrap();
+                let mut file = std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(dir.path().join("model.safetensors"))
+                    .unwrap();
+                let mut header_len = [0; 8];
+                file.read_exact(&mut header_len).unwrap();
+                file.seek_relative(u64::from_le_bytes(header_len) as i64)
+                    .unwrap();
+                let mut byte = [0];
+                file.read_exact(&mut byte).unwrap();
+                file.seek_relative(-1).unwrap();
+                file.write_all(&[byte[0] ^ 1]).unwrap();
             }
             _ => unreachable!(),
         }
@@ -132,7 +149,7 @@ async fn gemma_full_identity_changes_for_each_consumed_input() {
             EmbeddingRole::Generic,
         )
         .await;
-        assert_eq!(changed.embeddings[0].len(), 64, "{kind}");
+        assert_eq!(changed.embeddings[0].len(), 768, "{kind}");
         assert!(!baseline.identity.known_match(&changed.identity), "{kind}");
     }
     let again = embed(&baseline_service, EmbeddingRole::Generic).await;
@@ -142,8 +159,9 @@ async fn gemma_full_identity_changes_for_each_consumed_input() {
 
 #[tokio::test]
 async fn gemma_failed_load_returns_no_identified_batch() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), b"invalid").unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
     let result = model
@@ -156,7 +174,18 @@ async fn gemma_failed_load_returns_no_identified_batch() {
     assert!(result.is_err());
 }
 
-fn expected_full_digest(dir: &Path, program: &str) -> [u8; 32] {
+/// Size of `model.safetensors` and the digest over its header and its whole content.
+fn weight_recipe(dir: &Path) -> (usize, [u8; 32]) {
+    use sha2::{Digest, Sha256};
+    let weights = std::fs::read(dir.join("model.safetensors")).unwrap();
+    let header_len = u64::from_le_bytes(weights[..8].try_into().unwrap());
+    let mut recipe = header_len.to_le_bytes().to_vec();
+    recipe.extend_from_slice(&weights[8..8 + header_len as usize]);
+    recipe.extend_from_slice(&Sha256::digest(&weights));
+    (weights.len(), Sha256::digest(&recipe).into())
+}
+
+fn expected_full_digest(dir: &Path, program: &str, weights: (usize, [u8; 32])) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     fn framed(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -164,32 +193,28 @@ fn expected_full_digest(dir: &Path, program: &str) -> [u8; 32] {
     }
     let config = std::fs::read(dir.join("config.json")).unwrap();
     let tokenizer = std::fs::read(dir.join("tokenizer.json")).unwrap();
-    let weights = std::fs::read(dir.join("model.safetensors")).unwrap();
-    let header_len = u64::from_le_bytes(weights[..8].try_into().unwrap());
-    let mut recipe = header_len.to_le_bytes().to_vec();
-    recipe.extend_from_slice(&weights[8..8 + header_len as usize]);
-    recipe.extend_from_slice(&Sha256::digest(&weights));
     let mut out = b"LATTICE_EMBED_SPACE\0".to_vec();
     out.extend_from_slice(&1u16.to_le_bytes());
     out.push(1);
-    framed(&mut out, b"embeddinggemma2-native-text-v1");
-    framed(&mut out, b"embeddinggemma2-native-text-v1");
+    framed(&mut out, b"embeddinggemma2-native-text-v2");
+    framed(&mut out, b"embeddinggemma2-native-text-v2");
     out.extend_from_slice(&3u32.to_le_bytes());
     for (tag, name, size, digest) in [
-        (0u8, "config.json", config.len(), Sha256::digest(&config)),
+        (
+            0u8,
+            "config.json",
+            config.len(),
+            Sha256::digest(&config).into(),
+        ),
         (
             1u8,
             "tokenizer.json",
             tokenizer.len(),
-            Sha256::digest(&tokenizer),
+            Sha256::digest(&tokenizer).into(),
         ),
-        (
-            2u8,
-            "model.safetensors",
-            weights.len(),
-            Sha256::digest(&recipe),
-        ),
-    ] {
+        (2u8, "model.safetensors", weights.0, weights.1),
+    ] as [(u8, &str, usize, [u8; 32]); 3]
+    {
         out.push(tag);
         framed(&mut out, name.as_bytes());
         out.extend_from_slice(&(size as u64).to_le_bytes());
@@ -197,7 +222,7 @@ fn expected_full_digest(dir: &Path, program: &str) -> [u8; 32] {
     }
     let mut entries: Vec<(&str, Vec<u8>)> = Vec::new();
     for (key, value) in [
-        ("output.dimension", 64u64),
+        ("output.dimension", 768u64),
         ("input.max_tokens", 8192),
         ("input.bos_token_id", 2),
         ("input.eos_token_id", 1),
@@ -237,10 +262,12 @@ fn expected_full_digest(dir: &Path, program: &str) -> [u8; 32] {
 
 #[tokio::test]
 async fn gemma_identified_digest_matches_independent_load_recipe() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
-    let expected = expected_full_digest(dir.path(), "gemma-bpe-text-bos-eos-v2");
-    let previous = expected_full_digest(dir.path(), "gemma-bpe-text-bos-eos-v1");
+    fixture::write_checkpoint(dir.path()).unwrap();
+    let weights = weight_recipe(dir.path());
+    let expected = expected_full_digest(dir.path(), "gemma-bpe-text-bos-eos-v2", weights);
+    let previous = expected_full_digest(dir.path(), "gemma-bpe-text-bos-eos-v1", weights);
     assert_ne!(expected, previous);
     let result = embed(
         &service(dir.path(), None, IdentityMode::Full),
@@ -256,8 +283,9 @@ async fn gemma_identified_digest_matches_independent_load_recipe() {
 
 #[test]
 fn gemma_descriptor_rejects_backend_key_in_witness() {
+    let _turn = ONE_AT_A_TIME.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let model = lattice_model_embeddinggemma2::model::EmbeddingGemma2Model::from_model_dir_with_full_report(dir.path(), &mut |_| {}).unwrap();
     let recipe = super::gemma::gemma_descriptor(&model, None, IdentityMode::Full)
         .unwrap()
@@ -283,10 +311,11 @@ const GEMMA_BACKEND: EmbeddingBackend = if cfg!(all(target_os = "macos", feature
 
 #[tokio::test]
 async fn gemma_identified_batch_reports_its_backend_per_vector() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
     let dir = tempfile::tempdir().unwrap();
-    fixture::write_checkpoint(dir.path());
+    fixture::write_checkpoint(dir.path()).unwrap();
     let model = service(dir.path(), None, IdentityMode::Full);
     let output = model
         .embed_identified(

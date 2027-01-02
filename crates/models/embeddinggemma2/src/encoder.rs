@@ -32,7 +32,7 @@ impl EmbeddingGemma2Encoder {
         Ok(Self {
             capabilities: EncoderCapabilities::text(model.max_tokens().and_then(NonZeroUsize::new)),
             identity: EncoderIdentity::new(Pooling::Mean, model.normalization(), dimension)
-                .with_variant("cpu f32"),
+                .with_variant("cpu f32 v2"),
             model,
         })
     }

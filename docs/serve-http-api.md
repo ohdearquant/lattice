@@ -30,11 +30,11 @@ This codebase has **two** separately built HTTP servers with confusingly similar
   same `--host`/loopback-default rule. Do not point `--host` at a non-loopback address for either
   binary without an external auth layer (reverse proxy, firewall) in front -- `/metrics` exposes
   request volume/latency/error-rate shape to anyone who can reach the listening address. Both
-  binaries also have a `POST /v1/embeddings` route, but the implementations are independent:
-  `lattice serve`'s pools text and inline-data-URI images through a loaded vision-language
-  checkpoint, while `lattice_serve`'s (issue #584) embeds text only, through a separately loaded
-  `--embedding-model` `BertModel` -- see [`docs/capability-matrix.md`](capability-matrix.md) for
-  both request/response shapes and error codes, since both are out of scope for this document.
+  binaries also have a `POST /v1/embeddings` route. Both take a text model in `--embedding-model`
+  (EmbeddingGemma 2 or a BERT-family model), and `lattice serve` can also pool text and
+  inline-data-URI images through a loaded vision-language checkpoint. See
+  [`docs/capability-matrix.md`](capability-matrix.md) for the request and response shapes and the
+  error codes of `lattice_serve`.
 
 `lattice_serve` reads the model family and writes the route markers described below the same way
 `lattice serve` does (`model_type` in `config.json`, `[route] selected ...` at startup), with one
@@ -143,7 +143,7 @@ pub fn router(state: AppState) -> Router {
 `GET /` and `GET /v1/models` return an engine-identity document and a single-entry OpenAI model
 list, respectively. `POST /v1/embeddings` is always routed, but needs an embedding checkpoint:
 either `--model` names an unquantized vision-language checkpoint, or `--embedding-model <DIR>` loads
-one of its own. Without either, every request to it returns 400 `vision_unsupported` (see "`POST /v1/embeddings`" below). The three `/v1/lora*` routes
+a model of its own: EmbeddingGemma 2, a BERT-family model or a vision-language checkpoint. Without either, every request to it returns 400 `vision_unsupported` (see "`POST /v1/embeddings`" below). The three `/v1/lora*` routes
 are covered in "Resident LoRA adapters and per-request selection" below. `POST /v1/messages` takes
 requests in the Anthropic Messages format. The two `/v1/router` routes belong to a server started
 with `--router-state`. A checkpoint with a `decider_config.json` also gets `POST /v1/systemone`, see
@@ -583,9 +583,41 @@ One caveat worth knowing before you build on this:
 
 ## `POST /v1/embeddings`
 
-Needs an embedding checkpoint: either `--model` names an unquantized vision-language checkpoint, or
-`--embedding-model <DIR>` loads one of its own (see "Extra memory when embeddings are enabled" below). Text items, inline-image items, or a mixed
-batch of both in one request:
+Needs an embedding checkpoint. `--embedding-model <DIR>` loads one, and its `config.json` selects the kind:
+
+| Checkpoint                                         | Input           | `pooling`                       |
+| -------------------------------------------------- | --------------- | ------------------------------- |
+| EmbeddingGemma 2 (`model_type` `embedding_gemma2`) | text            | the model's own, omit the field |
+| a BERT-family model                                | text            | the model's own, omit the field |
+| an unquantized Qwen3.5 vision-language model       | text and images | `mean_visual` or `last_token`   |
+
+Without the flag, an unquantized vision-language checkpoint in `--model` serves the route too (see "Extra
+memory when embeddings are enabled" below).
+
+### A text model
+
+```bash
+lattice pull embeddinggemma-2
+lattice serve --model <chat model dir> --embedding-model ~/.lattice/models/embeddinggemma-2
+
+curl http://127.0.0.1:8080/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"input": ["task: search result | query: how do plants eat", "title: none | text: Plants make sugar from light."]}'
+```
+
+The response has the form shown below, with the embedding model's name in `model`. The texts are used as they are
+sent, so the words that the model expects in front of a question or a passage belong in the request;
+[the model list](models.md#embeddings) says which these are. Everything below about counts, limits and the order of
+`data` holds here too. The differences:
+
+- An image item answers 400 `vision_unsupported`, and a `pooling` field answers 400 `invalid_pooling`.
+- An empty text answers 400 `invalid_input`.
+- EmbeddingGemma 2 runs on the GPU in a macOS build with `metal-gpu`, which the released macOS program is, and on
+  the CPU elsewhere. A batch that fails on the GPU runs again on the CPU.
+
+### A vision-language model
+
+Text items, inline-image items, or a mixed batch of both in one request:
 
 ```bash
 curl http://127.0.0.1:8080/v1/embeddings \
@@ -952,7 +984,7 @@ not read; reasoning is taken only from a `<think>...</think>` block in `content`
   `POST /v1/messages`, the two `/v1/router` routes and, for decision checkpoints,
   `POST /v1/systemone`.
   The standalone `lattice_serve` binary also carries a `POST /v1/embeddings` route (issue #584),
-  through a separately loaded `--embedding-model` `BertModel` -- see the "Both binaries also have
+  through a separately loaded `--embedding-model` -- see the "Both binaries also have
   a `POST /v1/embeddings` route" note above and [`docs/capability-matrix.md`](capability-matrix.md).
 - Non-streaming and streaming (SSE) both work.
 - Every error is the OpenAI error envelope shape (`error.message`/`type`/`code`/`param`), with

@@ -6,7 +6,7 @@ optimal transport — are written in Rust with hand-written SIMD kernels.
 
 ## Crates
 
-The workspace has 31 crates. "Published" means the crate is on crates.io.
+The workspace has 33 crates. "Published" means the crate is on crates.io.
 
 ### Start here
 
@@ -19,20 +19,21 @@ The workspace has 31 crates. "Published" means the crate is on crates.io.
 
 ### Models
 
-| Crate                                                                | What it holds                                                   | Published |
-| -------------------------------------------------------------------- | --------------------------------------------------------------- | --------- |
-| [`lattice-model-bert`](../crates/models/bert/)                       | BERT-family encoders and cross-encoder rerankers on the CPU     | yes       |
-| [`lattice-model-qwen3-embedding`](../crates/models/qwen3-embedding/) | Qwen3-Embedding 0.6B and 4B                                     | yes       |
-| [`lattice-model-embeddinggemma2`](../crates/models/embeddinggemma2/) | EmbeddingGemma 2 for text and images                            | yes       |
-| [`lattice-model-qwen35`](../crates/models/qwen35/)                   | Qwen3.5 and Qwen3.6 generation, vision and LoRA                 | yes       |
-| [`lattice-model-gemma4`](../crates/models/gemma4/)                   | Gemma 4 E2B text generation on the CPU                          | yes       |
-| [`lattice-model-inkling2`](../crates/models/inkling2/)               | Inkling 2 looped mixture of experts                             | yes       |
-| [`lattice-model-qwen4`](../crates/models/qwen4/)                     | Qwen4 mixture of experts                                        | no        |
-| [`lattice-model-nemotron-h`](../crates/models/nemotron-h/)           | Nemotron-H hybrid of Mamba-2, attention and experts             | no        |
-| [`lattice-model-muse-glimmer`](../crates/models/muse-glimmer/)       | Muse Glimmer checkpoint layout and CPU reference decoder        | no        |
-| [`lattice-model-ernie45`](../crates/models/ernie45/)                 | ERNIE-4.5 decoder and PaddleOCR-VL                              | yes       |
-| [`lattice-forecast`](../crates/forecast/)                            | Chronos-2, Toto 2.0 and Reverso time-series forecasting         | yes       |
-| [`lattice-encoder`](../crates/encoder/)                              | multilingual-e5-small on the CPU with only the standard library | no        |
+| Crate                                                                          | What it holds                                               | Published |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------- | --------- |
+| [`lattice-model-bert`](../crates/models/bert/)                                 | BERT-family encoders and cross-encoder rerankers on the CPU | yes       |
+| [`lattice-model-qwen3-embedding`](../crates/models/qwen3-embedding/)           | Qwen3-Embedding 0.6B and 4B                                 | yes       |
+| [`lattice-model-embeddinggemma2`](../crates/models/embeddinggemma2/)           | EmbeddingGemma 2 for text and images                        | yes       |
+| [`lattice-model-qwen35`](../crates/models/qwen35/)                             | Qwen3.5 and Qwen3.6 generation, vision and LoRA             | yes       |
+| [`lattice-model-gemma4`](../crates/models/gemma4/)                             | Gemma 4 E2B text generation on the CPU                      | yes       |
+| [`lattice-model-inkling2`](../crates/models/inkling2/)                         | Inkling 2 looped mixture of experts                         | yes       |
+| [`lattice-model-qwen4`](../crates/models/qwen4/)                               | Qwen4 mixture of experts                                    | no        |
+| [`lattice-model-nemotron-h`](../crates/models/nemotron-h/)                     | Nemotron-H hybrid of Mamba-2, attention and experts         | no        |
+| [`lattice-model-muse-glimmer`](../crates/models/muse-glimmer/)                 | Muse Glimmer checkpoint layout and CPU reference decoder    | no        |
+| [`lattice-model-ernie45`](../crates/models/ernie45/)                           | ERNIE-4.5 decoder and PaddleOCR-VL                          | yes       |
+| [`lattice-forecast`](../crates/forecast/)                                      | Chronos-2, Toto 2.0 and Reverso time-series forecasting     | yes       |
+| [`lattice-encoder-e5-small`](../crates/models/bert/encoder/)                   | multilingual-e5-small on the CPU with no outside packages   | no        |
+| [`lattice-encoder-embeddinggemma2`](../crates/models/embeddinggemma2/encoder/) | EmbeddingGemma 2 text on the CPU with no outside packages   | yes       |
 
 ### Building blocks
 
@@ -49,6 +50,7 @@ The workspace has 31 crates. "Published" means the crate is on crates.io.
 | [`lattice-inference-core`](../crates/inference-core/) | Shared error type                                                                             | yes       |
 | [`lattice-router`](../crates/router/)                 | Choice of a LoRA adapter for each request                                                     | yes       |
 | [`lattice-backward`](../crates/backward/)             | Gradients for LoRA training                                                                   | yes       |
+| [`lattice-encoder`](../crates/encoder/)               | Kernels, file reading and checks of the encoders without outside packages                     | yes       |
 | [`lattice-lora`](../crates/lora/)                     | LoRA adapter description and checks                                                           | yes       |
 
 ### Usable on their own
@@ -106,8 +108,8 @@ is used for SIMD intrinsics, memory mapping, aligned allocation, system calls an
 
 **Safetensors native.** Model weights are loaded from HuggingFace safetensors format via
 memory-mapped files, and an unquantized model needs no conversion. The 4-bit and 8-bit formats are
-written by Lattice's own converters, and `lattice-encoder` reads its own converted file because it
-has no JSON parser.
+written by Lattice's own converters, and the encoders without outside packages read their own
+converted files because they have no JSON parser.
 
 **Async at the service layer only.** `lattice-inference` and `lattice-fann` are synchronous.
 Async lives in `lattice-embed`'s service layer where I/O (model download, cache lookup)
@@ -241,17 +243,26 @@ Six concerns, each in its own module:
 - `train`: `TrainingLoop`, `Optimizer`, `LRSchedule`, `EarlyStopping`, `Checkpoint`, JIT-compiled
   adapters, GPU trainer
 
-### lattice-encoder
+### lattice-encoder, lattice-encoder-e5-small and lattice-encoder-embeddinggemma2
 
-The multilingual-e5-small sentence encoder on the CPU with the standard library alone, for applications
-that accept no outside packages. Stability tier: Unstable.
+Sentence encoders on the CPU with the standard library alone, for applications that accept no outside
+packages. `lattice-encoder` is the shared part and names no model. Each model has a crate of its own in the
+folder of that model, with `lattice-encoder` as its only dependency. Stability tier: Unstable.
 
-Modules: `file` (the converted model file), `tokenizer` (word pieces), `forward` and `kernels` (the
-layers), `lanes` (NEON, the matrix unit of Apple processors and plain Rust, with the same bits), `strict`
-(the entry for stored vectors, which checks the file against a pin and refuses long text), `write` (the
-writer, behind a feature).
+Modules of `lattice-encoder`: `kernels` (the arithmetic), `lanes` (NEON, the matrix unit of Apple processors
+and plain Rust, with the same bits), `file` (reading at given positions), `strict` (the entry for stored
+vectors, which checks the file against a pin and refuses long text).
 
-Key design: one file and one text give the same vector on every processor. The decision record is
+Modules of `lattice-encoder-e5-small`: `file` (the converted model file), `tokenizer` (word pieces),
+`forward` (the layers), `write` (the writer, behind a feature).
+
+Modules of `lattice-encoder-embeddinggemma2`: `file` (the converted model file and its word rows),
+`tokenizer` (the model's merges), `layers` (the layers), `rows` (the layers over input rows of the caller),
+`tensors` (the tensors of the published checkpoint), `write` (the writer, behind a feature).
+`lattice-model-embeddinggemma2` runs text on the CPU through `rows`, so both give the same bits.
+
+Key design: one file and one text give the same bits on one backend, and agree within 2e-6 for each number
+between two. The decision record is
 [EMB0001](decisions/EMB-embedding/0001-encoder-without-packages/ADR.md).
 
 ### lattice-transport
@@ -270,17 +281,17 @@ Key design: log-domain throughout (never materializes the Gibbs kernel), pre-all
 
 ## When to Use Which Crate
 
-| Use case                                | Crate                          |
-| --------------------------------------- | ------------------------------ |
-| Generate text embeddings in an app      | `lattice-embed`                |
-| Run a tiny classifier (<5ms)            | `lattice-fann`                 |
-| Build a training loop with distillation | `lattice-tune`                 |
-| Measure embedding distribution drift    | `lattice-transport`            |
-| Embed text without outside packages     | `lattice-encoder`              |
-| Add a model                             | a crate under `crates/models/` |
-| Serve models over HTTP                  | `lattice-serve`                |
-| Compare or quantize vectors             | `lattice-simd`                 |
-| Forecast time series                    | `lattice-forecast`             |
+| Use case                                | Crate                             |
+| --------------------------------------- | --------------------------------- |
+| Generate text embeddings in an app      | `lattice-embed`                   |
+| Run a tiny classifier (<5ms)            | `lattice-fann`                    |
+| Build a training loop with distillation | `lattice-tune`                    |
+| Measure embedding distribution drift    | `lattice-transport`               |
+| Embed text without outside packages     | `lattice-encoder-embeddinggemma2` |
+| Add a model                             | a crate under `crates/models/`    |
+| Serve models over HTTP                  | `lattice-serve`                   |
+| Compare or quantize vectors             | `lattice-simd`                    |
+| Forecast time series                    | `lattice-forecast`                |
 
 Which focused crate now defines each `lattice-inference` module, and what stays compatible, is in
 [crate-split.md](crate-split.md).

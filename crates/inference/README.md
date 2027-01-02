@@ -94,16 +94,16 @@ A deeper Qwen3.5-specific walkthrough lives in `docs/forward-pass.md`.
 
 ## Supported Architectures
 
-| Architecture                   | Submodule                                                     | Notes                                                                                                                                                                                                                                                  |
-| ------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| BERT / BGE (encoder-only)      | `model/bert.rs`                                               | Bidirectional attention, WordPiece or SentencePiece tokenizer, mean or CLS pooling. Covers BGE-small/base/large, E5-small/base, all-MiniLM, paraphrase-multilingual-MiniLM.                                                                            |
-| Qwen3 / Qwen3.5 (decoder-only) | `model/qwen.rs`, `model/qwen35/`                              | Causal GQA, RoPE, RMSNorm, SwiGLU FFN, BPE tokenizer, last-token pooling. Covers Qwen3-Embedding-0.6B and 4B.                                                                                                                                          |
-| BitNet                         | `model/bitnet_config.rs`                                      | 1.58-bit quantized weight architecture.                                                                                                                                                                                                                |
-| Qwen3.5 vision                 | `vision/`                                                     | Qwen3.5 vision tower and merger for multimodal input (ADR-049).                                                                                                                                                                                        |
-| Cross-encoder                  | `model/cross_encoder.rs`                                      | BERT-style reranker with a classification head on top of the CLS token.                                                                                                                                                                                |
-| EmbeddingGemma 2               | `model/embeddinggemma2.rs`, `model/embeddinggemma2_vision.rs` | 24-layer bidirectional Gemma-family encoder, mean pooling to a 768-dimension vector; callers take leading widths, each L2-normalized. Text and image parts on the CPU in f32; an explicit f32 Metal text encoder (`forward/metal_embeddinggemma2.rs`). |
-| Gemma 4 E2B (decoder-only)     | `model/gemma4_model.rs`                                       | Text-only greedy generation on the CPU in f32: sliding-window local layers interleaved with full-attention layers, shared K/V across the final layers, attention without score scaling.                                                                |
-| PaddleOCR-VL / ERNIE-4.5       | `model/paddleocr_vl.rs`, `model/ernie45.rs`                   | Image + prompt to greedy text: SigLIP-shaped vision encoder and projector, ERNIE-4.5 dense decoder with sectioned multimodal RoPE. CPU f32, plus an explicit Metal decoder (`forward/metal_ernie45.rs`).                                               |
+| Architecture                   | Submodule                                                    | Notes                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------ | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| BERT / BGE (encoder-only)      | `model/bert.rs`                                              | Bidirectional attention, WordPiece or SentencePiece tokenizer, mean or CLS pooling. Covers BGE-small/base/large, E5-small/base, all-MiniLM, paraphrase-multilingual-MiniLM.                                                                                                                                                                                           |
+| Qwen3 / Qwen3.5 (decoder-only) | `model/qwen.rs`, `model/qwen35/`                             | Causal GQA, RoPE, RMSNorm, SwiGLU FFN, BPE tokenizer, last-token pooling. Covers Qwen3-Embedding-0.6B and 4B.                                                                                                                                                                                                                                                         |
+| BitNet                         | `model/bitnet_config.rs`                                     | 1.58-bit quantized weight architecture.                                                                                                                                                                                                                                                                                                                               |
+| Qwen3.5 vision                 | `vision/`                                                    | Qwen3.5 vision tower and merger for multimodal input (ADR-049).                                                                                                                                                                                                                                                                                                       |
+| Cross-encoder                  | `model/cross_encoder.rs`                                     | BERT-style reranker with a classification head on top of the CLS token.                                                                                                                                                                                                                                                                                               |
+| EmbeddingGemma 2               | `model/embeddinggemma2.rs`, `model/embeddinggemma2_image.rs` | 24-layer bidirectional Gemma-family encoder, mean pooling to a 768-dimension vector; callers take leading widths, each L2-normalized. Text and image parts on the CPU in f32; an explicit Metal text encoder (`forward/metal_embeddinggemma2.rs`) with the same bits, except for texts of 256 to 2,048 tokens on a GPU with matrix units, where the last bits differ. |
+| Gemma 4 E2B (decoder-only)     | `model/gemma4_model.rs`                                      | Text-only greedy generation on the CPU in f32: sliding-window local layers interleaved with full-attention layers, shared K/V across the final layers, attention without score scaling.                                                                                                                                                                               |
+| PaddleOCR-VL / ERNIE-4.5       | `model/paddleocr_vl.rs`, `model/ernie45.rs`                  | Image + prompt to greedy text: SigLIP-shaped vision encoder and projector, ERNIE-4.5 dense decoder with sectioned multimodal RoPE. CPU f32, plus an explicit Metal decoder (`forward/metal_ernie45.rs`).                                                                                                                                                              |
 
 ---
 
@@ -153,7 +153,7 @@ The sections below are generated by `scripts/crate-readme.py` from the source tr
 
 ### Facts
 
-- Version: `0.24.0`
+- Version: `0.25.0`
 - Minimum supported Rust version: `1.93`
 - Edition: `2024`
 - License: `MIT OR Apache-2.0`
@@ -341,10 +341,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 129   | 8922  | 2580    | 953   | 103   | 433         | 1        |
-| `tests/`    | 124   | 42240 | 2640    | 2460  | 600   | 74          | 18       |
+| `tests/`    | 124   | 42258 | 2642    | 2460  | 600   | 74          | 18       |
 | `benches/`  | 29    | 11934 | 1472    | 1148  | 0     | 1           | 28       |
 | `examples/` | 44    | 12507 | 1358    | 1156  | 35    | 0           | 32       |
-| total       | 326   | 75603 | 8050    | 5717  | 738   | 508         | 79       |
+| total       | 326   | 75621 | 8052    | 5717  | 738   | 508         | 79       |
 
 Other tracked files (the README excluded):
 
@@ -354,7 +354,7 @@ Other tracked files (the README excluded):
 | `.f32`    | 6     | 72.0 KiB  |
 | `.jinja`  | 2     | 19.6 KiB  |
 | `.json`   | 49    | 81.7 MiB  |
-| `.md`     | 4     | 94.6 KiB  |
+| `.md`     | 4     | 94.7 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
 | `.toml`   | 2     | 21.4 KiB  |

@@ -1,7 +1,57 @@
 //! A blocking encoder for callers that compare vectors across requests.
 
-use crate::{Encoder, Error, MAX_PIECES, Role, kernels::Output, lanes};
+use crate::{Error, Role};
 use std::{fmt, fs::File};
+
+/// The pieces of one text, with the marks around them.
+#[doc(hidden)]
+pub struct Pieces {
+    /// At most [`Model::LIMIT`] of them.
+    pub ids: Vec<u32>,
+    /// How many there are.
+    pub count: usize,
+}
+
+/// What a model file says about itself.
+#[doc(hidden)]
+pub struct About<'a> {
+    pub space: &'a str,
+    pub sources: &'a str,
+    pub query_prefix: &'a str,
+    pub passage_prefix: &'a str,
+    pub dimension: usize,
+}
+
+/// What [`StrictEncoder`] needs from a model.
+#[doc(hidden)]
+pub trait Model: Sized {
+    /// The most pieces of one text, with the marks around them.
+    const LIMIT: usize;
+    /// Raw UTF-8 bytes per text, before any scan or role prefix.
+    const MAX_INPUT_BYTES: usize = usize::MAX;
+    /// Shows every byte of the file to `observe` once and in order.
+    fn read(file: File, storage: WordStorage, observe: impl FnMut(&[u8])) -> Result<Self, Error>;
+    fn about(&self) -> About<'_>;
+    /// The prefix of `role` stands before `text` once.
+    fn split(&self, role: Role, text: &str) -> Result<Pieces, Error>;
+    /// The mark after the last piece.
+    fn closing_mark(&self) -> u32;
+    /// The sum of the last row of each piece, or nothing when `stop` said so between two layers.
+    fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>;
+}
+
+/// A model that can share a single text across threads lent by its caller.
+#[doc(hidden)]
+pub trait Parallel: Model {
+    /// The model crate defines what the host can lend for this call.
+    type Workers<'a>: ?Sized;
+    fn running(workers: &Self::Workers<'_>) -> bool;
+    fn sums_parallel(
+        &self,
+        ids: &[u32],
+        workers: &Self::Workers<'_>,
+    ) -> Result<Option<Vec<f32>>, Error>;
+}
 
 /// The caller supplies a fresh SHA-256 state from its existing implementation.
 pub trait Sha256 {
@@ -49,7 +99,7 @@ pub enum WordStorage {
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Identity {
-    /// Source label, execution policy and converted-file digest, distinct from `Encoder::space`.
+    /// Source label, execution policy and converted-file digest, distinct from the name in the file.
     pub model: String,
     /// Digest of the consumed artifact, including the converted tables and position rows.
     pub sha256: [u8; 32],
@@ -66,8 +116,8 @@ pub struct Identity {
 }
 
 /// A model with a verified identity. Each call runs on its caller's thread.
-pub struct StrictEncoder {
-    encoder: Encoder,
+pub struct StrictEncoder<M> {
+    model: M,
     identity: Identity,
 }
 
@@ -89,6 +139,9 @@ pub struct Batch<'a> {
 pub struct Embedding {
     /// Number of tokens read, including prefix and both boundary marks.
     pub tokens: usize,
+    /// Number of tokens of the whole text, counted in the same way. It is more than `tokens` only
+    /// where [`Role::PassageStart`] left out the end.
+    pub total: usize,
     /// Mean pooled in f32 and normalized once with ordered binary64 arithmetic.
     pub vector: Vec<f32>,
 }
@@ -111,6 +164,9 @@ pub struct MeanBatch<'a> {
 pub struct Mean {
     /// Token count including the prefix and both boundary marks.
     pub tokens: usize,
+    /// Number of tokens of the whole text, counted in the same way. It is more than `tokens` only
+    /// where [`Role::PassageStart`] left out the end.
+    pub total: usize,
     /// Finite, nonzero vector of component means in f32.
     pub values: Vec<f32>,
 }
@@ -126,7 +182,16 @@ pub enum RequestError {
         /// Zero-based position in the batch.
         index: usize,
     },
-    /// The first input that would require truncation.
+    /// A raw text exceeded its model's byte budget before tokenization.
+    TooManyBytes {
+        /// Zero-based position in the batch.
+        index: usize,
+        /// Original UTF-8 length in bytes, excluding any prefix.
+        actual: usize,
+        /// Maximum permitted length in bytes.
+        limit: usize,
+    },
+    /// The first input with too many tokens, in a role that reads a text whole.
     TooLong {
         /// Zero-based position in the batch.
         index: usize,
@@ -146,6 +211,14 @@ impl fmt::Display for RequestError {
         match self {
             Self::EmptyBatch => f.write_str("empty batch"),
             Self::Empty { index } => write!(f, "blank text at index {index}"),
+            Self::TooManyBytes {
+                index,
+                actual,
+                limit,
+            } => write!(
+                f,
+                "input at index {index} has {actual} UTF-8 bytes, limit {limit}"
+            ),
             Self::TooLong {
                 index,
                 actual,
@@ -179,7 +252,7 @@ fn hex(bytes: &[u8; 32]) -> String {
     text
 }
 
-impl StrictEncoder {
+impl<M: Model> StrictEncoder<M> {
     /// Load from byte zero using positional reads. The host chooses the word storage
     /// and supplies a fresh SHA-256 state. No path is opened and the cursor is unchanged.
     ///
@@ -195,7 +268,7 @@ impl StrictEncoder {
             return Err(Error::File("unexpected file length"));
         }
         let mut bytes = 0;
-        let encoder = Encoder::read_file(file, Some(storage), |block| {
+        let model = M::read(file, storage, |block| {
             bytes += block.len() as u64;
             hash.update(block);
         })?;
@@ -208,30 +281,31 @@ impl StrictEncoder {
             hex(&pin.weights),
             hex(&pin.tokenizer)
         );
-        if encoder.sources != sources
-            || encoder.space.trim().is_empty()
-            || encoder.space != pin.label
-            || encoder.shape.width != pin.dimension as usize
-            || encoder.query_prefix == encoder.passage_prefix
-            || encoder.query_prefix != pin.query_prefix
-            || encoder.passage_prefix != pin.passage_prefix
+        let about = model.about();
+        if about.sources != sources
+            || about.space.trim().is_empty()
+            || about.space != pin.label
+            || about.dimension != pin.dimension as usize
+            || about.query_prefix == about.passage_prefix
+            || about.query_prefix != pin.query_prefix
+            || about.passage_prefix != pin.passage_prefix
         {
             return Err(Error::File("encoder manifest mismatch"));
         }
         let identity = Identity {
             model: format!(
                 "{} lattice-encoder/cpu-v1 mean-f32 l2-ordered-f64-v1 sha256={}",
-                encoder.space,
+                about.space,
                 hex(&sha256)
             ),
             sha256,
             weights: pin.weights,
             tokenizer: pin.tokenizer,
-            query_prefix: encoder.query_prefix.clone(),
-            passage_prefix: encoder.passage_prefix.clone(),
-            dimension: encoder.shape.width as u32,
+            query_prefix: about.query_prefix.into(),
+            passage_prefix: about.passage_prefix.into(),
+            dimension: about.dimension as u32,
         };
-        Ok(Self { encoder, identity })
+        Ok(Self { model, identity })
     }
 
     /// The space to use for count, embedding and comparison.
@@ -239,49 +313,56 @@ impl StrictEncoder {
         &self.identity
     }
 
-    fn pieces(
-        &self,
-        role: Role,
-        text: &str,
-        index: usize,
-    ) -> Result<crate::tokenizer::Pieces, RequestError> {
+    fn pieces(&self, role: Role, text: &str, index: usize) -> Result<Pieces, RequestError> {
+        if text.len() > M::MAX_INPUT_BYTES {
+            return Err(RequestError::TooManyBytes {
+                index,
+                actual: text.len(),
+                limit: M::MAX_INPUT_BYTES,
+            });
+        }
         if text.trim().is_empty() {
             return Err(RequestError::Empty { index });
         }
-        self.encoder
-            .split(role, text, usize::MAX)
-            .map_err(RequestError::Model)
+        self.model.split(role, text).map_err(RequestError::Model)
     }
 
-    /// Full count including the role prefix and both marks, even above 512.
+    /// Within the raw byte limit, count all pieces including the role prefix and both marks,
+    /// even above the piece limit.
     /// Reads no word rows.
     ///
     /// # Errors
-    /// Rejects blank or unencodable inputs. The index for one text is zero.
+    /// Rejects raw text above the model's byte limit, then blank or unencodable input.
+    /// The index for one text is zero.
     pub fn count(&self, role: Role, text: &str) -> Result<usize, RequestError> {
         Ok(self.pieces(role, text, 0)?.count)
     }
 
-    /// Exact token IDs including the role prefix and both marks.
+    /// Exact token IDs including the role prefix and both marks, as a call of that role reads them.
     ///
     /// # Errors
-    /// Rejects blank, overlong or unencodable inputs. The index for one text is zero.
+    /// Rejects inputs over the byte or piece limit, blank or unencodable inputs.
+    /// [`Role::PassageStart`] has no piece limit.
+    /// The index for one text is zero.
     /// Overlong errors carry the full count and the limit.
     pub fn tokenize(&self, role: Role, text: &str) -> Result<Vec<u32>, RequestError> {
-        self.checked_ids(role, text, 0)
+        Ok(self.checked_ids(role, text, 0)?.ids)
     }
 
-    fn checked_ids(&self, role: Role, text: &str, index: usize) -> Result<Vec<u32>, RequestError> {
-        let pieces = self.pieces(role, text, index)?;
-        let limit = MAX_PIECES + 2;
-        if pieces.count > limit {
+    fn checked_ids(&self, role: Role, text: &str, index: usize) -> Result<Pieces, RequestError> {
+        let mut pieces = self.pieces(role, text, index)?;
+        let limit = M::LIMIT;
+        if pieces.count > limit && role == Role::PassageStart {
+            pieces.ids.truncate(limit - 1);
+            pieces.ids.push(self.model.closing_mark());
+        } else if pieces.count > limit {
             return Err(RequestError::TooLong {
                 index,
                 actual: pieces.count,
                 limit,
             });
         }
-        Ok(pieces.ids)
+        Ok(pieces)
     }
 
     /// Apply the prefix once to each raw text. The host bounds batch bytes and
@@ -298,9 +379,23 @@ impl StrictEncoder {
         texts: &[&str],
         stop: impl FnMut() -> bool,
     ) -> Result<Batch<'_>, RequestError> {
-        let rows = self.collect_rows(role, texts, stop, |tokens, mut vector| {
-            ordered_mean(&mut vector, tokens, self.encoder.shape.width)?;
-            Ok(Embedding { tokens, vector })
+        self.embed_by(role, texts, stop, M::sums)
+    }
+
+    fn embed_by(
+        &self,
+        role: Role,
+        texts: &[&str],
+        stop: impl FnMut() -> bool,
+        forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
+    ) -> Result<Batch<'_>, RequestError> {
+        let rows = self.collect_rows(role, texts, stop, forward, |tokens, total, mut vector| {
+            ordered_mean(&mut vector, tokens, self.identity.dimension as usize)?;
+            Ok(Embedding {
+                tokens,
+                total,
+                vector,
+            })
         })?;
         Ok(Batch {
             identity: &self.identity,
@@ -323,9 +418,23 @@ impl StrictEncoder {
         texts: &[&str],
         stop: impl FnMut() -> bool,
     ) -> Result<MeanBatch<'_>, RequestError> {
-        let rows = self.collect_rows(role, texts, stop, |tokens, mut values| {
-            checked_mean(&mut values, tokens, self.encoder.shape.width)?;
-            Ok(Mean { tokens, values })
+        self.means_by(role, texts, stop, M::sums)
+    }
+
+    fn means_by(
+        &self,
+        role: Role,
+        texts: &[&str],
+        stop: impl FnMut() -> bool,
+        forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
+    ) -> Result<MeanBatch<'_>, RequestError> {
+        let rows = self.collect_rows(role, texts, stop, forward, |tokens, total, mut values| {
+            checked_mean(&mut values, tokens, self.identity.dimension as usize)?;
+            Ok(Mean {
+                tokens,
+                total,
+                values,
+            })
         })?;
         Ok(MeanBatch {
             identity: &self.identity,
@@ -339,7 +448,8 @@ impl StrictEncoder {
         role: Role,
         texts: &[&str],
         mut stop: impl FnMut() -> bool,
-        finish: impl Fn(usize, Vec<f32>) -> Result<T, Error>,
+        forward: impl Fn(&M, &[u32], &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error>,
+        finish: impl Fn(usize, usize, Vec<f32>) -> Result<T, Error>,
     ) -> Result<Vec<T>, RequestError> {
         let check = |stopped: bool| {
             if stopped {
@@ -360,17 +470,55 @@ impl StrictEncoder {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut rows = Vec::with_capacity(inputs.len());
-        let model = &self.encoder;
-        for ids in inputs {
+        for Pieces { ids, count } in inputs {
             check(stop())?;
-            let hidden = model.embed(&ids).map_err(RequestError::Model)?;
-            let vector =
-                lanes::forward(model.shape, &model.weights, hidden, Output::Sum, &mut stop)
-                    .ok_or(RequestError::Stopped)?;
-            rows.push(finish(ids.len(), vector).map_err(RequestError::Model)?);
+            let sums = forward(&self.model, &ids, &mut stop);
+            let vector = sums
+                .map_err(RequestError::Model)?
+                .ok_or(RequestError::Stopped)?;
+            rows.push(finish(ids.len(), count, vector).map_err(RequestError::Model)?);
         }
         check(stop())?;
         Ok(rows)
+    }
+}
+
+impl<M: Parallel> StrictEncoder<M> {
+    /// As [`Self::embed`], with the caller's workers sharing each text.
+    ///
+    /// # Errors
+    /// The same checks and whole-batch rejection as [`Self::embed`]. The workers
+    /// supply the stop check and must finish before the call returns.
+    pub fn embed_parallel(
+        &self,
+        role: Role,
+        texts: &[&str],
+        workers: &M::Workers<'_>,
+    ) -> Result<Batch<'_>, RequestError> {
+        self.embed_by(
+            role,
+            texts,
+            || !M::running(workers),
+            |model, ids, _| model.sums_parallel(ids, workers),
+        )
+    }
+
+    /// As [`Self::means`], with the caller's workers sharing each text.
+    ///
+    /// # Errors
+    /// The same checks and whole-batch rejection as [`Self::embed_parallel`].
+    pub fn means_parallel(
+        &self,
+        role: Role,
+        texts: &[&str],
+        workers: &M::Workers<'_>,
+    ) -> Result<MeanBatch<'_>, RequestError> {
+        self.means_by(
+            role,
+            texts,
+            || !M::running(workers),
+            |model, ids, _| model.sums_parallel(ids, workers),
+        )
     }
 }
 
@@ -417,5 +565,148 @@ fn rejects_invalid_means() {
                 -std::f32::consts::FRAC_1_SQRT_2
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Small;
+    impl Model for Small {
+        const LIMIT: usize = 3;
+        fn read(_: File, _: WordStorage, _: impl FnMut(&[u8])) -> Result<Self, Error> {
+            unreachable!()
+        }
+        fn about(&self) -> About<'_> {
+            unreachable!()
+        }
+        fn split(&self, role: Role, text: &str) -> Result<Pieces, Error> {
+            let mut ids = vec![if role == Role::Query { 2 } else { 3 }];
+            ids.extend(text.bytes().map(u32::from));
+            let count = ids.len();
+            ids.truncate(Self::LIMIT);
+            Ok(Pieces { ids, count })
+        }
+        fn closing_mark(&self) -> u32 {
+            1
+        }
+        fn sums(
+            &self,
+            ids: &[u32],
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<Option<Vec<f32>>, Error> {
+            Ok(Some(vec![
+                ids[0] as f32,
+                -(ids[1] as f32 + ids[ids.len() - 1] as f32),
+            ]))
+        }
+    }
+    impl Parallel for Small {
+        type Workers<'a> = Cell<usize>;
+        fn running(_: &Self::Workers<'_>) -> bool {
+            true
+        }
+        fn sums_parallel(
+            &self,
+            ids: &[u32],
+            count: &Self::Workers<'_>,
+        ) -> Result<Option<Vec<f32>>, Error> {
+            count.set(count.get() + 1);
+            self.sums(ids, &mut || false)
+        }
+    }
+    fn small() -> StrictEncoder<Small> {
+        StrictEncoder {
+            model: Small,
+            identity: Identity {
+                model: "small".into(),
+                sha256: [1; 32],
+                weights: [2; 32],
+                tokenizer: [3; 32],
+                query_prefix: "q".into(),
+                passage_prefix: "d".into(),
+                dimension: 2,
+            },
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_passage_is_read_where_the_caller_asks() {
+        let encoder = small();
+        let (start, calls) = (Role::PassageStart, Cell::new(0));
+        // One prefix piece and two letters fit. A fourth piece puts the mark in the last place.
+        for (text, ids) in [
+            ("ab", [3, 97, 98]),
+            ("abc", [3, 97, 1]),
+            ("abcd", [3, 97, 1]),
+        ] {
+            let total = text.len() + 1;
+            assert_eq!(encoder.tokenize(start, text).unwrap(), ids);
+            assert_eq!(encoder.count(start, text).unwrap(), total);
+            let sums = encoder.model.sums(&ids, &mut || false).unwrap().unwrap();
+            let means: Vec<f32> = sums.iter().map(|x| x / 3.0).collect();
+            let plain = encoder.means(start, &[text], || false).unwrap();
+            let shared = encoder.means_parallel(start, &[text], &calls).unwrap();
+            for row in [&plain.rows[0], &shared.rows[0]] {
+                assert_eq!((row.tokens, row.total), (3, total));
+                assert_eq!(row.values, means);
+            }
+            let unit = encoder.embed(start, &[text], || false).unwrap();
+            assert_eq!((unit.rows[0].tokens, unit.rows[0].total), (3, total));
+        }
+        for role in [Role::Query, Role::Passage] {
+            assert!(matches!(
+                encoder.embed(role, &["ab", "abc"], || false),
+                Err(RequestError::TooLong {
+                    index: 1,
+                    actual: 4,
+                    limit: 3
+                })
+            ));
+        }
+        assert!(matches!(
+            encoder.embed(start, &["abc", " "], || false),
+            Err(RequestError::Empty { index: 1 })
+        ));
+    }
+
+    #[test]
+    fn both_calls_share_validation_and_rounding() {
+        let encoder = small();
+        let calls = Cell::new(0);
+        let q = Role::Query;
+        assert!(matches!(
+            encoder.embed_parallel(q, &["a", "abc"], &calls),
+            Err(RequestError::TooLong {
+                index: 1,
+                actual: 4,
+                limit: 3
+            })
+        ));
+        assert!(matches!(
+            encoder.means_parallel(q, &["a", " "], &calls),
+            Err(RequestError::Empty { index: 1 })
+        ));
+        assert_eq!(calls.get(), 0);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let texts = ["a", "bc"];
+        for role in [Role::Query, Role::Passage] {
+            let plain = encoder.embed(role, &texts, || false).unwrap();
+            let shared = encoder.embed_parallel(role, &texts, &calls).unwrap();
+            let before = encoder.means(role, &texts, || false).unwrap();
+            let after = encoder.means_parallel(role, &texts, &calls).unwrap();
+            assert_eq!(shared.identity, plain.identity);
+            assert_eq!(after.identity, before.identity);
+            assert_eq!((shared.role, after.role), (role, role));
+            for i in 0..texts.len() {
+                assert_eq!(shared.rows[i].tokens, plain.rows[i].tokens);
+                assert_eq!(after.rows[i].tokens, before.rows[i].tokens);
+                assert_eq!(bits(&plain.rows[i].vector), bits(&shared.rows[i].vector));
+                assert_eq!(bits(&before.rows[i].values), bits(&after.rows[i].values));
+            }
+        }
+        assert_eq!(calls.get(), 8);
     }
 }

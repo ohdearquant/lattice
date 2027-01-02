@@ -334,7 +334,7 @@ impl Inputs {
         policy.extend(settings);
         expected_id(
             mode,
-            &oracle(mode, "bert-native-output-v2", family, artifacts, policy),
+            &oracle(mode, "bert-native-output-v3", family, artifacts, policy),
         )
     }
     fn reads(&self) -> Vec<(String, Vec<u8>)> {
@@ -606,7 +606,7 @@ fn bytes_bind_the_consumed_inputs_and_current_policy() {
     let mean = id(&model);
     assert_eq!(
         mean,
-        golden("c2c47f4b17b49319dbc02f8c83a3586af001dd64e73d8516046e2b82e160f6f1")
+        golden("9b63fa503a0d04453a8434370f252355f5ce95e2efe7bef3a8a0062b4124fd75")
     );
     assert_eq!(
         model.encode("hello").unwrap(),
@@ -621,7 +621,7 @@ fn bytes_bind_the_consumed_inputs_and_current_policy() {
     assert_ne!(cls, mean);
     assert_eq!(
         cls,
-        golden("f167c1b6b48b28c1233669de6cf395be0651674a0a0655f8698a8a4f0bc0c13a")
+        golden("dcf4d103e035ca6d44903fbdc5ab01098ec9f78a0999c69b9cfb9f39f33b3111")
     );
     model.set_pooling(BertPooling::CLS);
     assert_eq!(id(&model), cls);
@@ -630,14 +630,14 @@ fn bytes_bind_the_consumed_inputs_and_current_policy() {
     assert_ne!(capped, cls);
     assert_eq!(
         capped,
-        golden("a164e507e108c9b948598b9f414c91c821ed2341ed14247635b24bd559fe33c5")
+        golden("d8800d92b70ee118bb1d4b6263b5125046656d59847a75b88bdc3c881ed203b3")
     );
     model.limit_input_tokens(8).unwrap();
     assert_eq!(id(&model), capped);
     model.set_pooling(BertPooling::Mean);
     assert_eq!(
         id(&model),
-        golden("06c4f970f9d7ebe0f4125c8dfa50bac2ad353c64f52219e87294dc9cacf3bef9")
+        golden("506b72ab81a122ec9641734af73484eb69c97bf0505ddc7d2ede18909b924ddf")
     );
 }
 
