@@ -108,6 +108,26 @@ final class EmbeddingTests: XCTestCase {
         }
     }
 
+    func testBatchTimeAndProcessorComeFromTheFinishedRun() {
+        let json = #"@@lattice {"ev":"embed_done","model":"embeddinggemma-2","dims":2,"count":2,"ms":7,"backend":"metal","cosine":[[1,0],[0,1]],"preview":[[1,0],[0,1]],"token_counts":[{"before_truncation":3,"embedded":3},{"before_truncation":3,"embedded":3}]}"#
+        guard case .embedDone(var event) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        XCTAssertTrue(batch.accepts(event))
+        XCTAssertEqual(event.engineSummary, "2 dimensions · Metal · Batch 7 ms (includes model load)")
+        event.backend = "cpu"
+        XCTAssertEqual(event.engineSummary, "2 dimensions · CPU · Batch 7 ms (includes model load)")
+        event.token_counts = nil
+        XCTAssertEqual(event.engineSummary, result.engineSummary)
+        event.token_counts = result.token_counts
+        event.backend = "new"
+        XCTAssertEqual(event.engineSummary, result.engineSummary)
+        XCTAssertEqual(result.engineSummary, "2 dimensions · Batch 7 ms (includes model load)")
+        event.images = 2
+        event.token_counts = nil
+        event.backend = "metal"
+        event.ms = 0
+        XCTAssertEqual(event.engineSummary, "2 dimensions · Batch <1 ms (after model load)")
+    }
+
     func testSingleCutUsesTheItemSentenceWithoutAScore() {
         let json = #"@@lattice {"ev":"embed_done","model":"all-minilm-l6-v2","dims":1,"count":1,"ms":2,"cosine":[[1]],"preview":[[1]],"token_counts":[{"before_truncation":257,"embedded":256}]}"#
         guard case .embedDone(let parsed) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
@@ -278,6 +298,44 @@ final class EmbeddingTests: XCTestCase {
         try Data(old.utf8).write(to: output)
         try await checkEmbeddingCapabilities(base, structured: false)
         XCTAssertEqual(try probes(base), 7)
+    }
+
+    @MainActor
+    func testModelFamiliesFollowTheSelectedBinary() async throws {
+        let base = try tool([])
+        let cap = try XCTUnwrap(base.cwd).appendingPathComponent("capabilities")
+        let gemma = EmbedConfig(model: batch.model, texts: [], folder: folder, images: [folder], imageEncoder: .gemma)
+        let qwen = EmbedConfig(model: "qwen3.5-0.8b", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+        let catalog = curatedCatalog.filter(\.isEmbedding).map {
+            EmbedConfig(model: $0.id, texts: ["a"], folder: folder)
+        }
+        let all = catalog + [gemma, qwen]
+        let bert = ["all-minilm-l6-v2", "bge-base-en-v1.5", "bge-large-en-v1.5", "bge-small-en-v1.5",
+                    "multilingual-e5-base", "multilingual-e5-small", "paraphrase-multilingual-minilm-l12-v2"]
+        let supported = ["bert": bert, "embeddinggemma2": [batch.model], "qwen35-vision": [qwen.model],
+                         "qwen3-embedding": ["qwen3-embedding-0.6b", "qwen3-embedding-4b"]]
+        let legacy = #"{"schema":"lattice.embed/1","version":"0.25","features":["identity","embeddinggemma-2-images","token-counts"]}"#
+        try Data(legacy.utf8).write(to: cap)
+        for run in all { _ = try await run.prepare(base) }
+        for (family, ids) in supported {
+            _ = try tool([], replacing: base)
+            let reply = String(legacy.dropLast()) + #","families":["future","\#(family)"]}"#
+            try Data(reply.utf8).write(to: cap)
+            let help = await EmbedHelp.read(base)
+            XCTAssertEqual(help.gemmaImages, family == "embeddinggemma2")
+            for run in all {
+                do {
+                    let spec = try await run.prepare(base)
+                    XCTAssertTrue(ids.contains(run.model), run.model)
+                    XCTAssertEqual(spec.executable, base.executable)
+                    XCTAssertEqual(spec.arguments, run.args)
+                } catch {
+                    XCTAssertFalse(ids.contains(run.model), run.model)
+                    XCTAssertTrue(error.localizedDescription.contains(run.model))
+                }
+            }
+        }
+        XCTAssertEqual(try probes(base), supported.count + 1)
     }
 
     @MainActor

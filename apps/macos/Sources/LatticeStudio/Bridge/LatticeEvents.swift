@@ -139,6 +139,8 @@ enum LatticeEvent: Equatable {
         var ms: Double?
         /// Input and embedded token counts per text, present when requested with `--token-counts`.
         var token_counts: [TokenCount]?
+        /// Processor reported for this batch, when known.
+        var backend: String?
     }
 
     // MARK: - DownloadDone event (embed --download-only --json)

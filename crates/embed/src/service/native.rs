@@ -4,8 +4,9 @@
 //! loading and batching paths. See `docs/service.md` for lifecycle and persistence details.
 
 use super::{
-    EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity, EmbeddingsWithReport, MAX_TEXT_BYTES,
-    ServiceFuture, TokenCount, ValidatedTextBatch, VectorSpaceId,
+    EmbeddingBackend, EmbeddingRole, EmbeddingService, EmbeddingSpaceIdentity,
+    EmbeddingsWithIdentity, EmbeddingsWithReport, IdentityMode, MAX_TEXT_BYTES, ServiceFuture,
+    TokenCount, ValidatedTextBatch, VectorSpaceId,
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
@@ -30,7 +31,6 @@ mod identity;
 mod loading;
 #[cfg(feature = "qwen3-embedding")]
 mod qwen;
-use super::identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentityMode};
 use identity::IdentityFamily;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use identity::identify_bytes;
@@ -134,8 +134,8 @@ impl LoadedModel {
     fn encode_batch_with_report(
         &self,
         texts: &[&str],
-    ) -> std::result::Result<(Vec<Vec<f32>>, Vec<TokenCount>), String> {
-        let report = match self {
+    ) -> std::result::Result<EmbeddingsWithReport, String> {
+        let (embeddings, token_counts, backend) = match self {
             #[cfg(any(feature = "bert", feature = "serving-support"))]
             LoadedModel::Bert { model, .. } => {
                 let mut counts = Vec::with_capacity(texts.len());
@@ -145,12 +145,12 @@ impl LoadedModel {
                         Ok(())
                     })
                     .map_err(|e| e.to_string())?;
-                (vectors, counts)
+                (vectors, counts, Some(EmbeddingBackend::Cpu))
             }
             #[cfg(feature = "qwen3-embedding")]
             LoadedModel::Qwen { .. } => {
                 let counts = self.count_batch(texts)?;
-                (self.encode_batch(texts)?, counts)
+                (self.encode_batch(texts)?, counts, None)
             }
             #[cfg(feature = "embeddinggemma2")]
             LoadedModel::EmbeddingGemma2 {
@@ -159,14 +159,18 @@ impl LoadedModel {
                 ..
             } => {
                 let mut counts = Vec::with_capacity(texts.len());
-                let (vectors, _) =
+                let (vectors, backend) =
                     gemma::encode_batch(embedder, *output_dim, texts, |n| counts.push(n))
                         .map_err(|e| e.to_string())?;
-                (vectors, counts)
+                (vectors, counts, backend)
             }
         };
-        check_finite(&report.0).map_err(|e| e.to_string())?;
-        Ok(report)
+        check_finite(&embeddings).map_err(|e| e.to_string())?;
+        Ok(EmbeddingsWithReport {
+            embeddings,
+            token_counts,
+            backend,
+        })
     }
 
     fn cache_size(&self) -> usize {
@@ -665,10 +669,9 @@ impl EmbeddingService for NativeEmbeddingService {
         Box::pin(async move {
             let texts = ValidatedTextBatch::new(texts)?;
             self.with_prepared(texts, model, role, |loaded, views| {
-                let (embeddings, token_counts) = loaded
+                loaded
                     .encode_batch_with_report(views)
-                    .map_err(EmbedError::InferenceFailed)?;
-                Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+                    .map_err(EmbedError::InferenceFailed)
             })
             .await
         })

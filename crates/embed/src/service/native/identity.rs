@@ -20,7 +20,7 @@ use super::{LoadedModel, NativeEmbeddingService};
 use crate::error::{EmbedError, Result};
 use crate::model::EmbeddingModel;
 #[cfg(any(feature = "embeddinggemma2", feature = "qwen3-embedding"))]
-pub(super) use crate::service::identity::EmbeddingBackend;
+pub(super) use crate::service::EmbeddingBackend;
 pub(super) use crate::service::identity::{
     EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode,
 };

@@ -111,7 +111,7 @@ struct EmbedTab: View {
                     if let busy = store.liveRun, busy.isActive && !active {
                         Text("Finish or stop \(busy.kind.rawValue) first.")
                     } else {
-                        Text(request.inputError ?? "On this Mac · CPU · \(request.labels.count) \(request.labels.count == 1 ? "item" : "items")")
+                        Text(request.inputError ?? "On this Mac · \(request.labels.count) \(request.labels.count == 1 ? "item" : "items")")
                             .foregroundStyle(Theme.Palette.inkDim)
                     }
                     Spacer()
@@ -158,6 +158,22 @@ struct EmbedTab: View {
 }
 
 extension LatticeEvent.EmbedDone {
+    var engineSummary: String {
+        var parts = ["\(dims) dimensions"]
+        if images == nil, token_counts?.count == count {
+            switch backend {
+            case "cpu": parts.append("CPU")
+            case "metal": parts.append("Metal")
+            default: break
+            }
+        }
+        if let ms {
+            let time = ms < 1 ? "<1 ms" : String(format: "%.0f ms", ms)
+            parts.append("Batch \(time)" + (images == nil ? " (includes model load)" : " (after model load)"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
     func cutNotice(for pair: (Int, Int)? = nil) -> String? {
         guard let counts = token_counts, counts.count == count else { return nil }
         func sentence(_ i: Int) -> String? {
@@ -183,13 +199,11 @@ private struct Comparison: View {
     var body: some View {
         OpaquePanel {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(labels.count == 1 ? "Embedding" : "Cosine similarity").font(Theme.Fonts.bodyStrong)
-                    Spacer()
-                    if let elapsed = result.ms {
-                        Text("\(result.dims) dimensions · \(String(format: "%.0f", elapsed)) ms").font(Theme.Fonts.mono(12))
-                            .help("Engine time. Text includes the initial model load. Images are timed after loading.")
-                    }
+                    Text(result.engineSummary)
+                        .font(Theme.Fonts.mono(12)).foregroundStyle(Theme.Palette.inkDim)
+                        .help("Engine time for all items together. It excludes launching the app’s embedding tool.")
                 }
                 if let scores = result.cosine, labels.count > 1 {
                     let pair = selected ?? closest(scores)

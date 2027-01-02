@@ -203,6 +203,7 @@ fn token_counts_follow_text_order_and_report_only_real_cuts() {
         {"before_truncation": 8, "embedded": 8}
     ]);
     assert_eq!(event["token_counts"], counts);
+    assert!(event.get("backend").is_none());
     let extra = format!(",\"token_counts\":{counts}");
     assert_eq!(reported.replacen(&extra, "", 1), plain);
     let mut document = serde_json::to_vec(&texts).unwrap();
@@ -418,13 +419,31 @@ fn capabilities_are_one_offline_document_without_model_access() {
     assert_eq!(doc["schema"], "lattice.embed/1");
     assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
     let features = doc["features"].as_array().unwrap();
-    for name in [
-        "input-json",
-        "token-counts",
-        "identity",
-        "embeddinggemma-2-images",
-    ] {
+    for name in ["input-json", "token-counts", "identity"] {
         assert!(features.iter().any(|feature| feature == name), "{name}");
+    }
+    assert_eq!(
+        features.iter().any(|f| f == "embeddinggemma-2-images"),
+        cfg!(all(feature = "embeddinggemma2", feature = "image"))
+    );
+    let families = doc["families"].as_array().unwrap();
+    for (name, present) in [
+        (
+            "bert",
+            cfg!(any(feature = "bert", feature = "serving-support")),
+        ),
+        ("embeddinggemma2", cfg!(feature = "embeddinggemma2")),
+        ("qwen3-embedding", cfg!(feature = "qwen3-embedding")),
+        (
+            "qwen35-vision",
+            cfg!(all(feature = "qwen35-vision", feature = "image")),
+        ),
+    ] {
+        assert_eq!(
+            families.iter().filter(|f| *f == name).count(),
+            usize::from(present),
+            "{name}"
+        );
     }
 }
 
@@ -704,6 +723,29 @@ mod images {
         cmd.args(["--model", "embeddinggemma-2", "--json"]);
         for text in &texts {
             cmd.arg("--text").arg(text);
+        }
+        let reply = embed_cmd()
+            .args(cmd.get_args())
+            .arg("--token-counts")
+            .output()
+            .unwrap();
+        assert!(reply.status.success(), "{reply:?}");
+        let text = std::str::from_utf8(&reply.stdout).unwrap();
+        let reported: Value =
+            serde_json::from_str(text.strip_prefix("@@lattice ").unwrap()).unwrap();
+        assert_eq!(
+            reported["token_counts"].as_array().unwrap().len(),
+            texts.len()
+        );
+        assert!(matches!(
+            reported["backend"].as_str(),
+            Some("cpu" | "metal")
+        ));
+        if !cfg!(all(
+            any(target_os = "macos", target_os = "ios"),
+            feature = "metal-gpu"
+        )) {
+            assert_eq!(reported["backend"], "cpu");
         }
         for space in [None, Some(known(&direct.identity))] {
             check(

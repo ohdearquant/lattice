@@ -2,14 +2,7 @@
 
 pub use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, IdentityMode};
 
-/// Backend that produced an identified embedding, when known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EmbeddingBackend {
-    /// CPU transformer forward.
-    Cpu,
-    /// Metal transformer forward.
-    Metal,
-}
+use super::EmbeddingBackend;
 
 /// A newly computed batch and its identity from one model/policy snapshot.
 #[derive(Clone, Debug)]

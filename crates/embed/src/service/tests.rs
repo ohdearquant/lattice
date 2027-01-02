@@ -181,6 +181,7 @@ fn test_token_count_and_report_expose_their_fields() {
     let report = EmbeddingsWithReport::new(vec![vec![1.0, 2.0]], vec![count]);
     assert_eq!(report.embeddings, vec![vec![1.0, 2.0]]);
     assert_eq!(report.token_counts, vec![count]);
+    assert_eq!(report.backend, None);
 }
 
 #[cfg(feature = "native")]

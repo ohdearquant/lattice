@@ -191,12 +191,18 @@ prompt for all images. For Qwen3.5, show size alignment and offer mean visual
 or last token pooling. Keep EmbeddingGemma 2 text available. Show its image
 option only for a local vision checkpoint when `embed --help --json` lists
 both `embeddinggemma-2-images` and `identity`. The reply is one JSON line with
-schema `lattice.embed/1`, the tool version and a list of features. Check once
-per executable revision. Older tools return help text. If the tool rejects
-the second flag, retry with `--help` alone. This controls visibility only.
+schema `lattice.embed/1`, the tool version, features and an optional list of
+`families`. Check once per executable revision. When a list is present, explain
+a missing family before sending the inputs. Older tools may omit the list or
+return help text. Keep using those binaries. If the tool rejects the second
+flag, retry with `--help` alone.
 Explain the 64 MiB limit per image and automatic resizing for EmbeddingGemma 2.
-The CPU engine handles preprocessing, inference and similarity. A score
-describes a pair in that batch. It gives no probability of a match.
+Show the engine time for the whole batch. Text includes loading the model. Image
+timing starts after loading. For text, show CPU or Metal only when the token
+report names that processor in `backend`. The app ships `embed` with `native`.
+Developers can build it with `native,metal-gpu` on macOS. A busy or unavailable
+GPU can still leave the CPU to run a batch. A score describes a pair in the
+batch. It gives no probability of a match.
 
 Use `embed --model ID --text … --json` for text and the local model overrides
 where needed. For Qwen3.5 images, use `embed --vision-model-dir DIR --image …
