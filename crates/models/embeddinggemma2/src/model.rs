@@ -742,7 +742,7 @@ impl EmbeddingGemma2Model {
     /// One embedding per token sequence at `width` leading dimensions, each with the bits of
     /// [`EmbeddingGemma2Model::encode_ids_at_widths`] with that single width. Several sequences run
     /// at a time, each on one thread. A processor without a matrix unit runs a few sequences one
-    /// after the other, each on several threads.
+    /// after the other, each on several threads, unless a thread of the shared pool makes the call.
     pub fn encode_ids_batch(
         &self,
         batch: &[Vec<u32>],
@@ -755,7 +755,8 @@ impl EmbeddingGemma2Model {
             extra_workspace(ids.len().min(MAX_PIECES), threads)
                 .is_some_and(|extra| extra.helpers > 0)
         };
-        if 2 * batch.len() <= threads && batch.iter().all(shares) {
+        let outside = pool::current_thread_index().is_none();
+        if outside && 2 * batch.len() <= threads && batch.iter().all(shares) {
             return batch.iter().map(encode).collect();
         }
         batch.par_iter().map(encode).collect()
