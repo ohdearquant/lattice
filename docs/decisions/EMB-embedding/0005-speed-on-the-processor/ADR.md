@@ -65,7 +65,7 @@ What comes on top is bounded where texts enter, before they are turned into toke
 
 | entry                              | limit for one call or request                            | above it                             |
 | ---------------------------------- | -------------------------------------------------------- | ------------------------------------ |
-| `lattice-embed`, native and cached | 1,000 texts, each of at most 32,768 bytes                | an error, and nothing is computed    |
+| `lattice-embed`, native and cached | 1,000 texts, each of at most 1,048,576 bytes             | an error, and nothing is computed    |
 | `/v1/embeddings` over HTTP         | 1 MiB for the request body                               | an error, and no text is looked at   |
 | `/v1/embeddings` over HTTP         | 2,048 texts in `lattice_serve`, 4,096 in `lattice serve` | an error, and the model does not run |
 | `/v1/embeddings` over HTTP         | 32,768 tokens in all texts together                      | an error, and the model does not run |

@@ -67,7 +67,7 @@ Errors thrown by this package carry a stable `.code`:
 | `FL_EMBED_BAD_MODEL`            | `modelPath` does not exist, the model family could not be determined, the family is not BERT-family (e.g. Qwen), or the engine failed to load/encode.                     |
 | `FL_EMBED_EMPTY_INPUT`          | `embed`/`embedSync` called with an empty string, or an empty string anywhere in an `embedBatch`/`embedBatchSync` array.                                                   |
 | `FL_EMBED_BAD_BATCH`            | `embedBatch`/`embedBatchSync` called with a non-array, an empty array, or a batch of more than 1,000 items.                                                               |
-| `FL_EMBED_INPUT_TOO_LARGE`      | A single text (or a batch item) is longer than 32,768 bytes.                                                                                                              |
+| `FL_EMBED_INPUT_TOO_LARGE`      | A single text (or a batch item) is longer than 1,048,576 bytes.                                                                                                           |
 | `FL_EMBED_UNSUPPORTED_PLATFORM` | No native binary exists for the current `process.platform`/`process.arch`.                                                                                                |
 | `FL_EMBED_NATIVE_LOAD_FAILED`   | A native binary should exist for this platform but failed to load (missing optional dependency, ABI mismatch, etc).                                                       |
 
@@ -81,9 +81,9 @@ option with `FL_EMBED_BAD_OPTIONS`. `model.normalized` is always `true`.
 
 ## Input size limits
 
-`embed`/`embedSync` reject a text longer than 32,768 bytes, and
+`embed`/`embedSync` reject a text longer than 1,048,576 bytes, and
 `embedBatch`/`embedBatchSync` reject a batch of more than 1,000 items or any
-item longer than 32,768 bytes, both with a stable error code
+item longer than 1,048,576 bytes, both with a stable error code
 (`FL_EMBED_INPUT_TOO_LARGE` or `FL_EMBED_BAD_BATCH`) before the text is
 tokenized or run through the model. These limits mirror the ones the
 `lattice-embed` crate's own embedding service enforces, so a caller within
