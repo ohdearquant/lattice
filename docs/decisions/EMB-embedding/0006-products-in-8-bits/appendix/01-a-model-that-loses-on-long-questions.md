@@ -92,4 +92,4 @@ text, so the texts of one run are not moved independently of each other.
 
 ## When to try again
 
-When one of the two cases in D6 holds.
+For another form of the products, or for data in Chinese, under the rules of D5.

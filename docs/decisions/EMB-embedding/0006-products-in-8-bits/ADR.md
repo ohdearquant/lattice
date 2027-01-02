@@ -20,6 +20,18 @@ Find out whether small encoders may compute with 8-bit whole numbers on arm64. S
 vectors apart from the others, and let retrieval on labelled data decide, with limits that are written down before the
 run.
 
+This record was changed on 2027-01-02. What changed:
+
+- Every decision says where it comes from.
+- D1: 8 bits may be documented and offered as an experiment once the vectors have a name. Before, the speed limits had to
+  be met first.
+- D3: any of the products may be converted, each after its own test of quality. Before, attention had to wait until the
+  feed-forward products were shown to be not enough.
+- D5: the test has to hold data in the languages for which the model is offered, and the values for each question are kept.
+- D6: no longer a rule of its own. The result of `multilingual-e5-small` stays, and D5 decides about it as about any other
+  model.
+- D7: another kernel may be added, the plain loop too, as long as it gives the bits of D2.
+
 ## Context
 
 An encoder spends almost all its time in products of matrices (EMB0005). A register on arm64 holds 4 numbers of 32 bits
@@ -41,11 +53,11 @@ A layer multiplies every token by four fixed matrices. This is the count for a w
 
 ## Assumptions
 
-| id | statement                                                              | where it was read                                                                      | fails with it |
-| -- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------- |
-| A1 | The two feed-forward products are two thirds of the multiplications.   | the table above, for this shape only                                                   | D3            |
-| A2 | A result on two English sets says enough about retrieval with a model. | [appendix 03](appendix/03-two-products-in-8-bits.md), which has no other language      | D5            |
-| A3 | Moving the input by one last digit moves nDCG@10 by about 0.0012.      | [appendix 03](appendix/03-two-products-in-8-bits.md), five runs for each of two models | D5            |
+| id | statement                                                            | where it was read                                                                      | fails with it |
+| -- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------- |
+| A1 | The two feed-forward products are two thirds of the multiplications. | the table above, for this shape only                                                   | D3            |
+| A2 | A result on two English sets says enough about search in English.    | [appendix 03](appendix/03-two-products-in-8-bits.md), which has no other language      | D5            |
+| A3 | Moving the input by one last digit moves nDCG@10 by about 0.0012.    | [appendix 03](appendix/03-two-products-in-8-bits.md), five runs for each of two models | D5            |
 
 ## Decisions
 
@@ -55,11 +67,13 @@ No feature of the build, no variable and no look at the machine turns them on. T
 different vectors on different machines.
 
 Today the choice exists as `with_q8_feed_forward` on `BertModel` and on `CrossEncoderModel`. It is hidden from the
-documentation, and `lattice-embed` does not offer it. It is offered after the speed limits are met (Open) and the
-vectors have a name of their own (D4).
+documentation, and `lattice-embed` does not offer it. It can be documented and offered as an experiment as soon as the
+vectors have a name of their own (D4). It is recommended for speed only after the speed was measured (Open).
 
-Violated when: a model computes in 8 bits and nobody asked for it, or the choice is documented before the speed was
-measured.
+Comes from: the instruction, which keeps these vectors apart from the others. A choice that the machine makes would mix them
+in one store.
+
+Violated when: a model computes in 8 bits and nobody asked for it, or a text calls it faster without a measurement.
 
 ### D2: One result on every processor
 
@@ -74,16 +88,21 @@ model on both, because the parts in 32 bits can still differ in their last digit
 Each row of the input has a scale of its own too. One scale for the whole input would be simpler, but then the vector of
 a text would depend on the other texts in the batch.
 
+Comes from: a choice of this record, and the tests hold it. That the other texts in a batch do not change a vector comes
+from D1 of EMB0005.
+
 Violated when: two kernels give different bits for the same input, or the neighbours of a text change its products.
 
-### D3: The feed-forward products first, attention only if they are not enough
+### D3: The feed-forward products are converted, and others may follow
 
 The two feed-forward matrices are converted in memory when the model is loaded. There is no new file format. Everything
 else stays in 32 bits: the word table, attention, the normalizations, the activation, pooling, and the last layer of a
 re-ranking model. An adapter adds its part in 32 bits after the product.
 
-The matrices of attention follow only if the speed limits are missed with these two. They need their own test of
-quality, against 32 bits and not against the first step.
+The matrices of attention may follow at any time. They need their own test of quality, against 32 bits and not against
+the first step.
+
+Comes from: the count in the table above. These two are two thirds of the multiplications, so they were tried first.
 
 Violated when: another part of a model is converted without a test of quality of its own.
 
@@ -101,6 +120,9 @@ Vectors without a name are for tests and measurements. They are not stored and n
 The tests also compared questions in 8 bits with passages in 32 bits. That decided nothing. A later decision may allow
 it.
 
+Comes from: the instruction, and EMB0004. In the test of `bge-small-en-v1.5` the first ten results changed for most
+questions ([appendix 03](appendix/03-two-products-in-8-bits.md)).
+
 Violated when: a converted model gives the name of the 32-bit space, or a part of this project that stores vectors or
 gives them to an application converts a model that then has no name.
 
@@ -116,6 +138,9 @@ The test runs the same texts in 32 bits and in 8 bits and looks at the first ten
 The mean over the questions decides. The interval that holds 95 percent of the values, when the questions are drawn
 again at random, is written beside it in the same sentence. A limit is not moved after a number is known.
 
+Both sets in the table are English. A model that is offered for other languages is also tested on a set in one of them,
+with a limit that is written down before.
+
 A result that is closer than 0.003 to a limit is measured again with inputs that are moved by at most one last digit.
 The number of these runs, at least four, is fixed before the first one is scored. The mean of all runs decides, because
 one run alone moves too much. The limits are older than the runs in the appendices. This rule about repeats is not: it
@@ -123,15 +148,18 @@ was written with this record.
 
 The interval of one run says nothing about the mean of several. For that mean, the change of each question is averaged
 over the runs first, and then the questions are drawn again. The five-run means in appendices 01 and 03 have no such
-interval, because the values for each question were not kept.
+interval, because the values for each question were not kept. From now on they are kept.
 
 Three models have passed with the feed-forward products in 8 bits: `bge-small-en-v1.5`, `all-MiniLM-L6-v2` and, for
 sorting again, `ms-marco-MiniLM-L-6-v2` ([appendix 03](appendix/03-two-products-in-8-bits.md)). No other model is
 accepted.
 
+Comes from: the instruction, for a test with limits set before the run. The limits themselves are choices of this record.
+The rule about repeats comes from a measurement (A3).
+
 Violated when: a model is offered in 8 bits without this test, or a new number is given without its interval.
 
-### D6: multilingual-e5-small stays in 32 bits
+### D6: multilingual-e5-small has not passed
 
 It lost 0.0060 in nDCG@10 on ArguAna, as the mean of five runs without an interval, and the limit is 0.005
 ([appendix 01](appendix/01-a-model-that-loses-on-long-questions.md)). Two other forms did not help. The reason is in the
@@ -140,26 +168,28 @@ model: its scores lie so close together that even a small error changes the orde
 
 This rests on one English set with long questions. It says nothing about Chinese or about search across languages.
 
-The question is opened again in two cases:
-
-1. A form meets a limit that was written down before, on ArguAna and on one set with Chinese in it.
-2. Another version of the model takes the place of this one. It is then measured from the start.
+This is a result and not a ban. Another form of the products, or the same one on data in Chinese, may be tested whenever
+somebody wants to, under the rules of D5.
 
 It gives up a real gain. On Linux 8 bits took about half the time
-([appendix 04](appendix/04-half-the-time-on-linux.md)). Work on the speed of this model goes into 32 bits, which got
-about twice as fast in the same month.
+([appendix 04](appendix/04-half-the-time-on-linux.md)). In the same month 32 bits got about twice as fast for this model.
 
-Violated when: this model is offered in 8 bits before one of the two cases holds.
+Comes from: a measurement ([appendix 01](appendix/01-a-model-that-loses-on-long-questions.md)).
+
+Violated when: this model is offered in 8 bits before it has passed the test of D5.
 
 ### D7: A processor without the instructions gets an error
 
 There is one kernel for the feature `i8mm` and one for `dotprod`, which smaller boards have. On every other processor
-the call returns an error that names both. The plain loop exists for the tests and is no fallback. x86-64 has
-instructions of its own for this and needs its own measurement.
+the call returns an error that names both. That is the state today and not a limit: a kernel for x86-64, or the plain loop
+as a slow way for every other processor, may be added if it gives the bits of D2. x86-64 has instructions of its own for
+this. Whether they are faster than 32 bits there is not measured.
 
 A kernel runs on the calling thread and starts none.
 
-Violated when: the call succeeds on a processor for which there is no kernel.
+Comes from: a choice of this record. Nobody had asked for 8 bits on another processor.
+
+Violated when: the call gives other bits on a processor than the plain loop, or computes in 32 bits without saying so.
 
 ## Alternatives
 
