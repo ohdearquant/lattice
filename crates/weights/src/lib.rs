@@ -20,6 +20,7 @@ pub mod converted;
 pub mod f16_encode;
 pub mod f16_weights;
 pub mod f32_weights;
+pub mod file_text;
 pub mod half_bits;
 pub mod ingress;
 pub mod mmap_trust;

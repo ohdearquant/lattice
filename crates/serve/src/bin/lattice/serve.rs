@@ -156,6 +156,20 @@ impl IntoServingHandle for ModelBackend {
     }
 }
 
+/// The model behind `/v1/embeddings`.
+#[derive(Clone)]
+pub enum LoadedEmbedder {
+    /// Text and images through the decoder of a vision-language checkpoint.
+    Pooled(lattice_serve::serving_embeddings::PooledEmbeddingHandle),
+    /// Text through an encoder, which has its own pooling.
+    Text {
+        /// The loaded encoder.
+        model: lattice_serve::serving_embeddings::TextEmbeddingHandle,
+        /// The name responses carry.
+        model_id: String,
+    },
+}
+
 /// State shared across all request handlers via axum's `State` extractor.
 #[derive(Clone)]
 pub struct AppState<M = DefaultAppStateModel> {
@@ -173,13 +187,11 @@ pub struct AppState<M = DefaultAppStateModel> {
     /// Monotonically increasing counter used to make response IDs unique
     /// across concurrent requests within the same second.
     pub request_counter: Arc<AtomicU64>,
-    /// Pooled text/image embedding model for `/v1/embeddings`, loaded
-    /// independently of `model` (a separate f16-packed checkpoint format --
-    /// see `lattice_serve::serve::embeddings`'s module doc comment).
-    /// `None` when no vision-language checkpoint was found at the served
-    /// model directory; every `/v1/embeddings` request then fails closed
-    /// with `vision_unsupported`.
-    pub embedding_model: Option<lattice_serve::serving_embeddings::PooledEmbeddingHandle>,
+    /// The embedding model for `/v1/embeddings`, loaded independently of
+    /// `model`. `None` when no directory was named and the served model
+    /// directory holds no vision-language checkpoint; every
+    /// `/v1/embeddings` request then fails closed with `vision_unsupported`.
+    pub embedding_model: Option<LoadedEmbedder>,
     /// Bounded concurrent-job admission for `/v1/embeddings`'s pooled
     /// `embed_items` `spawn_blocking` calls (issue #1397), mirroring
     /// `lattice_serve.rs`'s `EmbeddingState::admission` for its own
@@ -1374,7 +1386,7 @@ pub async fn embeddings(
 ) -> Result<Response, ApiError> {
     use lattice_serve::serve::embeddings::{
         EmbeddingsRequest, check_pooled_service_total_tokens, embedding_identity_requested,
-        normalize_embedding_items, parse_pooling, pooled_response,
+        normalize_embedding_items, parse_pooling, pooled_response, text_response,
     };
 
     lattice_serve::serve::require_json_content_type(&headers)?;
@@ -1409,13 +1421,20 @@ pub async fn embeddings(
 
     let Some(embedder) = state.embedding_model.clone() else {
         return Err(ApiError::BadRequest {
-            message: "embeddings require a loaded vision-language checkpoint; restart this \
-                      server with `--model` pointed at a vision-language checkpoint directory \
-                      to enable this route"
+            message: "embeddings require a loaded embedding model; restart this server with \
+                      `--embedding-model` pointed at an embedding model directory, or with \
+                      `--model` pointed at a vision-language checkpoint directory, to enable \
+                      this route"
                 .to_string(),
             code: "vision_unsupported",
         });
     };
+    if matches!(embedder, LoadedEmbedder::Text { .. }) && req.pooling.is_some() {
+        return Err(ApiError::BadRequest {
+            message: "the loaded embedding model has its own pooling; omit 'pooling'".to_string(),
+            code: "invalid_pooling",
+        });
+    }
     let identify = embedding_identity_requested(&headers)?;
     let model_id = state.model_id.clone();
 
@@ -1431,14 +1450,21 @@ pub async fn embeddings(
     // inside the job below, instead of before it.
     let permit = try_acquire_embedding_slot(&state.embedding_admission)?;
 
-    let response = run_pooled_embedding_job(permit, move || {
-        // #1397: aggregate token-budget check, mirroring `lattice_serve.rs`'s
-        // `check_embeddings_total_tokens` -- runs inside the admitted job,
-        // before `embed_items`, so a request already admitted past the
-        // concurrency cap is still rejected before its actual pooled-decoder
-        // work starts.
-        check_pooled_service_total_tokens(&embedder, &items)?;
-        pooled_response(&embedder, items, pooling, model_id, identify)
+    let response = run_pooled_embedding_job(permit, move || match embedder {
+        LoadedEmbedder::Pooled(embedder) => {
+            // #1397: aggregate token-budget check, mirroring `lattice_serve.rs`'s
+            // `check_embeddings_total_tokens` -- runs inside the admitted job,
+            // before `embed_items`, so a request already admitted past the
+            // concurrency cap is still rejected before its actual pooled-decoder
+            // work starts.
+            check_pooled_service_total_tokens(&embedder, &items)?;
+            pooled_response(&embedder, items, pooling, model_id, identify)
+                .map(|response| Json(response).into_response())
+        }
+        LoadedEmbedder::Text { model, model_id } => {
+            text_response(&model, items, &model_id, identify)
+                .map(|response| Json(response).into_response())
+        }
     })
     .await
     .map_err(|e| {
@@ -1448,7 +1474,7 @@ pub async fn embeddings(
         }
     })??;
 
-    Ok(Json(response).into_response())
+    Ok(response)
 }
 
 // -----------------------------------------------------------------------
@@ -1555,10 +1581,13 @@ async fn route_selection(
 
     // Startup refuses a router without an embedding model, so this is unreachable rather than
     // merely unlikely -- and it says so instead of unwrapping.
-    let embedder = state.embedding_model.clone().ok_or_else(|| ApiError::Internal {
-        message: "routing is configured but no embedding model is loaded; startup should have                   refused this configuration"
-            .to_string(),
-    })?;
+    let Some(LoadedEmbedder::Pooled(embedder)) = state.embedding_model.clone() else {
+        return Err(ApiError::Internal {
+            message: "routing is configured but no pooled embedding model is loaded; startup \
+                      should have refused this configuration"
+                .to_string(),
+        });
+    };
 
     let pooling = served.pooling();
     let owned = text.to_string();

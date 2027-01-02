@@ -205,7 +205,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "lattice-arch"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-grammar",
  "lattice-inference-core",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-compute"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-inference-core",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-embed"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -257,8 +257,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-encoder"
+version = "0.25.0"
+
+[[package]]
+name = "lattice-encoder-embeddinggemma2"
+version = "0.25.0"
+dependencies = [
+ "lattice-encoder",
+]
+
+[[package]]
 name = "lattice-grammar"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-inference-core",
  "serde_json",
@@ -266,18 +277,18 @@ dependencies = [
 
 [[package]]
 name = "lattice-inference-core"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "lattice-lora"
-version = "0.24.0"
+version = "0.25.0"
 
 [[package]]
 name = "lattice-model-bert"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -289,10 +300,11 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-embeddinggemma2"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
+ "lattice-encoder-embeddinggemma2",
  "lattice-inference-core",
  "lattice-model-io",
  "lattice-tokenizer",
@@ -303,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-io"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-inference-core",
  "sha2",
@@ -311,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-qwen3-embedding"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -326,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-model-qwen35"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-compute",
@@ -344,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-quant"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-arch",
  "lattice-inference-core",
@@ -356,11 +368,11 @@ dependencies = [
 
 [[package]]
 name = "lattice-simd"
-version = "0.24.0"
+version = "0.25.0"
 
 [[package]]
 name = "lattice-tokenizer"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-inference-core",
  "serde",
@@ -370,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-weights"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "lattice-inference-core",
  "libc",

@@ -43,6 +43,8 @@ const NEW_COMMAND_BUFFER_UNRETAINED: CallSelector =
     CallSelector::Method("new_command_buffer_with_unretained_references");
 const SHARED_LOCK_SELECTOR: CallSelector =
     CallSelector::Path(&["lattice_inference", "measurement", "gpu_test_lock"]);
+const DEFINED_LOCK_SELECTOR: CallSelector =
+    CallSelector::Path(&["lattice_metal_runtime", "measurement", "gpu_test_lock"]);
 const LOCAL_LOCK_SELECTOR: CallSelector = CallSelector::Path(&["gpu_test_lock"]);
 const COMMAND_BUFFER_SELECTORS: &[CallSelector] =
     &[NEW_COMMAND_BUFFER, NEW_COMMAND_BUFFER_UNRETAINED];

@@ -1,5 +1,8 @@
 # ADR-080: Consolidation of Duplicated Numeric-Contract Helpers (Softmax, HTTP Serving, Decode Policy, GEMM Validation)
 
+The rules of C1 are now in [KRN0004](../decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md), and those of C4 in [KRN0003](../decisions/KRN-kernels/0003-products-of-matrices/ADR.md) and KRN0004. Where this
+page says something else about them, those records hold. The other parts stay in force here until they move.
+
 **Status**: Accepted (clusters C1–C4 implemented and merged; see implementation record below)
 **Kind**: Aspirational
 **Date**: 2026-07-09 (status updated 2026-07-11; amended 2026-07-28, 2026-07-29, and 2026-09-16)

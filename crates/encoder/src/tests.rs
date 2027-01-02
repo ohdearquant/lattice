@@ -367,7 +367,7 @@ mod bf16 {
     ];
 
     fn at(j: usize, k: usize) -> usize {
-        (j / PANEL * K + k) * PANEL + j % PANEL
+        (j / 32 * K + k) * 32 + j % 32
     }
 
     fn mixed_terms(rows: usize, phase: usize) {
@@ -474,7 +474,7 @@ mod bf16 {
         let mut answer = [0.0f32; COLS];
         for (j, want) in answer.iter_mut().enumerate() {
             let hit = (j / PANEL % (INNER / 4)) * 4 + phase;
-            let column = |k: usize| (j / PANEL * INNER + k) * PANEL + j % PANEL;
+            let column = |k: usize| (j / 32 * INNER + k) * 32 + j % 32;
             if underflow {
                 let sign = if j.is_multiple_of(2) { 0u16 } else { 0x8000 };
                 for k in 0..INNER {
@@ -523,8 +523,8 @@ mod bf16 {
         let mut b = [0u16; 64 * 4];
         for j in 0usize..64 {
             for k in 0..4 {
-                b[(j / 16 * 4 + k) * 16 + j % 16] =
-                    if j.is_multiple_of(2) { 0x3f00 } else { 0xbf00 };
+                b[(j / 32 * 4 + k) * 32 + j % 32] =
+                    (if j.is_multiple_of(2) { 0x3f00 } else { 0xbf00 }) + j as u16;
             }
         }
         assert!(!crate::lanes::bf16_product::<false>(
@@ -537,7 +537,7 @@ mod bf16 {
             65
         ));
         for (j, (&x, &y)) in got[..64].iter().zip(&got[65..129]).enumerate() {
-            let value: f32 = if j.is_multiple_of(2) { 2. } else { -2. };
+            let value = (2.0f32 + j as f32 / 64.) * if j.is_multiple_of(2) { 1. } else { -1. };
             assert_eq!(x.to_bits(), value.to_bits());
             assert_eq!(y.to_bits(), (-2. * value).to_bits());
         }
@@ -623,7 +623,7 @@ mod bf16 {
             turn(&a, m, K, &mut turned);
             for i in 0..m.next_multiple_of(PANEL) {
                 for k in 0..K {
-                    let t = &mut turned[at(i, k)];
+                    let t = &mut turned[(i / PANEL * K + k) * PANEL + i % PANEL];
                     if i < m {
                         assert_eq!(t.to_bits(), a[i * K + k].to_bits());
                     } else {
@@ -763,7 +763,7 @@ mod bf16 {
                         for col in j..j + 64 {
                             let mut v = 0.0f32;
                             for k in 0..inner {
-                                let x = wide(b[(col / PANEL * inner + k) * PANEL + col % PANEL]);
+                                let x = wide(b[(col / 32 * inner + k) * 32 + col % 32]);
                                 v = a[i * inner + k].mul_add(x, v);
                             }
                             assert_eq!(

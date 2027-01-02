@@ -42,7 +42,7 @@ simulated-teacher = []
 lattice-inference-core.workspace = true
 lattice-arch = { workspace = true, optional = true }
 lattice-lora.workspace = true
-lattice-fann = { version = "0.24.0", path = "../fann" }
+lattice-fann = { version = "0.25.0", path = "../fann" }
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -67,7 +67,7 @@ safetensors = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 
 # Inference hook and training backward pass (optional — for LoRA adapter injection and gradients)
-lattice-inference = { version = "0.24.0", path = "../inference", optional = true, features = ["f16", "qwen35"] }
+lattice-inference = { version = "0.25.0", path = "../inference", optional = true, features = ["f16", "qwen35"] }
 lattice-model-qwen35 = { workspace = true, optional = true }
 
 [[bin]]

@@ -19,6 +19,13 @@ was: [ADR-014, ADR-015, ADR-017]
 Give an application one async interface that turns texts into vectors, whichever model stands behind it. Load a model
 once. Do not compute the vector of a text again while the cache holds it. Never return fewer vectors than texts.
 
+This record was changed on 2027-01-01, after its rules were read again for where each came from and what it protects.
+
+What changed:
+
+- D8: saved vectors are read back only by a model with the same files and settings. Before, equal revision labels were
+  enough.
+
 ## Context
 
 An application that searches by meaning embeds many short texts, and many of them more than once: names, questions,
@@ -138,15 +145,16 @@ Violated when: a text that was found is computed again, or a request that was an
 ### D8: Saved vectors of Qwen3-Embedding are a second cache, and can be turned off
 
 `QwenModel` keeps its own vectors, and `save_cache` writes them to `~/.lattice/cache`. The name of the file holds the
-model, the dimensions, the normalization where it is not the ordinary one, and the digest of the revision. They are read
-back at the next load only if the revisions of the model and of the tokenizer are known and match. A file that fails its
-check is logged and ignored.
+model, the dimensions and the full name of the vector space (EMB0004), which covers every byte of the weights, the
+tokenizer and the settings. A load reads the file of its own space and no other. A model that was loaded without a full
+name saves nothing and reads nothing back. A file that fails its check is logged and ignored.
 
-An older file whose name holds no revision is read only for a model in the standard place, and only while no new file
-exists. `without_saved_embeddings` turns the reading off. It has to be called before the load starts.
+`without_saved_embeddings` turns the reading off. It has to be called before the load starts.
 
-Violated when: a vector from another revision is returned, or a model from a directory that the caller named reads an
-older file.
+Comes from: a fault in the version before. It compared the revisions of the model and the tokenizer, which are labels
+that somebody wrote or a sample of the file, so changed weights under an old label got the old vectors back.
+
+Violated when: a model returns a saved vector that other files or other settings computed.
 
 ## Alternatives
 
@@ -204,9 +212,9 @@ Paths are relative to `crates/embed/src`.
 - D6 bench `embedding_cache_enabled` in `crates/embed/benches/simd.rs`
 - D6 appendix 01
 - D7 test `service/cached/tests.rs::all_hit_validates_once_without_delegating`
-- D8 test `service/native.rs::persistent_cache_requires_known_revisions_and_managed_legacy`
-- D8 test `service/native.rs::legacy_cache_fallback_requires_absent_new_file_and_propagates_refusals`
-- D8 test `service/native.rs::explicit_directory_can_skip_saved_qwen_embeddings`
+- D8 test `service/native.rs::saved_qwen_embeddings_return_only_to_the_same_files`
+- D8 test `service/native.rs::saved_embeddings_path_needs_a_full_identity_and_names_all_that_decides_a_vector`
+- D8 test `service/native/identity/qwen_tests.rs::ordered_l2_separates_qwen_identities_and_saved_embeddings`
 - D8 test `service/native.rs::saved_embeddings_freeze_after_cancelled_load`
 
 ## Open

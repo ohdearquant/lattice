@@ -360,6 +360,11 @@ role = "policy-check"
 supervision = "none"
 
 [[entry]]
+path = "scripts/bench_embedding_cpu.py"
+role = "measurement"
+supervision = "both-locks"
+
+[[entry]]
 path = "scripts/bench_gate_math.py"
 role = "consumer"
 supervision = "none"

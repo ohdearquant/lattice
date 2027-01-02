@@ -10,16 +10,16 @@ document and the script ever disagree, derive the order from the path dependenci
 `scripts/publish.sh` holds the order, and `make publish` runs it. A crate is published after every
 crate it depends on, and the script waits for crates.io to index each tier:
 
-1. `lattice-lora`, `lattice-transport`, `lattice-simd`, `lattice-inference-core`
-2. `lattice-fann`, `lattice-tokenizer`, `lattice-weights`, then `lattice-grammar`,
-   `lattice-metal-runtime`, `lattice-model-io`
+1. `lattice-lora`, `lattice-transport`, `lattice-simd`, `lattice-encoder`, `lattice-inference-core`
+2. `lattice-fann`, `lattice-encoder-embeddinggemma2`, `lattice-tokenizer`, `lattice-weights`, then
+   `lattice-grammar`, `lattice-metal-runtime`, `lattice-model-io`
 3. `lattice-arch`
 4. `lattice-quant`, `lattice-compute`
 5. `lattice-forecast` and the model crates, then `lattice-router`, `lattice-backward`
 6. `lattice-inference`
 7. `lattice-embed`, `lattice-tune`, `lattice-serve`
 
-That is 27 crates. Crates with `publish = false` stay in the repository. When a crate gains a
+That is 29 crates. Crates with `publish = false` stay in the repository. When a crate gains a
 dependency on another crate of the workspace, derive the order again from the manifests.
 
 ## Pre-release
@@ -45,6 +45,8 @@ documentation says about them, so also check these against the code being releas
 - [ ] `docs/capability-matrix.md` and `docs/cli-tools.md`: every `lattice` command.
 - [ ] `docs/serve-http-api.md`: every HTTP route.
 - [ ] `docs/getting-started.md`: the install commands, feature flags and the `lattice-embed` version.
+- [ ] `docs/performance.md`: measured on the code of this release, or the previous rows kept with their
+      version and date.
 - [ ] `docs/ROADMAP.md`: what this release finished is no longer listed as next.
 - [ ] `docs/releases/v{VERSION}.md`: written, with the breaking changes first.
 
@@ -58,7 +60,7 @@ git status  # must be clean
 # 2. Version already bumped? Verify:
 grep '^version' Cargo.toml               # should show {VERSION}
 grep 'version = "' crates/*/Cargo.toml crates/models/*/Cargo.toml   # internal path deps match
-grep -nE 'lattice-embed = ' README.md docs/getting-started.md       # major.minor of this release
+grep -nE 'lattice-embed = ' README.md docs/getting-started.md crates/embed/README.md   # major.minor of this release
 
 # 3. Full CI
 make ci  # fmt + clippy + doc lint + test + release build
@@ -123,6 +125,21 @@ outside the repository. Some tests of `lattice-inference`, `lattice-embed`, `lat
 `lattice-model-qwen35` and `lattice-model-ernie45` open another crate's files or the repository's own files
 when they run, and need the checkout.
 
+### Published weights
+
+The hosted checks have no published weights. These tests need them and are ignored by default. They compare
+EmbeddingGemma 2 from the published checkpoint with the converted file of the encoder, and its vectors on the GPU
+with those on the processor. Run them on a Mac with Apple silicon before every release, from the release commit:
+
+```sh
+cargo run --release -p lattice-model-embeddinggemma2 --example convert_embeddinggemma2_encoder \
+  -- {MODEL_DIR} {CONVERTED}
+EG2_MODEL_DIR={MODEL_DIR} EG2_TOKENIZER={MODEL_DIR}/tokenizer.json EG2_CONVERTED={CONVERTED} \
+  EG2_SHA256=$(shasum -a 256 {CONVERTED} | cut -c1-64) \
+  cargo test --release -p lattice-model-embeddinggemma2 --features metal-gpu \
+  --test eg2_encoder_file -- --include-ignored
+```
+
 ## Normal Publish
 
 ```sh
@@ -179,7 +196,7 @@ need a new version.
 
 - [ ] Verify on GitHub: the `release-binaries` run for `v{VERSION}` succeeded, and the published
       release carries the `lattice` CLI archives for every target and the macOS app.
-- [ ] Verify on crates.io: all 27 crates named in `scripts/publish.sh` show `v{VERSION}`.
+- [ ] Verify on crates.io: all 29 crates named in `scripts/publish.sh` show `v{VERSION}`.
 - [ ] Verify on npm: the main package, the wasm package and every platform package are at `{VERSION}`.
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project.
 - [ ] Close the relevant milestone/issues.

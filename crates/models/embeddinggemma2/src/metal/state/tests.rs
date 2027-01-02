@@ -1,10 +1,10 @@
 //! Kernel-level tests for the EmbeddingGemma 2 Metal state. Every kernel is compared with the CPU
-//! function it replaces. Whole-model parity lives with the model tests.
+//! function it replaces.
 
 use super::*;
 use crate::model::bidirectional_attention;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, rms_norm};
-use lattice_compute::gemma_ops::{gemma4_apply_rope, gemma4_gelu_tanh};
+use lattice_compute::gemma_ops::gemma4_gelu_tanh;
 use lattice_metal_runtime::measurement::gpu_test_lock;
 
 #[test]
@@ -25,27 +25,6 @@ fn skip_without_device() -> bool {
     assert!(!enforce(), "Metal device required under enforcement");
     eprintln!("SKIP embeddinggemma2 Metal: no Metal device");
     true
-}
-
-#[test]
-fn a_wrapped_weight_reads_the_host_pages_and_keeps_them() {
-    let _gpu = gpu_test_lock();
-    if skip_without_device() {
-        return;
-    }
-    let Some(device) = Device::system_default() else {
-        return;
-    };
-    let storage = WeightStorage::from_vec(vec![0.5, -1.0, 2.0]).expect("storage");
-    let mut keep = Vec::new();
-    let buffer = wrap(&device, &storage, "wrap test", &mut keep).expect("wraps in place");
-    assert_eq!(
-        buffer.contents().cast::<f32>().cast_const(),
-        storage.as_ptr()
-    );
-    assert_eq!(as_f32(&buffer, 3).expect("view"), &[0.5, -1.0, 2.0]);
-    assert_eq!(keep.len(), 1);
-    assert!(Arc::ptr_eq(&keep[0], &storage));
 }
 
 struct Lcg(u64);
@@ -114,12 +93,11 @@ fn run_attention(
     seq: usize,
     heads: usize,
     kv_heads: usize,
-    window: Option<usize>,
 ) -> Vec<f32> {
     let (qb, kb, vb) = (kit.buffer(q, "q"), kit.buffer(k, "k"), kit.buffer(v, "v"));
     let out = kit.empty(seq * heads * head_dim, "out");
     kit.ctx
-        .run(|enc| {
+        .run_timed(|enc| {
             kit.pipelines.attention(
                 enc,
                 head_dim,
@@ -130,7 +108,6 @@ fn run_attention(
                 seq as u32,
                 heads as u32,
                 kv_heads as u32,
-                window.map(|w| w as u32),
             )
         })
         .expect("attention runs");
@@ -138,42 +115,27 @@ fn run_attention(
 }
 
 #[test]
-fn attention_matches_the_cpu_kernel_for_both_head_widths_and_every_window_shape() {
+fn attention_matches_the_cpu_kernel() {
     let _gpu = gpu_test_lock();
     if skip_without_device() {
         return;
     }
-    let kit = kit(&[8, 256, 512]);
-    // Sequence lengths are not multiples of the 8-row query block or of either key tile (8 keys
-    // at width 256, 4 at width 512). 53 positions exceed two query blocks plus the window of 5.
-    let cases: &[(usize, Option<usize>)] = &[
-        (1, None),
-        (1, Some(3)),
-        (37, None),
-        (37, Some(0)),
-        (37, Some(1)),
-        (37, Some(5)),
-        (37, Some(36)),
-        (37, Some(500)),
-        (53, Some(5)),
-        (200, Some(40)),
-        (200, None),
-    ];
-    for head_dim in [8usize, 256, 512] {
+    let kit = kit(&[8, 64]);
+    // Sequence lengths that are not multiples of the 8-row query block or of a key tile.
+    for head_dim in [8usize, 64] {
         for (heads, kv_heads) in [(4usize, 2usize), (4, 1)] {
             for q_scale in [0.15f32, 1.0] {
-                for &(seq, window) in cases {
+                for seq in [1, 37, 200] {
                     let seed = (seq * 31 + head_dim) as u64;
                     let q = rand_vec(seq * heads * head_dim, seed, q_scale);
                     let k = rand_vec(seq * kv_heads * head_dim, seed + 1, 1.0);
                     let v = rand_vec(seq * kv_heads * head_dim, seed + 2, 1.0);
-                    let got =
-                        run_attention(&kit, head_dim, &q, &k, &v, seq, heads, kv_heads, window);
+                    let got = run_attention(&kit, head_dim, &q, &k, &v, seq, heads, kv_heads);
                     let want =
-                        bidirectional_attention(&q, &k, &v, seq, heads, kv_heads, head_dim, window);
+                        bidirectional_attention(&q, &k, &v, seq, heads, kv_heads, head_dim, None);
                     assert_close(
                         &format!(
-                            "attention hd={head_dim} heads={heads}/{kv_heads} q_scale={q_scale} seq={seq} window={window:?}"
+                            "attention hd={head_dim} heads={heads}/{kv_heads} q_scale={q_scale} seq={seq}"
                         ),
                         &got,
                         &want,
@@ -194,108 +156,27 @@ fn bump(values: &mut [f32], pos: usize, per_position: usize) {
 }
 
 #[test]
-fn the_window_contributes_at_distance_w_and_not_at_w_plus_one_in_both_directions() {
+fn attention_sees_later_keys() {
     let _gpu = gpu_test_lock();
     if skip_without_device() {
         return;
     }
-    let kit = kit(&[256, 512]);
-    let (seq, heads, kv_heads, window, row) = (21usize, 4usize, 2usize, 3usize, 10usize);
-    for head_dim in [256usize, 512] {
-        let q = rand_vec(seq * heads * head_dim, 5, 0.15);
-        let k = rand_vec(seq * kv_heads * head_dim, 6, 1.0);
-        let v = rand_vec(seq * kv_heads * head_dim, 7, 1.0);
-        let per_position = kv_heads * head_dim;
-        let base = run_attention(
-            &kit,
-            head_dim,
-            &q,
-            &k,
-            &v,
-            seq,
-            heads,
-            kv_heads,
-            Some(window),
-        );
-        let width = heads * head_dim;
-        let row_of = |out: &[f32]| out[row * width..(row + 1) * width].to_vec();
-        for (key, inside) in [
-            (row + window, true),
-            (row + window + 1, false),
-            (row - window, true),
-            (row - window - 1, false),
-        ] {
-            let mut bumped = v.clone();
-            bump(&mut bumped, key, per_position);
-            let out = run_attention(
-                &kit,
-                head_dim,
-                &q,
-                &k,
-                &bumped,
-                seq,
-                heads,
-                kv_heads,
-                Some(window),
-            );
-            let (before, after) = (row_of(&base), row_of(&out));
-            if inside {
-                let change = before
-                    .iter()
-                    .zip(&after)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
-                assert!(
-                    change > 1e-3,
-                    "hd {head_dim}: key {key} at distance {} must reach row {row} (change {change})",
-                    key.abs_diff(row)
-                );
-            } else {
-                assert!(
-                    before
-                        .iter()
-                        .zip(&after)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "hd {head_dim}: key {key} at distance {} must not reach row {row}",
-                    key.abs_diff(row)
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn attention_is_not_causal_in_a_window_or_over_the_whole_sequence() {
-    let _gpu = gpu_test_lock();
-    if skip_without_device() {
-        return;
-    }
-    let kit = kit(&[256, 512]);
-    let (seq, heads, kv_heads, row) = (21usize, 4usize, 2usize, 6usize);
-    for head_dim in [256usize, 512] {
-        let q = rand_vec(seq * heads * head_dim, 15, 0.15);
-        let k = rand_vec(seq * kv_heads * head_dim, 16, 1.0);
-        let v = rand_vec(seq * kv_heads * head_dim, 17, 1.0);
-        let per_position = kv_heads * head_dim;
-        let width = heads * head_dim;
-        for (window, later_key) in [(None, 18usize), (Some(4usize), row + 4), (Some(4), row + 1)] {
-            let base = run_attention(&kit, head_dim, &q, &k, &v, seq, heads, kv_heads, window);
-            let mut bumped = v.clone();
-            bump(&mut bumped, later_key, per_position);
-            let out = run_attention(
-                &kit, head_dim, &q, &k, &bumped, seq, heads, kv_heads, window,
-            );
-            let change = base[row * width..(row + 1) * width]
-                .iter()
-                .zip(&out[row * width..(row + 1) * width])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
-            assert!(
-                change > 1e-3,
-                "hd {head_dim} window {window:?}: a later key {later_key} must change row {row}"
-            );
-        }
-    }
+    let kit = kit(&[64]);
+    let (head_dim, seq, heads, kv_heads, row) = (64usize, 21usize, 4usize, 2usize, 6usize);
+    let q = rand_vec(seq * heads * head_dim, 15, 0.15);
+    let k = rand_vec(seq * kv_heads * head_dim, 16, 1.0);
+    let v = rand_vec(seq * kv_heads * head_dim, 17, 1.0);
+    let width = heads * head_dim;
+    let base = run_attention(&kit, head_dim, &q, &k, &v, seq, heads, kv_heads);
+    let mut bumped = v.clone();
+    bump(&mut bumped, 18, kv_heads * head_dim);
+    let out = run_attention(&kit, head_dim, &q, &k, &bumped, seq, heads, kv_heads);
+    let change = base[row * width..(row + 1) * width]
+        .iter()
+        .zip(&out[row * width..(row + 1) * width])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(change > 1e-3, "key 18 must change row {row} ({change})");
 }
 
 /// One output row in f64: attention of query `i` over every key it may see, for every head.
@@ -307,18 +188,13 @@ fn oracle_row(
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
-    window: Option<usize>,
     i: usize,
 ) -> Vec<f64> {
     let mut out = vec![0f64; heads * head_dim];
     for h in 0..heads {
         let kv = h / (heads / kv_heads);
-        let keys: Vec<usize> = (0..seq)
-            .filter(|&j| window.is_none_or(|w| i.abs_diff(j) <= w))
-            .collect();
-        let scores: Vec<f64> = keys
-            .iter()
-            .map(|&j| {
+        let scores: Vec<f64> = (0..seq)
+            .map(|j| {
                 (0..head_dim)
                     .map(|d| {
                         f64::from(q[(i * heads + h) * head_dim + d])
@@ -330,7 +206,7 @@ fn oracle_row(
         let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
         let total: f64 = weights.iter().sum();
-        for (&j, w) in keys.iter().zip(&weights) {
+        for (j, w) in weights.iter().enumerate() {
             for d in 0..head_dim {
                 out[h * head_dim + d] +=
                     w / total * f64::from(v[(j * kv_heads + kv) * head_dim + d]);
@@ -341,40 +217,32 @@ fn oracle_row(
 }
 
 #[test]
-fn attention_at_the_longest_published_sequence_matches_a_row_oracle() {
+fn attention_over_a_long_sequence_matches_a_row_oracle() {
     let _gpu = gpu_test_lock();
     if skip_without_device() {
         return;
     }
-    let kit = kit(&[256, 512]);
-    // 8473 is the token count of the longest published input; it is not a multiple of the query
-    // block or of any key tile. Rows at both ends, around the middle and in the last block are
-    // checked against an f64 oracle, since a full CPU reference at this length is out of reach.
+    let head_dim = VISION_HEAD_DIM;
+    let kit = kit(&[head_dim]);
+    // 8473 is not a multiple of the query block or of any key tile. Rows at both ends, around the
+    // middle and in the last block are checked against an f64 oracle, since a full CPU reference at
+    // this length is out of reach.
     let (seq, heads, kv_heads) = (8473usize, 4usize, 2usize);
-    let rows = [0usize, 1, 7, 8, 4000, 4236, 8464, 8471, 8472];
-    for head_dim in [256usize, 512] {
-        for (q_scale, window) in [(0.15f32, None), (0.15, Some(512usize)), (1.0, None)] {
-            let seed = 900 + head_dim as u64;
-            let q = rand_vec(seq * heads * head_dim, seed, q_scale);
-            let k = rand_vec(seq * kv_heads * head_dim, seed + 1, 1.0);
-            let v = rand_vec(seq * kv_heads * head_dim, seed + 2, 1.0);
-            let out = run_attention(&kit, head_dim, &q, &k, &v, seq, heads, kv_heads, window);
-            let width = heads * head_dim;
-            let mut worst = 0f64;
-            for &i in &rows {
-                let want = oracle_row(&q, &k, &v, seq, heads, kv_heads, head_dim, window, i);
-                for (g, w) in out[i * width..(i + 1) * width].iter().zip(&want) {
-                    worst = worst.max((f64::from(*g) - w).abs());
-                }
+    for q_scale in [0.15f32, 1.0] {
+        let q = rand_vec(seq * heads * head_dim, 900, q_scale);
+        let k = rand_vec(seq * kv_heads * head_dim, 901, 1.0);
+        let v = rand_vec(seq * kv_heads * head_dim, 902, 1.0);
+        let out = run_attention(&kit, head_dim, &q, &k, &v, seq, heads, kv_heads);
+        let width = heads * head_dim;
+        let mut worst = 0f64;
+        for i in [0usize, 1, 7, 8, 4000, 4236, 8464, 8471, 8472] {
+            let want = oracle_row(&q, &k, &v, seq, heads, kv_heads, head_dim, i);
+            for (g, w) in out[i * width..(i + 1) * width].iter().zip(&want) {
+                worst = worst.max((f64::from(*g) - w).abs());
             }
-            eprintln!(
-                "attention seq={seq} hd={head_dim} q_scale={q_scale} window={window:?}: max abs diff {worst:e}"
-            );
-            assert!(
-                worst < 5e-5,
-                "seq {seq} hd {head_dim} q_scale {q_scale} window {window:?}: differs from the oracle by {worst}"
-            );
         }
+        eprintln!("attention seq={seq} q_scale={q_scale}: max abs diff {worst:e}");
+        assert!(worst < 5e-5, "q_scale {q_scale}: differs by {worst}");
     }
 }
 
@@ -405,7 +273,7 @@ fn gelu_mul_matches_the_cpu_exact_tanh_gelu() {
         let gate = kit.buffer(&x, "gate");
         let other_buffer = kit.buffer(&other, "other");
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines
                     .gelu_mul(enc, &gate, &other_buffer, count as u32);
                 Ok(())
@@ -436,7 +304,7 @@ fn value_norm_matches_the_cpu_unweighted_rms_norm() {
         rms_norm(&mut want, &vec![1.0; width], width, eps);
         let buffer = kit.buffer(&x, "x");
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines
                     .norm_noweight(enc, &buffer, rows as u32, width as u32, eps);
                 Ok(())
@@ -450,33 +318,6 @@ fn value_norm_matches_the_cpu_unweighted_rms_norm() {
             5e-6,
         );
     }
-}
-
-#[test]
-fn scale_matches_the_cpu_product_exactly() {
-    let _gpu = gpu_test_lock();
-    if skip_without_device() {
-        return;
-    }
-    let kit = kit(&[]);
-    let count = 1001;
-    let x = rand_vec(count, 41, 2.0);
-    let factor = 0.883_883_5f32;
-    let buffer = kit.buffer(&x, "x");
-    kit.ctx
-        .run(|enc| {
-            kit.pipelines.scale(enc, &buffer, factor, count as u32);
-            Ok(())
-        })
-        .expect("scale runs");
-    let want: Vec<f32> = x.iter().map(|v| v * factor).collect();
-    let got = read_f32(&buffer, count).expect("read back");
-    assert!(
-        got.iter()
-            .zip(&want)
-            .all(|(g, w)| g.to_bits() == w.to_bits()),
-        "scale differs from the CPU product"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -507,7 +348,7 @@ fn the_reused_matmul_matches_the_cpu_matmul_including_a_weight_offset() {
             kit.empty(m * n, "c"),
         );
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines.matmul(
                     enc,
                     &ab,
@@ -578,7 +419,7 @@ fn the_matrix_matmul_matches_the_cpu_matmul_on_edge_tiles_and_falls_back_off_its
             kit.empty(m * n, "c"),
         );
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines.matmul_matrix(
                     enc,
                     &ab,
@@ -630,7 +471,7 @@ fn the_matrix_attention_matches_the_cpu_kernel_on_partial_tiles_and_peaked_score
                 );
                 let out = kit.empty(seq * heads * head_dim, "out");
                 kit.ctx
-                    .run(|enc| {
+                    .run_timed(|enc| {
                         kit.pipelines.attention_matrix(
                             enc,
                             head_dim,
@@ -676,7 +517,7 @@ fn the_reused_weighted_rms_norm_uses_the_weight_as_given() {
         rms_norm(&mut want, &weight, width, eps);
         let (xb, wb) = (kit.buffer(&x, "x"), kit.buffer(&weight, "w"));
         kit.ctx
-            .run(|enc| {
+            .run_timed(|enc| {
                 kit.pipelines
                     .norm(enc, &xb, &wb, rows as u32, width as u32, eps);
                 Ok(())
@@ -688,56 +529,6 @@ fn the_reused_weighted_rms_norm_uses_the_weight_as_given() {
             &want,
             1e-6,
             5e-6,
-        );
-    }
-}
-
-#[test]
-fn the_reused_rope_matches_the_cpu_stride_half_rotation_at_both_thetas() {
-    let _gpu = gpu_test_lock();
-    if skip_without_device() {
-        return;
-    }
-    let kit = kit(&[]);
-    let (tokens, heads) = (19usize, 4usize);
-    for (head_dim, theta) in [(256usize, 1.0e4f64), (512, 1.0e6)] {
-        let x = rand_vec(tokens * heads * head_dim, 71, 1.0);
-        let inv_freq = gemma4_rope_inv_freq(head_dim, theta, None);
-        let positions: Vec<u32> = (0..tokens as u32).collect();
-        let (cos, sin) = gemma4_rope_cos_sin(&inv_freq, &positions);
-        let mut want = x.clone();
-        gemma4_apply_rope(&mut want, &cos, &sin, tokens, heads, head_dim);
-        let half = head_dim / 2;
-        let compact = |full: &[f32]| -> Vec<f32> {
-            full.chunks_exact(head_dim)
-                .flat_map(|row| row[..half].iter().copied())
-                .collect()
-        };
-        let (xb, cb, sb) = (
-            kit.buffer(&x, "x"),
-            kit.buffer(&compact(&cos), "cos"),
-            kit.buffer(&compact(&sin), "sin"),
-        );
-        kit.ctx
-            .run(|enc| {
-                kit.pipelines.rope(
-                    enc,
-                    &xb,
-                    &cb,
-                    &sb,
-                    tokens as u32,
-                    heads as u32,
-                    head_dim as u32,
-                );
-                Ok(())
-            })
-            .expect("rope runs");
-        assert_close(
-            &format!("rope head_dim={head_dim} theta={theta}"),
-            &read_f32(&xb, x.len()).expect("read back"),
-            &want,
-            2e-6,
-            0.0,
         );
     }
 }
@@ -758,7 +549,7 @@ fn the_reused_copy_and_add_are_exact() {
         kit.empty(count, "c"),
     );
     kit.ctx
-        .run(|enc| {
+        .run_timed(|enc| {
             kit.pipelines.copy(enc, &ab, &cb, count as u32);
             kit.pipelines.add(enc, &bb, &cb, count as u32);
             Ok(())
@@ -773,43 +564,6 @@ fn the_reused_copy_and_add_are_exact() {
             .all(|(g, w)| g.to_bits() == w.to_bits()),
         "copy then add differs from the CPU sum"
     );
-}
-
-// ---------------------------------------------------------------------------
-// Validation (no device needed)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn a_head_width_the_attention_kernel_cannot_map_is_rejected_before_any_device_access() {
-    let config = |head_dim: usize| {
-        let json = format!(
-            r#"{{
-              "vocab_size": 32, "hidden_size": 8, "intermediate_size": 16,
-              "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
-              "head_dim": {head_dim}, "hidden_size_per_layer_input": 6, "embedding_dim": 10,
-              "rms_norm_eps": 1e-6, "sliding_window": 2,
-              "layer_types": ["sliding_attention", "full_attention"],
-              "hidden_activation": "gelu_pytorch_tanh",
-              "rope_parameters": {{
-                "full_attention": {{"rope_theta": 1000.0, "rope_type": "default"}},
-                "sliding_attention": {{"rope_theta": 100.0, "rope_type": "default"}}
-              }}
-            }}"#
-        );
-        EmbeddingGemma2Config::from_config_json_str(&json).expect("config parses")
-    };
-    validate_config(&config(8)).expect("a width of 8 is supported");
-    for head_dim in [2usize, 6] {
-        match validate_config(&config(head_dim)) {
-            Err(InferenceError::InvalidInput(reason)) => {
-                assert!(
-                    reason.contains("multiple of 4"),
-                    "wrong rejection: {reason}"
-                );
-            }
-            other => panic!("head_dim {head_dim} must be rejected, got {other:?}"),
-        }
-    }
 }
 
 #[test]

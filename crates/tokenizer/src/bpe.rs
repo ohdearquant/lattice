@@ -426,7 +426,7 @@ impl BpeTokenizer {
             .copied()
             .filter(|id| !added_render.contains_key(id))
             .collect();
-        let merge_ranks = merges.map(merge::build_ranks);
+        let merge_ranks = merges.as_deref().map(merge::build_ranks).transpose()?;
 
         let mut special_tokens = added_tokens;
         // A zero-length special token would match at every position

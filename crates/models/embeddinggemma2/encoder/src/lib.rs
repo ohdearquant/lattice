@@ -9,6 +9,8 @@
 
 mod file;
 mod layers;
+mod rows;
+mod tensors;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -22,6 +24,7 @@ pub use lattice_encoder::{
 };
 pub use layers::team::{Extra, Workers, extra_workspace};
 use layers::{Tower, W, Workspace};
+pub use rows::TextLayers;
 use tokenizer::Tables;
 
 /// A verified file and its vector space. A call runs on its caller's thread.
@@ -41,7 +44,7 @@ pub const MAX_INPUT_BYTES: usize = (MAX_PIECES - 2) * PIECE_BYTES;
 
 /// The vector space of the pinned text model.
 pub const LABEL: &str =
-    "google/embeddinggemma-2@f9972ac22e696a105c482202646979e33e4b5a1e text mean 512 bf16 f32 v1";
+    "google/embeddinggemma-2@f9972ac22e696a105c482202646979e33e4b5a1e text mean 512 bf16 f32 v2";
 
 const QUERY: &str = "task: search result | query: ";
 const PASSAGE: &str = "title: none | text: ";
@@ -114,7 +117,7 @@ impl Model for Text {
 
     fn sums(&self, ids: &[u32], stop: &mut dyn FnMut() -> bool) -> Result<Option<Vec<f32>>, Error> {
         let scaled = scaled_rows(&self.words, ids)?;
-        model_result(self.tower.sum(&scaled, &mut Workspace::default(), stop))
+        model_result(self.tower.sum(&scaled, W, &mut Workspace::default(), stop))
     }
 }
 
@@ -131,11 +134,14 @@ impl lattice_encoder::Parallel for Text {
         workers: &Self::Workers<'_>,
     ) -> Result<Option<Vec<f32>>, Error> {
         let scaled = scaled_rows(&self.words, ids)?;
-        model_result(self.tower.sum_parallel(&scaled, workers))
+        let sums = self.tower.sum_parallel(&scaled, W, workers, &mut || false);
+        model_result(sums)
     }
 }
 
-fn model_result(value: Result<Vec<f32>, layers::Error>) -> Result<Option<Vec<f32>>, Error> {
+pub(crate) fn model_result(
+    value: Result<Vec<f32>, layers::Error>,
+) -> Result<Option<Vec<f32>>, Error> {
     match value {
         Ok(sum) => Ok(Some(sum)),
         Err(layers::Error::Stopped) => Ok(None),

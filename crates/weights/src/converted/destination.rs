@@ -49,7 +49,15 @@ pub(super) struct Destination {
     root: PathBuf,
     work: PathBuf,
     published: bool,
-    _lock: File,
+    pub(super) lock: File,
+}
+
+impl Drop for Destination {
+    // A child process that another thread is starting holds a copy of the open file until it runs
+    // its program, and closing our copy alone would leave the directory locked until then.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Destination {
@@ -76,7 +84,7 @@ impl Destination {
             root: root.to_owned(),
             work,
             published: true,
-            _lock: handle,
+            lock: handle,
         })
     }
 
@@ -114,7 +122,7 @@ impl Destination {
             root: root.to_owned(),
             work,
             published,
-            _lock: handle,
+            lock: handle,
         };
         dest.record(&root.join("config.json"), layout.config.as_bytes())?;
         Ok(dest)

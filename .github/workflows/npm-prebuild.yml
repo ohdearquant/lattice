@@ -6,6 +6,7 @@ on:
     paths: &npm-inputs
       - 'Cargo.toml'
       - 'crates/embed/**'
+      - 'crates/encoder/**'
       - 'crates/simd/**'
       - 'crates/inference-core/**'
       - 'crates/tokenizer/**'
@@ -18,6 +19,7 @@ on:
       - 'crates/lora/**'
       - 'crates/models/bert/**'
       - 'crates/models/embeddinggemma2/**'
+      - 'crates/models/embeddinggemma2/encoder/**'
       - 'crates/models/qwen3-embedding/**'
       - 'crates/models/qwen35/**'
       - 'npm/lattice-embed-native/**'

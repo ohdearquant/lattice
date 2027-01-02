@@ -199,6 +199,134 @@ fn real_file_checks_roles_count_mean_and_retry() {
     }
 }
 
+#[test]
+#[ignore = "requires the published checkpoint and the converted file with its SHA-256"]
+fn the_published_checkpoint_gives_the_bits_of_the_converted_file() {
+    use lattice_model_embeddinggemma2::model::{
+        EmbeddingGemma2Model, EmbeddingGemma2Part, EmbeddingGemma2Task,
+    };
+
+    let converted = open();
+    let directory = std::env::var_os("EG2_MODEL_DIR").unwrap();
+    let model = EmbeddingGemma2Model::from_model_dir(directory.as_ref()).unwrap();
+    let long = "The release moved to next week, so the dinner on Friday stays. ".repeat(60);
+    let texts = [
+        "team dinner Friday",
+        "What did Anna say about moving the release to next week?",
+        "换行\n和标记<eos> 🐈",
+        "fn main() { println!(\"{}\", 6 * 7); }",
+        &long,
+    ];
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for (role, task) in [
+        (Role::Query, EmbeddingGemma2Task::Query),
+        (Role::Passage, EmbeddingGemma2Task::Document),
+    ] {
+        let vectors = converted.embed(role, &texts, || false).unwrap();
+        let means = converted.means(role, &texts, || false).unwrap();
+        let mut batch = Vec::new();
+        for (i, text) in texts.iter().enumerate() {
+            let text = task.format(text);
+            let ids = model.tokenize(&text).unwrap();
+            assert_eq!(ids, converted.tokenize(role, texts[i]).unwrap());
+            let all = model
+                .encode_parts_at_widths(
+                    &[EmbeddingGemma2Part::Text(text)],
+                    &[512, 768],
+                    &mut || false,
+                )
+                .unwrap();
+            let want = bits(&vectors.rows[i].vector);
+            assert_eq!(bits(&all.embeddings[0]), want);
+            assert_eq!(
+                bits(&all.pre_normalization[..512]),
+                bits(&means.rows[i].values)
+            );
+            assert_eq!(bits(&model.encode_ids(&ids, Some(512)).unwrap()), want);
+            assert_eq!(
+                bits(&model.encode_ids(&ids, None).unwrap()),
+                bits(&all.embeddings[1])
+            );
+            batch.push(ids);
+        }
+        for (row, want) in model
+            .encode_ids_batch(&batch, 512)
+            .unwrap()
+            .iter()
+            .zip(&vectors.rows)
+        {
+            assert_eq!(bits(row), bits(&want.vector));
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[test]
+#[ignore = "requires the published checkpoint and a Metal device"]
+fn the_gpu_agrees_with_the_processor_with_the_published_weights() {
+    use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
+    use lattice_model_embeddinggemma2::model::{EmbeddingGemma2Model, EmbeddingGemma2Task};
+
+    let _gpu = lattice_metal_runtime::measurement::gpu_test_lock();
+    let directory = std::env::var_os("EG2_MODEL_DIR").unwrap();
+    let model = EmbeddingGemma2Model::from_model_dir(directory.as_ref()).unwrap();
+    let mut gpu = MetalEmbeddingGemma2State::new(&model).unwrap();
+    let sentence = "The release moved to next week, so the dinner on Friday stays. ";
+    let batch: Vec<_> = [0, 1, 2, 7, 40, 200]
+        .into_iter()
+        .map(|n| {
+            let text = format!("{}换行\n和标记<eos> 🐈", sentence.repeat(n));
+            model
+                .tokenize(&EmbeddingGemma2Task::Document.format(&text))
+                .unwrap()
+        })
+        .collect();
+    // The fifth takes the quick form. The last is longer than the rows that one command takes.
+    assert!((256..=2048).contains(&batch[4].len()) && batch[5].len() > 2048);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let agrees = |got: &[f32], want: &[f32], tokens: usize, what: &str| {
+        if (256..=2048).contains(&tokens) {
+            let far = got.iter().zip(want).map(|(x, y)| (x - y).abs());
+            let far = far.fold(0f32, f32::max);
+            println!("{what}, {tokens} tokens: {far:.2e}");
+            assert!(far <= 2e-6, "{what}, {tokens} tokens: {far:e}");
+        } else {
+            assert_eq!(bits(got), bits(want), "{what}, {tokens} tokens");
+        }
+    };
+    for width in [512, 768] {
+        let cpu = model.encode_ids_batch(&batch, width).unwrap();
+        let together = model
+            .encode_ids_batch_metal(&mut gpu, &batch, width)
+            .unwrap();
+        for ((ids, want), row) in batch.iter().zip(&cpu).zip(&together) {
+            agrees(row, want, ids.len(), "in a batch");
+            let alone = model
+                .encode_ids_at_widths_metal(&mut gpu, ids, &[width])
+                .unwrap();
+            agrees(&alone[0], want, ids.len(), "alone");
+            assert_eq!(bits(&alone[0]), bits(row), "{} tokens", ids.len());
+        }
+    }
+    // Repeated pieces give nearly equal rows, where the errors of a sum all have one sign. One piece
+    // alone takes the layers with the bits of the processor.
+    for piece in [3, 107, 50_000, 255_999] {
+        for (tokens, other) in [(512, piece), (512, 108), (1024, 108), (2048, 108)] {
+            let mut ids = [piece, other].repeat(tokens / 2);
+            (ids[0], ids[tokens - 1]) = (2, 1);
+            let want = model.encode_ids(&ids, Some(512)).unwrap();
+            let got = model
+                .encode_ids_at_widths_metal(&mut gpu, &ids, &[512])
+                .unwrap();
+            if other == piece {
+                assert_eq!(bits(&got[0]), bits(&want), "piece {piece}");
+            } else {
+                agrees(&got[0], &want, tokens, &format!("piece {piece}"));
+            }
+        }
+    }
+}
+
 struct Loan {
     width: usize,
     refuse: bool,

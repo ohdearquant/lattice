@@ -58,9 +58,8 @@ Recorded:
 
 ## Amendment 4 (2026-10-24)
 
-The maintainer, 2026-10-24: "maybe we should finish a bit more splitting first, I really want the serve to be out
-first, that's not needed in ruvector neither". Read against D9, that moves step 4 (serving) ahead of step 3's remaining
-per-model work. Serving is an
+More of the split is done now, with serving first, because a program that uses the library does not need a server. This
+moves step 4 of D9 (serving) ahead of step 3's remaining per-model work. Serving is an
 application, not a library layer: it calls nearly every model, so it cannot sit below the facade without a cycle. This
 amendment records how it leaves. Evidence: a check-only probe at f6a9b643 (serving modules, `model::serving_runtime` and
 both binaries moved into a new crate) compiled the facade with no errors under its default features minus `serve`, and
@@ -1301,17 +1300,12 @@ including generative models. Studio calls that command. Only `lattice-model-io` 
 
 ## Direction
 
-The project maintainer's direction, 2026-10-18, quoted as given:
+Splitting the inference crate into smaller crates is on the roadmap, done without harm to its public API. The inference crate itself may stay as
+the one place from which everything is reached. It is very large today. The tokenizer is a reasonable first extraction,
+and all extractions follow one written standard.
 
-> add to roadmap, inference crate decomposition, will do those in a harmless fashion in high level public API level,
-> inference crate itself might be the aggragator interface for acceessing stuff. right now inference crate is huge
-
-and, on the tokenizer as the first extraction:
-
-> if you think that's reasonable enough of a scope, sure., we probably want some kind of standard around these,
-
-This ADR is that standard. "Harmless at the public API level" is D1 and D6, "the aggregator interface" is D1 and D7,
-"tokenizer first" is D9.
+This ADR is that standard. The unharmed public API is D1 and D6, the one place is D1 and D7, and the tokenizer as the
+first extraction is D9.
 
 ## Decision summary
 

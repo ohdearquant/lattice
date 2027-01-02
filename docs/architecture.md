@@ -33,7 +33,7 @@ The workspace has 33 crates. "Published" means the crate is on crates.io.
 | [`lattice-model-ernie45`](../crates/models/ernie45/)                           | ERNIE-4.5 decoder and PaddleOCR-VL                          | yes       |
 | [`lattice-forecast`](../crates/forecast/)                                      | Chronos-2, Toto 2.0 and Reverso time-series forecasting     | yes       |
 | [`lattice-encoder-e5-small`](../crates/models/bert/encoder/)                   | multilingual-e5-small on the CPU with no outside packages   | no        |
-| [`lattice-encoder-embeddinggemma2`](../crates/models/embeddinggemma2/encoder/) | EmbeddingGemma 2 text on the CPU with no outside packages   | no        |
+| [`lattice-encoder-embeddinggemma2`](../crates/models/embeddinggemma2/encoder/) | EmbeddingGemma 2 text on the CPU with no outside packages   | yes       |
 
 ### Building blocks
 
@@ -50,7 +50,7 @@ The workspace has 33 crates. "Published" means the crate is on crates.io.
 | [`lattice-inference-core`](../crates/inference-core/) | Shared error type                                                                             | yes       |
 | [`lattice-router`](../crates/router/)                 | Choice of a LoRA adapter for each request                                                     | yes       |
 | [`lattice-backward`](../crates/backward/)             | Gradients for LoRA training                                                                   | yes       |
-| [`lattice-encoder`](../crates/encoder/)               | Kernels, file reading and checks of the encoders without outside packages                     | no        |
+| [`lattice-encoder`](../crates/encoder/)               | Kernels, file reading and checks of the encoders without outside packages                     | yes       |
 | [`lattice-lora`](../crates/lora/)                     | LoRA adapter description and checks                                                           | yes       |
 
 ### Usable on their own
@@ -257,8 +257,9 @@ Modules of `lattice-encoder-e5-small`: `file` (the converted model file), `token
 `forward` (the layers), `write` (the writer, behind a feature).
 
 Modules of `lattice-encoder-embeddinggemma2`: `file` (the converted model file and its word rows),
-`tokenizer` (the model's merges), `layers` (the layers), `write` (the writer, behind a feature). It is
-not published yet.
+`tokenizer` (the model's merges), `layers` (the layers), `rows` (the layers over input rows of the caller),
+`tensors` (the tensors of the published checkpoint), `write` (the writer, behind a feature).
+`lattice-model-embeddinggemma2` runs text on the CPU through `rows`, so both give the same bits.
 
 Key design: one file and one text give the same bits on one backend, and agree within 2e-6 for each number
 between two. The decision record is
@@ -280,17 +281,17 @@ Key design: log-domain throughout (never materializes the Gibbs kernel), pre-all
 
 ## When to Use Which Crate
 
-| Use case                                | Crate                          |
-| --------------------------------------- | ------------------------------ |
-| Generate text embeddings in an app      | `lattice-embed`                |
-| Run a tiny classifier (<5ms)            | `lattice-fann`                 |
-| Build a training loop with distillation | `lattice-tune`                 |
-| Measure embedding distribution drift    | `lattice-transport`            |
-| Embed text without outside packages     | `lattice-encoder-e5-small`     |
-| Add a model                             | a crate under `crates/models/` |
-| Serve models over HTTP                  | `lattice-serve`                |
-| Compare or quantize vectors             | `lattice-simd`                 |
-| Forecast time series                    | `lattice-forecast`             |
+| Use case                                | Crate                             |
+| --------------------------------------- | --------------------------------- |
+| Generate text embeddings in an app      | `lattice-embed`                   |
+| Run a tiny classifier (<5ms)            | `lattice-fann`                    |
+| Build a training loop with distillation | `lattice-tune`                    |
+| Measure embedding distribution drift    | `lattice-transport`               |
+| Embed text without outside packages     | `lattice-encoder-embeddinggemma2` |
+| Add a model                             | a crate under `crates/models/`    |
+| Serve models over HTTP                  | `lattice-serve`                   |
+| Compare or quantize vectors             | `lattice-simd`                    |
+| Forecast time series                    | `lattice-forecast`                |
 
 Which focused crate now defines each `lattice-inference` module, and what stays compatible, is in
 [crate-split.md](crate-split.md).

@@ -7,26 +7,15 @@
 2026-09-25, model prompt adapters (see "Amendment, 2026-09-25: model prompt adapters" under D3)\
 **Crate**: lattice-inference
 
-<!-- deno-fmt-ignore-start -->
-
 ## Context
 
-This record serves an instruction from the maintainer, at the console, 2026-09-15T16:29:56Z:
+This record serves one requirement of the project. Before another model family is added, the present code is optimized
+and refactored in one full pass. The shared forward pipeline comes first: the same pipeline serves both Qwen and
+Gemma 4, so that adding a later model is safe. Then `inference/model` is put in order: the Gemma 4 material gets a
+folder of its own, files with odd names are renamed and reorganized, and the files that are far too long are refactored.
+Qwen3.8 waits until this pass is done.
 
-> 先别qwen38吧，［…］好好的optimize/refactor一遍先把，之前让你们把forward 的那个pipeline给abstract出来的，一直没弄嘛，那个先弄好，确保一样的pipeline可以 serve qwen and gemma 4, 这样我才敢放心的去以后上更多的model。 然后 inference/model整理一下。， gemma4的东西单独放到一个folder里面，然后有些file也看着奇怪可以rename， reorg，然后有些file实在是长的离谱，看看怎么refactor
-
-Rendered in English: hold off on Qwen3.8 for now; do a proper optimize/refactor pass first; the
-forward-pipeline abstraction asked for earlier has still not been done, so do that first and make
-sure the same pipeline can serve Qwen and Gemma 4, so that adding more models later is safe; then
-tidy up `inference/model`, put the Gemma 4 material in its own folder, rename and reorganize the
-files that look odd, and work out how to refactor the ones that are absurdly long.
-
-［…］ marks one elided clause concerning internal work assignment. The complete instruction is held in
-the maintainer's internal record.
-
-<!-- deno-fmt-ignore-end -->
-
-### Instruction-to-decision mapping
+### Requirement-to-decision mapping
 
 - D1 supplies one generation driver for Qwen and Gemma 4, with typed model execution beneath it.
 - R14 groups the Gemma 4 modules into their own folder.
