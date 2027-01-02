@@ -308,8 +308,8 @@ Violated when: the README does not name both.
 
 ## Consequences
 
-- A store of multilingual-e5-small vectors has to be encoded again. [EMB0007](../0007-moving-to-another-model/ADR.md)
-  says how that is done while it is in use.
+- A store of multilingual-e5-small vectors has to be encoded again. See the
+  [steps for a live index](../../../../crates/embed/docs/design.md#changing-the-model-of-a-live-index).
 - An application ships a file of about 550 MB in place of 247 MB.
 - A reader of this crate reads `lattice-encoder` too. Together they are meant to be about as long as the encoder is
   today.

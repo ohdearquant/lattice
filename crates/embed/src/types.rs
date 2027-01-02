@@ -113,7 +113,7 @@ impl VectorNorm {
 
 /// Identifies an embedding space (model + revision + dims + metric + dtype + norm).
 ///
-/// Used for selecting vector store collections, caching, and embedding migration routing.
+/// Identifies the vector space for collections and cache entries.
 /// `canonical_bytes()` produces a stable hash for deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmbeddingKey {

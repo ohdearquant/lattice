@@ -9,12 +9,12 @@ The workspace has 32 crates. "Published" means the crate is on crates.io.
 
 ### Start here
 
-| Crate                                       | What it holds                                                                              | Published |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------ | --------- |
-| [`lattice-embed`](../crates/embed/)         | Embedding service: model list, `NativeEmbeddingService`, cache, re-embedding and migration | yes       |
-| [`lattice-serve`](../crates/serve/)         | The `lattice` command and the HTTP servers                                                 | yes       |
-| [`lattice-inference`](../crates/inference/) | One facade over the model crates and the lower crates, for code that uses several of them  | yes       |
-| [`lattice-tune`](../crates/tune/)           | Training: LoRA adapters, datasets, distillation pipeline, model registry                   | yes       |
+| Crate                                       | What it holds                                                                             | Published |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------- | --------- |
+| [`lattice-embed`](../crates/embed/)         | Embedding service: model list, `NativeEmbeddingService`, cache and vector math            | yes       |
+| [`lattice-serve`](../crates/serve/)         | The `lattice` command and the HTTP servers                                                | yes       |
+| [`lattice-inference`](../crates/inference/) | One facade over the model crates and the lower crates, for code that uses several of them | yes       |
+| [`lattice-tune`](../crates/tune/)           | Training: LoRA adapters, datasets, distillation pipeline, model registry                  | yes       |
 
 ### Models
 
@@ -212,8 +212,6 @@ Wraps the embedding model crates with:
   L2 normalization
 - `EmbeddingModel` enum with all supported variants and metadata (dimensions, token limits,
   query/document instruction prefixes, MRL support)
-- Backfill coordinator for re-embedding existing stores after model changes
-- Migration controller for zero-downtime model swaps
 
 This is the entry point for most applications.
 

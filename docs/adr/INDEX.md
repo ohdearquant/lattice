@@ -37,17 +37,17 @@ successor below and in its old file.
 
 ## lattice-embed (ADR-012 to ADR-019, ADR-121)
 
-| ADR                                               | Title                                                                              |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| [012](ADR-012-simd-strategy.md)                   | Moved to [KRN0001](../decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)         |
-| [013](ADR-013-simd-foundation.md)                 | Moved to [KRN0002](../decisions/KRN-kernels/0002-comparing-vectors/ADR.md)         |
-| [014](ADR-014-embedding-service.md)               | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)       |
-| [015](ADR-015-embedding-cache.md)                 | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)       |
-| [016](ADR-016-model-variants.md)                  | Moved to [EMB0003](../decisions/EMB-embedding/0003-supported-models/ADR.md)        |
-| [017](ADR-017-native-embedding-service.md)        | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)       |
-| [018](ADR-018-quantized-vectors.md)               | Moved to [KRN0002](../decisions/KRN-kernels/0002-comparing-vectors/ADR.md)         |
-| [019](ADR-019-backfill-pipeline.md)               | Moved to [EMB0007](../decisions/EMB-embedding/0007-moving-to-another-model/ADR.md) |
-| [121](ADR-121-ordered-embedding-normalization.md) | Moved to [EMB0004](../decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md)  |
+| ADR                                               | Title                                                                             |
+| ------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [012](ADR-012-simd-strategy.md)                   | Moved to [KRN0001](../decisions/KRN-kernels/0001-choosing-a-kernel/ADR.md)        |
+| [013](ADR-013-simd-foundation.md)                 | Moved to [KRN0002](../decisions/KRN-kernels/0002-comparing-vectors/ADR.md)        |
+| [014](ADR-014-embedding-service.md)               | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)      |
+| [015](ADR-015-embedding-cache.md)                 | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)      |
+| [016](ADR-016-model-variants.md)                  | Moved to [EMB0003](../decisions/EMB-embedding/0003-supported-models/ADR.md)       |
+| [017](ADR-017-native-embedding-service.md)        | Moved to [EMB0002](../decisions/EMB-embedding/0002-embedding-service/ADR.md)      |
+| [018](ADR-018-quantized-vectors.md)               | Moved to [KRN0002](../decisions/KRN-kernels/0002-comparing-vectors/ADR.md)        |
+| [019](ADR-019-backfill-pipeline.md)               | Retired in 0.26. The document store owns the change of index.                     |
+| [121](ADR-121-ordered-embedding-normalization.md) | Moved to [EMB0004](../decisions/EMB-embedding/0004-name-of-a-vector-space/ADR.md) |
 
 ## lattice-fann (ADR-020 to ADR-026)
 

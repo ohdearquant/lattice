@@ -1,9 +1,7 @@
 # lattice-embed architecture
 
-`lattice-embed` turns text into local vector embeddings and provides the supporting pieces
-needed to use those vectors safely: model selection, role-aware caching, SIMD similarity
-operations, and staged migration to a new embedding space. The native path is pure Rust and
-uses `lattice-inference`; it does not depend on an external ML runtime.
+`lattice-embed` produces text embeddings in Rust and provides model selection, role-aware caching
+and SIMD operations for comparing vectors. The application owns the index.
 
 The crate is mostly an unstable implementation layer intended to sit below a higher-level
 consumer. One deliberately narrow exception is the 0.4.x ANN consumer contract: the public
@@ -28,14 +26,9 @@ EmbeddingService  -- query/passage prefix selection --> EmbeddingModel / ModelCo
                                                             |
                                                             v
                                                 simd vector comparison / ANN index
-
-stored vectors <--> migration state machine <--> backfill routing and batch coordination
 ```
 
-The components have intentionally separate responsibilities. The service produces vectors;
-the cache avoids repeated production; SIMD compares vectors after they exist; and migration
-and backfill coordinate a change from one vector space to another. Neither the cache nor a
-service itself decides when an index may cut over to a different model.
+The service produces vectors, the cache reuses them and SIMD kernels compare them.
 
 | Area                             | Module           | Responsibility                                                                                     | Detailed reference                                         |
 | -------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -43,8 +36,6 @@ service itself decides when an index may cut over to a different model.
 | In-memory reuse                  | `cache`          | Sharded LRU and cache-key construction                                                             | This document and [service.md](service.md)                 |
 | Vector arithmetic                | `simd`           | Runtime/compile-time dispatch and exact public operation contracts                                 | [simd.md](../../simd/docs/simd.md)                         |
 | Embedding production             | `service`        | Async API, prompt application, native model lifecycle, and cache wrapper                           | [service.md](service.md)                                   |
-| Migration state                  | `migration`      | Model-swap state machine and progress tracking                                                     | [migration.md](migration.md)                               |
-| Migration execution policy       | `backfill`       | Request/query routing, dual writes, and backfill batches                                           | [backfill.md](backfill.md)                                 |
 | Browser boundary                 | `wasm`           | In-memory BERT bindings and wasm SIMD utility exports                                              | [WebAssembly bindings](#webassembly-bindings)              |
 | Shared values                    | `types`, `error` | Embedding metadata and typed operational failures                                                  | [service.md#error-boundaries](service.md#error-boundaries) |
 
@@ -130,23 +121,20 @@ this keeps it usable by ANN consumers that already have vectors. Numeric rules s
 zero/NaN handling, quantization tiers, and the squared-L2 ordering invariant are part of the
 operation contract and live in [simd.md](../../simd/docs/simd.md) and the public Rust API docs.
 
-## Migration and backfill boundary
+## Changing the model of a live index
 
-Changing an embedding model is a data migration, not a service hot swap. Existing vectors and
-new vectors occupy different spaces, even where their dimensions happen to match. The crate
-separates the state of that migration from the policy used to serve traffic:
+The store owns document versions, writes and deletes. It can check that the new index has
+every current document, even after a restart. A count alone cannot detect two copies of one
+document and a missing copy of another.
 
-- `MigrationController` represents one `MigrationPlan` and records lifecycle transitions and
-  progress without deciding which model should serve any request.
-- `BackfillCoordinator` wraps that state machine and derives document-write, existing-document,
-  and query routes. It also controls backfill batch progression, dual writes, the target query
-  threshold, and the rollback window.
-
-The intended operational progression is to keep searching the legacy index, begin dual-writing
-new documents where configured, backfill old documents into the target index, and move query
-traffic only when the configured coverage condition is met. The target remains a separate index
-until the application considers cutover complete. The state-machine details and routing tables
-are in [migration.md](migration.md) and [backfill.md](backfill.md).
+1. Keep serving the old index. Create a separate index for the new vector space.
+2. Apply writes and deletes to both indexes. Log changes durably so a failed write can be replayed.
+3. Re-embed the old documents. Track each document by ID and revision. Ignore stale results
+   for documents that changed or were deleted while the job ran.
+4. Catch up with the change log and check every live revision. Switch the query encoder and
+   index together only when the new index is complete.
+5. Keep the old index up to date while rollback is possible. To go back, switch both the
+   query encoder and the index back together.
 
 ## WebAssembly bindings
 

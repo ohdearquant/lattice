@@ -13,6 +13,7 @@ workspace version; the workspace release notes are in
 ### Removed
 
 - **Breaking:** the separate crate `lattice-transport` (Sinkhorn solvers, barycenters and drift measures between two sets of vectors) is no longer part of this workspace and gets no release after 0.25.0. It depends on no other lattice crate, so a project that uses it can stay on `lattice-transport = "0.25.0"`. The check of this crate's vectors against its frozen baselines stays and compares each vector by cosine; only the additional Sinkhorn check on BGE-small is gone (#4205).
+- **Breaking:** the modules `migration` and `backfill`, with `MigrationController` and `BackfillCoordinator`. They kept counts and settings for a move of stored vectors to another model and read or wrote no store themselves, so a program that used them does that in its own store code. [The steps](docs/design.md#changing-the-model-of-a-live-index) are in the design notes (#4218, closes #4134 and #4135).
 - **Breaking:** the `local` feature, a no-op that enabled nothing. A manifest that lists `features = ["local"]` for `lattice-embed` drops it (#3098).
 
 ### Added

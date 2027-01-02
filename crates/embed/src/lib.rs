@@ -1,6 +1,6 @@
 //! # lattice-embed
 //!
-//! Pure-Rust local embedding generation, caching, SIMD vector operations, and model migration.
+//! Pure-Rust local embedding generation, caching, and SIMD vector operations.
 //! Most of the crate, including model loading and SIMD dispatch, is **Unstable**; consumers
 //! should normally use it through `lattice-engine`.
 //!
@@ -13,18 +13,16 @@
 //! features up, so one dependant that turns one on does so for the whole build; `cargo tree -e
 //! features` shows which.
 //!
-//! See `docs/design.md` for the architecture, service lifecycle, cache identity, and migration
-//! boundaries; use `docs/INDEX.md` to find subsystem references.
+//! See `docs/design.md` for the architecture, service lifecycle, and cache identity.
+//! See `docs/INDEX.md` for subsystem references.
 
 #![warn(missing_docs)]
 #![allow(clippy::clone_on_copy)]
 
-pub mod backfill;
 mod cache;
 #[cfg(feature = "native")]
 pub mod drift;
 mod error;
-pub mod migration;
 mod model;
 pub mod service;
 pub use lattice_simd as simd;
