@@ -83,7 +83,9 @@ Violated when: one text gives another piece, or a text twice as long takes four 
 ### D3: The vectors are those of the published model, up to rounding
 
 The reference is the Python package `transformers` in 32 bits. Both marks and the words before the text count in the
-mean. Activations are never in 16 bits, because the makers say that they overflow there. The output rows are added in
+mean. No activation is kept in 16 bits, because the makers say that they overflow there. For a long text the graphics
+processor may take the operands of a matrix product as two 16-bit parts each (D8). A value outside their range sends the
+text through the 32-bit path. The output rows are added in
 64 bits and each sum is rounded to 32 bits once. In 32 bits this last step alone moved texts that repeat one piece by up
 to 9.3e-6, which is above the limit below ([appendix 03](appendix/03-sum-of-the-output-rows.md)).
 
@@ -234,23 +236,49 @@ limits of a text are then the work of the caller.
 
 On the graphics processor of an Apple machine `lattice-model-embeddinggemma2` runs the same layers with programs of its
 own. They read the matrices of `TextLayers` where they lie, in 16 bits, so there is no second copy of them. `lattice embed`
-with one short sentence took at most 331 MB there on an Apple M6, where version 0.24 took 1,116 MB. Every sum is
-added in the order of the processor, and the tests compare the two bit by bit, each text alone and in a batch. A sum that
-is not finite is an error on both, whichever columns the caller asked for. D3 promises
-no more than its limit between the two, because another graphics processor can round differently. There is no request to
+with one short sentence took at most 331 MB there on an Apple M6, where version 0.24 took 1,116 MB. A sum that
+is not finite is an error on both, whichever columns the caller asked for. There is no request to
 stop on this path. Up to 2,048 rows are two commands, the first of them one layer. Above that each layer is a command of
 its own, so that the screen is still drawn.
+
+There are two forms of these programs. In the first every operand that is not a weight has 32 bits and every sum is added
+in the order of the processor. The tests compare it with the processor bit by bit, each text alone and in a batch. D3
+promises no more than its limit between the two, because another graphics processor can round differently.
+
+The second form is for a text of 256 to 2,048 pieces on a graphics processor with matrix units. These units multiply two
+16-bit numbers several times as fast as a pair with a 32-bit one. So every operand that is not a weight is two 16-bit
+numbers: the value rounded to 16 bits, and what that misses. In the attention of four layers the second number holds both
+together. What a product returns, every sum and the rows between the layers are in 32 bits.
+A text in this form runs alone, also out of a batch, so its bits do not depend on the texts beside it. The times and the
+distances are in [appendix 04](appendix/04-operands-in-two-parts.md).
+
+- Under 256 pieces and over 2,048 the first form is used. With 100 random pieces the second came to
+  2.32e-6, and no text over 2,048 was measured with it.
+- The product of two operands has three parts that count. The 20 layers with heads of 256 compute all three. The four
+  layers with heads of 512 fold two of the three into one product, which is faster. In the other 20 layers that shortcut
+  went over the limit of D3.
+- A text in which more than half of the rows equal the row before takes the first form. Their errors have one sign and add
+  up in the mean. Without this rule a text that mostly repeats the mark of a picture came to 2.97e-6.
+- A value that 16 bits cannot hold gives an output row that is not finite. The text then runs again in the first form.
+
+The second form is held to the limit of D3 on text, with 512 numbers. What was measured are 75 cuts from 7 files of this
+repository, 280 texts that are half such a file and half one repeated piece, and 35 of two pieces by turns. All lie within
+the limit, the largest with 1.21e-6. The measure is the distance to the processor. Streams of random pieces are no text. Of
+265 of them two lie above the limit, with 2.25e-6 and 2.20e-6. Nothing is promised for such input, nor for a vector of
+another length, which comes from the same form.
 
 Two tests need the published weights and run on no hosted machine. `docs/RELEASE.md` names them under "Published weights",
 to be run on a Mac with Apple silicon before every release. The last run was on an Apple M6 on 2027-01-01.
 
 Comes from: one entry for text is a choice of this record, so that no second way exists that cuts. The words before a text
 are those of the model card. The layers are public because the limit on the memory in D5 is meant for the library too, and
-a second copy of the layers with its own weights would miss it. That holds for the graphics processor too.
+a second copy of the layers with its own weights would miss it. That holds for the graphics processor too. The second form
+comes from a request of 2027-01-01 for records of about 1,000 pieces, and 2,048 at most, each as one vector. Its
+lengths and its parts are those that the measurements of appendix 04 left.
 
 Violated when: a text is encoded by this crate without a role, a request to stop waits for more than one layer on the
-processor, the two crates give different bits for the same pieces on one backend, or the graphics processor gets a copy of
-the matrices.
+processor, the two crates give different bits for the same pieces on one backend, the graphics processor gets a copy of
+the matrices, or a text gets other bits in a batch than alone.
 
 ### D9: The README names the license, and a comparison is made
 
@@ -296,7 +324,8 @@ Violated when: the README does not name both.
 - D8 test
   `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::the_published_checkpoint_gives_the_bits_of_the_converted_file`
 - D8 test
-  `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::the_gpu_gives_the_bits_of_the_processor_with_the_published_weights`
+  `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::the_gpu_agrees_with_the_processor_with_the_published_weights`
+- D8 appendix 04
 - D8 tests `crates/models/embeddinggemma2/src/metal/text/tests.rs`, with made-up weights, from 1 to 2,100 rows
 - D7 test
   `crates/models/embeddinggemma2/tests/eg2_encoder_file.rs::byte_budget_covers_literal_space_markers_and_added_tokens`
@@ -322,6 +351,7 @@ Violated when: the README does not name both.
 | 01  | [01-questions-in-another-language.md](appendix/01-questions-in-another-language.md) | evidence   | 100 facts asked in two languages, for two models         |
 | 02  | [02-limit-against-the-reference.md](appendix/02-limit-against-the-reference.md)     | evidence   | the limit of D3, from the reference in 32 and in 64 bits |
 | 03  | [03-sum-of-the-output-rows.md](appendix/03-sum-of-the-output-rows.md)               | experiment | the last sum in 32 and in 64 bits                        |
+| 04  | [04-operands-in-two-parts.md](appendix/04-operands-in-two-parts.md)                 | experiment | long texts on a graphics processor with matrix units     |
 
 - EmbeddingGemma 2: <https://huggingface.co/google/embeddinggemma-2>
 - Gemma Prohibited Use Policy: <https://ai.google.dev/gemma/prohibited_use_policy>

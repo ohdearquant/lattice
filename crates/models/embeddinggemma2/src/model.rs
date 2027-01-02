@@ -765,8 +765,9 @@ impl EmbeddingGemma2Model {
     /// As [`EmbeddingGemma2Model::encode_ids_batch`], on the GPU through `state`, which must have
     /// been built from this model. Consecutive sequences are packed into shared forward passes of
     /// up to [`PACKED_FORWARD_MAX_TOKENS`] tokens; a longer sequence runs alone. Positions restart
-    /// and attention stays within each sequence, so every embedding has the bits it gets on the
-    /// CPU. Mean pooling and normalization run on the host.
+    /// and attention stays within each sequence, so every embedding has the bits of
+    /// [`EmbeddingGemma2Model::encode_ids_at_widths_metal`] with that single width. Mean pooling and
+    /// normalization run on the host.
     pub fn encode_ids_batch_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
@@ -776,13 +777,13 @@ impl EmbeddingGemma2Model {
         self.check_widths(&[width])?;
         state.check_model(self)?;
         let mut out = Vec::with_capacity(batch.len());
-        for range in packed_ranges(batch) {
+        for range in packed_ranges(batch, state.quick_from()) {
             let pack = &batch[range];
             let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
             let ids: Vec<u32> = pack.iter().flatten().copied().collect();
             let embeddings = self.scaled_embeddings(&ids)?;
             for (sums, tokens) in state
-                .sums(&embeddings, &segments, width)?
+                .quick_sums(&embeddings, &segments, width)?
                 .iter()
                 .zip(segments)
             {
@@ -1089,7 +1090,9 @@ impl EmbeddingGemma2Model {
         self.check_widths(widths)?;
         state.check_model(self)?;
         let combined = self.combine_external_rows(ids, rows)?;
-        self.finish_metal(state, &combined, widths)
+        let width = widths.iter().copied().max().unwrap_or(1);
+        let sums = state.sums(&combined, &[ids.len()], width)?;
+        self.finish(&sums.concat(), ids.len(), widths)
     }
 
     /// Hard-token rows with `rows` scattered over their placeholder positions.
@@ -1136,8 +1139,9 @@ impl EmbeddingGemma2Model {
         state.states(&embeddings)
     }
 
-    /// As [`EmbeddingGemma2Model::encode_ids_at_widths`] and with the same bits, with the text
-    /// layers on the GPU. Mean pooling and normalization run on the host.
+    /// As [`EmbeddingGemma2Model::encode_ids_at_widths`], with the text layers on the GPU. Mean
+    /// pooling and normalization run on the host. [`MetalEmbeddingGemma2State`] says which lengths
+    /// have the bits of the CPU.
     pub fn encode_ids_at_widths_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
@@ -1146,20 +1150,10 @@ impl EmbeddingGemma2Model {
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.check_widths(widths)?;
         state.check_model(self)?;
-        self.finish_metal(state, &self.scaled_embeddings(ids)?, widths)
-    }
-
-    /// One embedding per entry of `widths` of the input rows `rows`, which run on the GPU.
-    fn finish_metal(
-        &self,
-        state: &mut MetalEmbeddingGemma2State,
-        rows: &[f32],
-        widths: &[usize],
-    ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let tokens = rows.len() / self.cfg.hidden_size;
+        let rows = self.scaled_embeddings(ids)?;
         let width = widths.iter().copied().max().unwrap_or(1);
-        let sums = state.sums(rows, &[tokens], width)?;
-        self.finish(&sums.concat(), tokens, widths)
+        let sums = state.quick_sums(&rows, &[ids.len()], width)?;
+        self.finish(&sums.concat(), ids.len(), widths)
     }
 
     /// Token embeddings times `embed_scale`, row-major `[ids.len(), hidden_size]`. Rejects an
@@ -1188,22 +1182,27 @@ impl EmbeddingGemma2Model {
 pub const PACKED_FORWARD_MAX_TOKENS: usize = 1024;
 
 /// Consecutive ranges of `batch` that share one packed forward pass: each holds sequences
-/// totalling at most [`PACKED_FORWARD_MAX_TOKENS`] tokens, except that a longer sequence runs
-/// alone.
-fn packed_ranges(batch: &[Vec<u32>]) -> Vec<std::ops::Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while start < batch.len() {
-        let mut end = start;
-        let mut tokens = 0usize;
-        while end < batch.len()
-            && (end == start || tokens + batch[end].len() <= PACKED_FORWARD_MAX_TOKENS)
-        {
-            tokens += batch[end].len();
-            end += 1;
+/// totalling at most [`PACKED_FORWARD_MAX_TOKENS`] tokens, except that a longer sequence and one of
+/// at least `alone` tokens run alone.
+fn packed_ranges(batch: &[Vec<u32>], alone: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut room = 0;
+    for (at, len) in batch.iter().map(Vec::len).enumerate() {
+        match ranges.last_mut() {
+            Some(range) if len < alone && len <= room => {
+                range.end = at + 1;
+                room -= len;
+            }
+            _ => {
+                ranges.push(at..at + 1);
+                let packs = len < alone;
+                room = if packs {
+                    PACKED_FORWARD_MAX_TOKENS.saturating_sub(len)
+                } else {
+                    0
+                };
+            }
         }
-        ranges.push(start..end);
-        start = end;
     }
     ranges
 }

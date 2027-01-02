@@ -2,7 +2,14 @@
 //!
 //! An explicit backend: it requires macOS and the `metal-gpu` feature. The text layers return the
 //! bits of the CPU path in [`crate::model`] and read the BF16 matrices of the loaded model, so both
-//! processors use one copy. Activations are f32; f16 activations overflow on this model.
+//! processors use one copy. Activations are f32, because f16 activations overflow on this model.
+//!
+//! On a GPU with matrix units a text of 256 to 2,048 tokens takes a quicker way, which gives the units
+//! each f32 operand as two f16 numbers and returns other last bits. In vectors of 512 columns and
+//! length one, no number of a measured text was further than 1.3e-6 from the one of the CPU, and the
+//! limit for text is 2e-6. Vectors of another width come the same way without that limit, and so do
+//! token ids that are no text. A text that mostly repeats one token, and one with a value that f16
+//! cannot hold, get the bits of the CPU.
 //!
 //! Build a state with [`MetalEmbeddingGemma2State::new`] from a loaded
 //! [`EmbeddingGemma2Model`](crate::model::EmbeddingGemma2Model) and run it with
@@ -60,13 +67,17 @@ impl MetalEmbeddingGemma2State {
         Err(unavailable())
     }
 
-    pub(crate) fn sums(
+    pub(crate) fn quick_sums(
         &mut self,
         _rows: &[f32],
         _lengths: &[usize],
         _width: usize,
     ) -> Result<Vec<Vec<f32>>, lattice_inference_core::InferenceError> {
         Err(unavailable())
+    }
+
+    pub(crate) fn quick_from(&self) -> usize {
+        usize::MAX
     }
 
     pub(crate) fn states(
