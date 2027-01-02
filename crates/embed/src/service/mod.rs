@@ -32,7 +32,7 @@ std::thread_local! {
 #[cfg(feature = "service")]
 pub use cached::CachedEmbeddingService;
 #[cfg(any(feature = "service", feature = "qwen35-vision"))]
-pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
+pub use identity::{EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
 #[cfg(feature = "service")]
 pub use native::NativeEmbeddingService;
 #[cfg(feature = "service")]
@@ -196,6 +196,15 @@ impl TokenCount {
     }
 }
 
+/// Processor that ran an embedding model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingBackend {
+    /// CPU transformer forward.
+    Cpu,
+    /// Metal transformer forward.
+    Metal,
+}
+
 /// **Stable**: embeddings returned together with a per-input token report.
 ///
 /// See [`EmbeddingService::embed_with_report`].
@@ -207,6 +216,8 @@ pub struct EmbeddingsWithReport {
     pub embeddings: Vec<Vec<f32>>,
     /// One token count per input, in input order, same length as `embeddings`.
     pub token_counts: Vec<TokenCount>,
+    /// Processor that ran this entire batch, when known. Absent for cached or unreported results.
+    pub backend: Option<EmbeddingBackend>,
 }
 
 impl EmbeddingsWithReport {
@@ -215,6 +226,7 @@ impl EmbeddingsWithReport {
         Self {
             embeddings,
             token_counts,
+            backend: None,
         }
     }
 }

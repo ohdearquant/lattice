@@ -321,6 +321,7 @@ const GEMMA_BACKEND: EmbeddingBackend = if cfg!(all(
 
 #[tokio::test]
 async fn gemma_identified_batch_reports_its_backend_per_vector() {
+    use crate::service::EmbeddingService;
     let _turn = turn().await;
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path()).unwrap();
@@ -340,10 +341,12 @@ async fn gemma_identified_batch_reports_its_backend_per_vector() {
             .all(|value| value.is_finite())
     );
     assert_eq!(output.backends, vec![Some(GEMMA_BACKEND); 2]);
+    let report = model.embed_with_report(&texts, family, role).await.unwrap();
+    assert_eq!(report.backend, Some(GEMMA_BACKEND));
+    assert_eq!(report.embeddings, output.embeddings);
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
     {
         use super::super::block_on;
-        use crate::service::EmbeddingService;
 
         let LoadedModel::EmbeddingGemma2 { embedder, .. } = model.ensure_model().await.unwrap()
         else {
@@ -369,6 +372,7 @@ async fn gemma_identified_batch_reports_its_backend_per_vector() {
         assert_eq!(busy.backends, vec![Some(EmbeddingBackend::Cpu); 2]);
         assert!(output.identity.known_match(&busy.identity));
         assert_eq!(report.token_counts.len(), 2);
+        assert_eq!(report.backend, Some(EmbeddingBackend::Cpu));
         for rows in [&busy.embeddings, &report.embeddings] {
             assert_eq!(rows.len(), output.embeddings.len());
             for (row, expected) in rows.iter().zip(&output.embeddings) {

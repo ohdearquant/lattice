@@ -130,6 +130,7 @@ async fn checked_model_vectors(
         report.token_counts,
         [3, 4, 5].map(|n| TokenCount::new(n, n))
     );
+    assert_eq!(report.backend, Some(EmbeddingBackend::Cpu));
     assert_eq!(report.embeddings.len(), batch.len());
     for (reported, plain) in report.embeddings.iter().zip(&batch) {
         assert!(

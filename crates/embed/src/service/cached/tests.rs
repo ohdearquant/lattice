@@ -550,6 +550,7 @@ async fn embed_with_report_matches_embed_with_role_and_keeps_the_vector_cache() 
         .expect("embed_with_role");
     assert_eq!(report.embeddings, plain);
     assert_eq!(report.token_counts.len(), texts.len());
+    assert_eq!(report.backend, None);
     assert_eq!(
         report.token_counts[1].before_truncation,
         10 + "query: ".len()
@@ -566,6 +567,7 @@ async fn embed_with_report_matches_embed_with_role_and_keeps_the_vector_cache() 
         .expect("embed_with_report again");
     assert_eq!(again.embeddings, plain);
     assert_eq!(again.token_counts, report.token_counts);
+    assert_eq!(again.backend, None);
     assert_eq!(inner.embed_calls.load(Ordering::Relaxed), 1);
     assert_eq!(inner.count_calls.load(Ordering::Relaxed), 2);
 }

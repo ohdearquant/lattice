@@ -153,10 +153,20 @@ counting costs one tokenization per text:
 | Qwen3 Embedding               | Tokenizer length, plus the end token when the model has to append it | Length of the sequence the model embeds, capped at the tokenizer's 2048: the end token is appended, or replaces the last token when the limit is full |
 | EmbeddingGemma 2              | Text tokens plus the beginning and end tokens                        | Capped at 8192 including both wrapping tokens                                                                                                         |
 
-The count paths load the model, because the tokenizer lives with it. `embed_with_report` on
-EmbeddingGemma 2 tokenizes once and embeds those ids. On the BERT and Qwen paths the model's
-encode entry points take text, so the batch is tokenized for the counts and again inside the encode
-call.
+Counting loads the model because it owns the tokenizer. BERT and EmbeddingGemma 2 use the
+tokens they embed for the report. Qwen3 counts separately because its cache takes text.
+
+The report's `backend` names the processor that ran the whole batch. BERT reports CPU.
+EmbeddingGemma 2 reports the processor that returned the vectors, including CPU on a busy or
+failed GPU. Qwen3 and the cache wrapper leave it unset because a batch can include cached rows.
+The constructor also leaves it unset. With `embed --json --token-counts`, the event carries
+`backend` (`cpu` or `metal`) only when known. This field does not affect the vector space.
+
+`embed --help --json` lists the families this binary can run in `families`.
+Text uses `bert` (including E5 and MiniLM), `qwen3-embedding`, or `embeddinggemma2`.
+Qwen3.5 image input needs `qwen35-vision`. The binary lists it only with image decoding.
+For Gemma images check the separate `embeddinggemma-2-images` feature.
+The list describes the build. It cannot tell which files are installed or which processor will run.
 
 `CachedEmbeddingService` forwards `count_tokens` to the wrapped service. `embed_with_report` takes
 its vectors through the cache exactly as `embed_with_role` does and its counts from the wrapped
@@ -401,7 +411,7 @@ same fact in a returned value.
 | Warning                                                               | Returned by                                                                     |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | An input was cut at the token limit                                   | `count_tokens` and `embed_with_report`                                          |
-| A Metal batch failed, or Metal did not start, and the CPU ran instead | `embed_identified`, as the backend of each vector                               |
+| A Metal batch failed, or Metal did not start, and the CPU ran instead | `embed_identified` per vector, `embed_with_report` per EmbeddingGemma 2 batch   |
 | `save_cache` had no full identity to save under                       | `save_cache` returns `0`, without the reason                                    |
 | The saved Qwen vectors were not restored                              | Nothing. `cache_size` is `0` after the load, and the vectors are computed again |
 | A Qwen `inference_config.json` was not valid, and defaults were used  | Nothing                                                                         |

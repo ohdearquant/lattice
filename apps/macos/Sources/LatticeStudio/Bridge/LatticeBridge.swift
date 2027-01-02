@@ -920,7 +920,8 @@ struct EmbedHelp {
     private var identity = false
     private var imageCommand = false
     private(set) var version: String?
-    var gemmaImages: Bool { imageCommand && identity }
+    private(set) var families: [String]?
+    var gemmaImages: Bool { imageCommand && identity && families?.contains("embeddinggemma2") != false }
 
     // An update can replace the binary at the same path, even with a preserved modification date.
     private typealias Revision = (URL, dev_t, ino_t, off_t, Int, Int)
@@ -953,6 +954,7 @@ struct EmbedHelp {
         let schema: String
         let version: String
         let features: [String]
+        let families: [String]?
     }
 
     private static func probe(_ base: LaunchSpec, legacy: Bool = false) async -> EmbedHelp? {
@@ -977,7 +979,7 @@ struct EmbedHelp {
                                            inputJSON: flags.contains("input-json"),
                                            identity: flags.contains("identity"),
                                            imageCommand: flags.contains("embeddinggemma-2-images"),
-                                           version: info.version)
+                                           version: info.version, families: info.families)
                     return
                 }
                 let words = line.split(whereSeparator: \.isWhitespace)

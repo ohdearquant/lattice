@@ -531,12 +531,26 @@ struct EmbedConfig: Equatable {
         let errorDescription: String?
     }
 
+    private var family: String? {
+        switch imageEncoder {
+        case .gemma: return "embeddinggemma2"
+        case .qwen: return "qwen35-vision"
+        case nil:
+            if model == "embeddinggemma-2" { return "embeddinggemma2" }
+            if model.hasPrefix("qwen3-embedding-") { return "qwen3-embedding" }
+            return curatedByID[model]?.purpose == .bert ? "bert" : nil
+        }
+    }
+
     @MainActor
     func prepare(_ base: LaunchSpec?) async throws -> LaunchSpec {
         guard let base else {
             throw InputError(errorDescription: "The embed tool is missing. Install the complete Lattice Studio app.")
         }
         let help = await EmbedHelp.read(base)
+        if let family, let families = help.families, !families.contains(family) {
+            throw InputError(errorDescription: "This embed tool can’t run \(model). Choose another model or install the complete Lattice Studio app.")
+        }
         if imageEncoder == .gemma && !help.gemmaImages {
             throw InputError(errorDescription: "Update Lattice Studio to compare images with EmbeddingGemma 2.")
         }

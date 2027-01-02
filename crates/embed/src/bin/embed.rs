@@ -32,7 +32,9 @@ mod cli {
     use std::time::Instant;
 
     use super::limits::{INPUT_JSON_BYTES, INPUT_JSON_MIB};
-    use lattice_embed::service::{EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
+    use lattice_embed::service::{
+        EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode,
+    };
     use lattice_embed::{
         DEFAULT_MAX_BATCH_SIZE, EmbedError, EmbeddingModel, EmbeddingRole, EmbeddingService,
         NativeEmbeddingService,
@@ -69,6 +71,7 @@ text options:
   --token-counts   With --json, include token_counts in text order. Each row gives
                    before_truncation and embedded, including special tokens.
                    A smaller embedded count means the input was cut.
+                   When known, backend names the processor for the batch (cpu or metal).
   --download-only  Install or verify cached files. Also accepts qwen3.5-0.8b, qwen3.5-2b
                    and decider-0.8b. Snapshot verification does not load a model.
                    Emits @@lattice {{\"ev\":\"download_done\",\"ok\":bool}} with --json.
@@ -105,7 +108,7 @@ common options:
         json: bool,
         identity: bool,
         space: Option<EmbeddingSpaceIdentity>,
-        counts: Option<Vec<lattice_embed::TokenCount>>,
+        counts: Option<(Vec<lattice_embed::TokenCount>, Option<EmbeddingBackend>)>,
         vectors: Option<std::path::PathBuf>,
     }
 
@@ -355,7 +358,7 @@ common options:
                     {
                         return Err(EmbedError::InferenceFailed("invalid token report".into()));
                     }
-                    output.counts = Some(counts);
+                    output.counts = Some((counts, batch.backend));
                     Ok(batch.embeddings)
                 })
         } else {
@@ -447,7 +450,14 @@ common options:
             if output.identity {
                 obj["space"] = output.space_json();
             }
-            if let Some(counts) = output.counts {
+            if let Some((counts, backend)) = output.counts {
+                if let Some(backend) = backend {
+                    obj["backend"] = match backend {
+                        EmbeddingBackend::Cpu => "cpu",
+                        EmbeddingBackend::Metal => "metal",
+                    }
+                    .into();
+                }
                 obj["token_counts"] = counts.into_iter().map(|c| {
                     serde_json::json!({"before_truncation": c.before_truncation, "embedded": c.embedded})
                 }).collect();
@@ -588,15 +598,26 @@ fn main() -> std::process::ExitCode {
     let flags = std::env::args_os().skip(1);
     if flags.len() == 2 && flags.eq(["--help", "--json"].map(std::ffi::OsString::from)) {
         let mut features = vec!["input-json", "token-counts", "identity"];
-        if cfg!(feature = "embeddinggemma2") {
+        if cfg!(all(feature = "embeddinggemma2", feature = "image")) {
             features.push("embeddinggemma-2-images");
         }
+        let families = [
+            #[cfg(any(feature = "bert", feature = "serving-support"))]
+            "bert",
+            #[cfg(feature = "embeddinggemma2")]
+            "embeddinggemma2",
+            #[cfg(feature = "qwen3-embedding")]
+            "qwen3-embedding",
+            #[cfg(all(feature = "qwen35-vision", feature = "image"))]
+            "qwen35-vision",
+        ];
         println!(
             "{}",
             serde_json::json!({
                 "schema": "lattice.embed/1",
                 "version": env!("CARGO_PKG_VERSION"),
-                "features": features
+                "features": features,
+                "families": families
             })
         );
         return std::process::ExitCode::SUCCESS;
