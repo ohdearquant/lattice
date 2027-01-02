@@ -49,24 +49,36 @@ fn metal_embeddings_have_the_bits_of_the_cpu_at_every_width() {
     assert_eq!(metal.unwrap(), cpu.unwrap());
 }
 
+/// The layers for long texts give other bits than the CPU, so their lengths are compared with a call
+/// of their own.
 #[test]
-fn metal_batches_have_the_bits_of_the_cpu_across_packs() {
+fn metal_batches_have_the_bits_of_each_text_alone() {
     let _gpu = gpu_test_lock();
     let Some(model) = loaded() else { return };
     let mut state = MetalEmbeddingGemma2State::new(&model).unwrap();
-    // 600 + 500 tokens exceed one pack, and 1,100 exceed it alone.
-    let batch: Vec<_> = [5, 1, 600, 500, 3, 1100, 7]
+    // A long text runs alone, and 255 tokens fit four times in a pack.
+    let batch: Vec<_> = [5, 1, 600, 500, 3, 1100, 7, 255, 255, 255, 255, 2049]
         .into_iter()
         .enumerate()
         .map(|(i, len)| ids_for(len, 2 * i + 3))
         .collect();
     for width in [512, 768] {
         let metal = model.encode_ids_batch_metal(&mut state, &batch, width);
-        assert_eq!(
-            metal.unwrap(),
-            model.encode_ids_batch(&batch, width).unwrap()
-        );
+        let cpu = model.encode_ids_batch(&batch, width).unwrap();
+        for ((ids, metal), cpu) in batch.iter().zip(metal.unwrap()).zip(cpu) {
+            let alone = model.encode_ids_at_widths_metal(&mut state, ids, &[width]);
+            assert_eq!(metal, alone.unwrap()[0], "{} tokens", ids.len());
+            if !(256..=2048).contains(&ids.len()) {
+                assert_eq!(metal, cpu, "{} tokens", ids.len());
+            }
+        }
     }
+    // Rows from elsewhere always get the bits of the CPU.
+    let row = vec![0.5; 512];
+    let rows = [(3, &row[..])];
+    let metal = model.encode_rows_at_widths_metal(&mut state, &batch[2], &rows, &[768, 128]);
+    let cpu = model.encode_rows_at_widths(&batch[2], &rows, &[768, 128], &mut || false);
+    assert_eq!(metal.unwrap(), cpu.unwrap());
     let none = model.encode_ids_batch_metal(&mut state, &[], 512);
     assert!(none.unwrap().is_empty());
     let empty = model.encode_ids_batch_metal(&mut state, &[vec![5], vec![]], 512);

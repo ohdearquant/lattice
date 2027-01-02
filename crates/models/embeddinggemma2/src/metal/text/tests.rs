@@ -87,6 +87,7 @@ fn the_matrix_units_run_where_the_gpu_has_them() {
 
 /// The lengths lie on both sides of a full tile of rows, of a text with its scores in threadgroup
 /// memory, of a block of query rows, of the window, and of where two commands become one per layer.
+/// Some shorter ones follow a longer one, whose buffers they use.
 #[test]
 fn every_length_has_the_bits_of_the_cpu() {
     let _gpu = gpu_test_lock();
@@ -95,7 +96,8 @@ fn every_length_has_the_bits_of_the_cpu() {
     }
     let mut states = states();
     for count in [
-        1, 2, 5, 12, 16, 17, 32, 33, 100, 128, 129, 513, 600, 1024, 1025, 1537, 2048, 2049, 2100,
+        1, 2, 5, 12, 16, 17, 32, 33, 100, 128, 129, 513, 600, 1024, 2048, 12, 1600, 1537, 1025,
+        1024, 33, 2049, 2100,
     ] {
         let rows = rows(count, count as u64);
         let want = [512, 768].map(|width| cpu_sums(&rows, width));
@@ -108,8 +110,8 @@ fn every_length_has_the_bits_of_the_cpu() {
                     "{count} rows, {width}, route {route}"
                 );
             }
-            // Only a pass over more than a pack gives its buffers back.
-            assert_eq!(state.scratch.is_some(), count <= PACKED_FORWARD_MAX_TOKENS);
+            // Only a pass over more than two commands can take gives its buffers back.
+            assert_eq!(state.scratch.is_some(), count <= NEAR as usize);
         }
     }
 }
@@ -139,7 +141,10 @@ fn texts_in_one_pass_do_not_see_each_other() {
     }
     let mut states = states();
     for lengths in [
-        &[33, 991][..],
+        // The buffers of this one stay, and have too little room for what some of the others need.
+        &[2048][..],
+        &[800, 800],
+        &[33, 991],
         &[991, 33],
         &[511, 513],
         &[1, 32, 33, 5, 12, 12, 12, 12, 12, 12],
@@ -160,6 +165,96 @@ fn texts_in_one_pass_do_not_see_each_other() {
             assert!(got == want, "{lengths:?}");
         }
     }
+}
+
+/// The largest difference of one number between two vectors of length one.
+fn distance(a: &[f32], b: &[f32]) -> f64 {
+    let unit = |v: &[f32]| -> Vec<f64> {
+        let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+        v.iter().map(|x| f64::from(*x) / norm).collect()
+    };
+    let pairs = unit(a).into_iter().zip(unit(b));
+    pairs.map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+}
+
+/// The lengths lie at both ends of the range and on both sides of a pack. The second text of each
+/// length repeats one row between two others, so that errors of one sign add up.
+#[test]
+fn a_long_text_is_quick_and_stays_within_the_limit_of_the_cpu() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    for mut state in states() {
+        for count in [255, 256, 257, 600, 1024, 1025, 1536, 2048, 2049] {
+            let quick = state.kernels.units && split::ROWS.contains(&count);
+            let mut same = rows(1, 7).repeat(count);
+            same[..2 * W as usize].copy_from_slice(&rows(2, 8));
+            for (rows, width) in [
+                (rows(count, count as u64), 512),
+                (rows(count, count as u64), 768),
+                (same, 512),
+            ] {
+                let want = pass().sums(&rows, width, &mut || false).unwrap();
+                let got = &state.quick_sums(&rows, &[count], width).unwrap()[0];
+                assert_eq!(bits(got) != bits(&want), quick, "{count} rows, {width}");
+                let far = distance(got, &want);
+                println!("{count} rows, {width}: {far:.2e}");
+                assert!(far <= 2e-6, "{count} rows, {width}: {far:e}");
+            }
+        }
+        assert!(!state.kernels.units || matches!(state.split, Some(Some(_))));
+    }
+}
+
+#[test]
+fn equal_rows_and_several_texts_keep_the_bits_of_the_cpu() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let mut state = TextState::new(pass()).unwrap();
+    let same = rows(1, 3).repeat(300);
+    let got = state.quick_sums(&same, &[300], 512).unwrap();
+    assert!(bits(&got[0]) == cpu_sums(&same, 512));
+    let two = rows(600, 4);
+    let got = state.quick_sums(&two, &[300, 300], 512).unwrap();
+    let (a, b) = two.split_at(300 * W as usize);
+    assert!([&got[0], &got[1]].map(|v| bits(v)) == [a, b].map(|v| cpu_sums(v, 512)));
+    assert!(state.split.is_none());
+}
+
+/// The feed-forward values of the first layer are too large for 16 bits and fit 32.
+#[test]
+fn an_operand_out_of_range_goes_through_32_bits() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let mut seed = 0;
+    let mut large = false;
+    let layers = TextLayers::read_into(Pages::new().unwrap(), |name, shape, _, out| {
+        let first = name.contains("layers.0.") && name.ends_with("up_proj.weight");
+        large |= first;
+        let (middle, spread) = match shape.len() {
+            2 if first => (0.0, 1e6),
+            2 => (0.0, 0.1),
+            _ => (1.0, 0.2),
+        };
+        seed += 1;
+        for (value, v) in out.iter_mut().zip(random(seed)) {
+            *value = ((middle + spread * v).to_bits() >> 16) as u16;
+        }
+        Ok::<_, lattice_encoder_embeddinggemma2::Error>(())
+    });
+    assert!(large);
+    let pass = Arc::new(TextPass::Encoder(layers.unwrap()));
+    let rows = rows(300, 6);
+    let want = pass.sums(&rows, 512, &mut || false).unwrap();
+    let mut state = TextState::new(&pass).unwrap();
+    let got = state.quick_sums(&rows, &[300], 512).unwrap();
+    assert!(bits(&got[0]) == bits(&want));
+    assert!(!state.kernels.units || matches!(state.split, Some(Some(_))));
 }
 
 #[test]
@@ -193,38 +288,41 @@ fn refused_input_leaves_the_state_ready() {
 }
 
 #[test]
-fn buffers_grow_in_steps_up_to_a_full_pack() {
-    let steps = [32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024];
-    for rows in 1..=PACKED_FORWARD_MAX_TOKENS {
+fn buffers_grow_in_steps() {
+    let steps = [
+        32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
+    ];
+    for rows in 1..=NEAR as usize {
         let step = steps.into_iter().find(|&step| step >= rows).unwrap();
         assert_eq!(capacity(rows), step);
     }
-    assert_eq!(capacity(1025), 1025);
+    assert_eq!(capacity(2049), 2049);
 }
 
 #[test]
-fn batches_of_a_long_text_fit_the_shared_buffer() {
-    assert!(striped(usize::MAX, 1).is_none());
-    assert!(striped(EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS + 1, 1).is_none());
+fn packed_has_room_for_each_batch_of_a_long_text() {
+    let all = (2 * F) as usize;
     for n in 1..=EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS {
-        assert!(striped(n, 2).is_none());
+        assert_eq!(packed_values(n, 2), n * all);
+        let room = packed_values(capacity(n), 1);
         if n <= PACKED_FORWARD_MAX_TOKENS {
-            assert!(striped(capacity(n), 1).is_none());
+            assert!(room >= n * all);
             continue;
         }
-        let (words, feed) = striped(n, 1).unwrap();
-        assert_eq!(capacity(n), n);
-        assert!(feed > 0 && feed.is_multiple_of(TILE[1] as usize));
-        assert!(feed * (2 * F) as usize <= words);
-        assert!(words < n * (2 * F) as usize);
-        assert!(n * OUT as usize <= words);
-        for d in [256, 512] {
-            let batch = QUERIES / (4 * d);
-            assert!(batch >= BLOCK && batch.is_multiple_of(BLOCK));
-            assert!(batch.is_multiple_of(TILE[1]));
-            assert!(n * (2 * W) as usize + (batch * 4 * d) as usize <= words);
+        assert!(room >= n * OUT as usize);
+        for heads in [4 * 256, 4 * 512] {
+            let batch = QUERIES / heads;
+            assert!(batch >= BLOCK && batch.is_multiple_of(BLOCK) && batch.is_multiple_of(TILE[1]));
+            let rows = if n <= NEAR as usize {
+                n
+            } else {
+                batch as usize
+            };
+            assert!(n * (2 * W) as usize + rows * heads as usize <= room);
         }
     }
+    let n = EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS + 1;
+    assert_eq!(packed_values(n, 1), n * all);
 }
 
 /// Every output row is finite here, and the sum of the second column is not. It is an error even

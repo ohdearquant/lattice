@@ -1,7 +1,7 @@
 //! The text layers on the GPU, with the bits of `lattice-encoder-embeddinggemma2` on the CPU.
 //!
 //! Every kernel adds the values of a sum in the order of the CPU layers. Both processors read the
-//! matrices from the same memory.
+//! matrices from the same memory. The layers in `split` are quicker and give other bits.
 
 use super::state::{allocate, as_f32, invalid, runtime, upload, write_f32};
 use crate::model::text::TextPass;
@@ -16,8 +16,11 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Libr
 use std::ops::Range;
 use std::sync::Arc;
 
+mod split;
 #[cfg(test)]
 mod tests;
+
+use split::Split;
 
 type Result<T> = std::result::Result<T, InferenceError>;
 
@@ -71,6 +74,8 @@ struct Products {
 
 struct Kernels {
     products: Products,
+    /// True if `products` are those of the matrix units.
+    units: bool,
     first_rows: ComputePipelineState,
     prepare_heads: ComputePipelineState,
     attend_short: ComputePipelineState,
@@ -138,12 +143,14 @@ impl Kernels {
                 warn!("EmbeddingGemma 2 does not use the matrix units of this GPU: {error}");
                 None
             });
+        let units = tensor.is_some();
         let products = match tensor {
             Some(products) => products,
             None => Products::new(device, &library)?,
         };
         Ok(Self {
             products,
+            units,
             first_rows: simd("first_rows")?,
             prepare_heads: simd("prepare_heads")?,
             attend_short: simd("attend_short")?,
@@ -167,49 +174,53 @@ struct Scratch {
     x: Buffer,
     /// The heads of Q, K and V of each row, the two halves of a gated product, or the output rows.
     packed: Buffer,
-    /// How many rows fit in a feed-forward batch when Q and KV are stored separately.
-    batch: Option<usize>,
 }
 
 impl Scratch {
     fn new(device: &Device, rows: usize, texts: usize) -> Result<Self> {
-        let buffer = |name: &str, width: u32| {
-            let count = metal_runtime::elements(name, rows, width as usize, invalid)?;
+        let buffer = |name: &str| {
+            let count = metal_runtime::elements(name, rows, W as usize, invalid)?;
             allocate(device, count, name)
-        };
-        let (packed, batch) = match striped(rows, texts) {
-            Some((words, batch)) => (allocate(device, words, "eg2.packed")?, Some(batch)),
-            None => (buffer("eg2.packed", 2 * F)?, None),
         };
         Ok(Self {
             rows,
-            packed,
-            batch,
-            input: buffer("eg2.input", W)?,
-            hidden: buffer("eg2.hidden", W)?,
-            x: buffer("eg2.x", W)?,
+            input: buffer("eg2.input")?,
+            hidden: buffer("eg2.hidden")?,
+            x: buffer("eg2.x")?,
+            packed: allocate(device, packed_values(rows, texts), "eg2.packed")?,
             angles: upload(device, &TextLayers::positions(rows), "eg2.angles")?,
         })
     }
+
+    /// How many values `packed` holds.
+    fn room(&self) -> usize {
+        self.packed.length() as usize / size_of::<f32>()
+    }
+
+    fn fits(&self, rows: usize, texts: usize) -> bool {
+        self.rows >= rows && self.room() >= packed_values(rows, texts)
+    }
 }
 
-/// Packed values and feed-forward rows per batch. A single long text keeps all
-/// the keys and values but only a batch of queries. After attention the same
-/// buffer holds a whole number of 8-row tiles of the gate and up product.
-fn striped(rows: usize, texts: usize) -> Option<(usize, usize)> {
+/// The values of `packed` for texts of `rows` rows together. One text of more than a pack gets room
+/// for its keys and values and for the queries of a batch, or for all queries up to [`NEAR`] rows.
+fn packed_values(rows: usize, texts: usize) -> usize {
     if texts != 1 || rows <= PACKED_FORWARD_MAX_TOKENS || rows > EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS
     {
-        return None;
+        return rows * (2 * F) as usize;
     }
-    let words = rows * (2 * W) as usize + QUERIES as usize;
-    let tile = TILE[1] as usize;
-    Some((words, words / (2 * F) as usize / tile * tile))
+    let queries = if rows <= NEAR as usize {
+        rows * (4 * W) as usize
+    } else {
+        QUERIES as usize
+    };
+    rows * (2 * W) as usize + queries
 }
 
 /// The rows to make room for: a power of two or the middle between two, from 32 on. A pass over
-/// more than a pack gets what it needs, since its buffers do not stay.
+/// more than [`NEAR`] rows gets what it needs, since its buffers do not stay.
 fn capacity(rows: usize) -> usize {
-    if rows > PACKED_FORWARD_MAX_TOKENS {
+    if rows > NEAR as usize {
         return rows;
     }
     let rows = rows.max(32);
@@ -239,10 +250,12 @@ struct Position {
 pub(super) struct TextState {
     ctx: Context,
     kernels: Kernels,
+    /// Made for the first text that is long enough. `None` inside if this GPU or model cannot.
+    split: Option<Option<Split>>,
     /// The matrices of `pass` in place.
     matrices: Buffer,
     gains: Buffer,
-    /// Kept from call to call up to the rows of a full pack.
+    /// Kept from call to call up to [`NEAR`] rows.
     scratch: Option<Scratch>,
     /// Owns the memory of `matrices`, so it is declared after that buffer and dropped later.
     pass: Arc<TextPass>,
@@ -275,6 +288,7 @@ impl TextState {
             gains: upload(&device, layers.gains(), "eg2.gains")?,
             ctx: Context::new(&device)?,
             kernels,
+            split: None,
             matrices,
             scratch: None,
             pass: Arc::clone(pass),
@@ -285,16 +299,46 @@ impl TextState {
         Arc::ptr_eq(&self.pass, pass)
     }
 
-    /// For each text the sum of its output rows in their first `width` columns. `rows` holds the
-    /// input rows of the texts back to back, and `lengths` how many each text has.
+    /// The least length of a text that gains from a pass of its own in [`TextState::quick_sums`].
+    pub(super) fn quick_from(&self) -> usize {
+        if self.kernels.units && !matches!(self.split, Some(None)) {
+            return *split::ROWS.start();
+        }
+        usize::MAX
+    }
+
+    /// For each text the sum of its output rows in their first `width` columns, with the bits of the
+    /// CPU. `rows` holds the input rows of the texts back to back, and `lengths` how many each text
+    /// has.
     pub(super) fn sums(
         &mut self,
         rows: &[f32],
         lengths: &[usize],
         width: usize,
     ) -> Result<Vec<Vec<f32>>> {
+        self.add_up(rows, lengths, width, false)
+    }
+
+    /// As [`TextState::sums`], but one long text alone goes through the quicker layers of [`split`],
+    /// whose vectors only lie within the limit that holds between two backends.
+    pub(super) fn quick_sums(
+        &mut self,
+        rows: &[f32],
+        lengths: &[usize],
+        width: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.add_up(rows, lengths, width, true)
+    }
+
+    fn add_up(
+        &mut self,
+        rows: &[f32],
+        lengths: &[usize],
+        width: usize,
+        quick: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         let columns = if width <= W as usize { W } else { OUT };
-        self.run(rows, lengths, columns, |mut states| {
+        self.run(rows, lengths, columns, quick, |mut states| {
             lengths
                 .iter()
                 .map(|len| {
@@ -308,9 +352,9 @@ impl TextState {
         })
     }
 
-    /// Every output row of one text.
+    /// Every output row of one text, with the bits of the CPU.
     pub(super) fn states(&mut self, rows: &[f32]) -> Result<Vec<f32>> {
-        self.run(rows, &[rows.len() / W as usize], OUT, |states| {
+        self.run(rows, &[rows.len() / W as usize], OUT, false, |states| {
             finite_sums(states, OUT)?;
             Ok(states.to_vec())
         })
@@ -322,7 +366,8 @@ impl TextState {
         rows: &[f32],
         lengths: &[usize],
         columns: u32,
-        read: impl FnOnce(&[f32]) -> Result<T>,
+        quick: bool,
+        read: impl Fn(&[f32]) -> Result<T>,
     ) -> Result<T> {
         if lengths.is_empty() || lengths.contains(&0) {
             return Err(invalid("cannot embed an empty token sequence"));
@@ -339,25 +384,67 @@ impl TextState {
         if !rows.iter().all(|v| v.is_finite()) {
             return Err(invalid("the input contains a non-finite value"));
         }
+        let wanted = quick
+            && lengths.len() == 1
+            && split::ROWS.contains(&count)
+            && self.kernels.units
+            && !split::one_row_repeated(rows);
         let scratch = match self.scratch.take() {
-            Some(scratch) if scratch.rows >= count => scratch,
+            Some(scratch) if scratch.fits(count, lengths.len()) => scratch,
             old => {
                 drop(old);
                 Scratch::new(&self.ctx.device, capacity(count), lengths.len())?
             }
         };
+        if wanted && self.split.is_none() {
+            let split = Split::new(&self.ctx.device, self.pass.layers()?.gains());
+            self.split = Some(
+                split
+                    .map_err(|error| {
+                        warn!("EmbeddingGemma 2 runs long texts without 16-bit operands: {error}");
+                    })
+                    .ok(),
+            );
+        }
+        let split = self.split.as_ref().and_then(Option::as_ref);
+        let result = match split.filter(|_| wanted) {
+            // An operand out of the range of 16 bits gives an output row that is not finite.
+            Some(split) => self
+                .pass_over(&scratch, rows, lengths, columns, Some(split), &read)?
+                .or_else(|_| self.pass_over(&scratch, rows, lengths, columns, None, &read)?),
+            None => self.pass_over(&scratch, rows, lengths, columns, None, &read)?,
+        }?;
+        if scratch.rows <= NEAR as usize {
+            self.scratch = Some(scratch);
+        }
+        Ok(result)
+    }
+
+    /// Runs every layer, with the kernels of `split` if there are any. The outer error is one of the
+    /// device, the inner one that of `read`.
+    fn pass_over<T>(
+        &self,
+        scratch: &Scratch,
+        rows: &[f32],
+        lengths: &[usize],
+        columns: u32,
+        split: Option<&Split>,
+        read: impl Fn(&[f32]) -> Result<T>,
+    ) -> Result<Result<T>> {
+        let count = rows.len() / W as usize;
         write_f32(&scratch.input, rows)?;
         let mut at = Position { matrix: 0, gain: W };
         let mut encode = |enc: &ComputeCommandEncoderRef, layers: Range<u32>| {
-            self.encode(
-                enc,
-                &scratch,
-                count as u32,
-                lengths,
-                columns,
-                layers,
-                &mut at,
-            )
+            let (m, at) = (count as u32, &mut at);
+            match split {
+                Some(k) => self.encode_split(k, enc, scratch, m, columns, layers.clone(), at),
+                None => self.encode(enc, scratch, m, lengths, columns, layers.clone(), at),
+            }?;
+            if layers.end == LAYERS {
+                self.used_all(at, columns)
+            } else {
+                Ok(())
+            }
         };
         // The GPU starts on the first layer while the others are encoded. A long text gets a command
         // per layer, so no single one keeps the GPU from drawing the screen for long.
@@ -369,11 +456,18 @@ impl TextState {
                 self.ctx.run(|enc| encode(enc, layer..layer + 1))?;
             }
         }
-        let result = read(as_f32(&scratch.packed, count * columns as usize)?)?;
-        if scratch.rows <= PACKED_FORWARD_MAX_TOKENS {
-            self.scratch = Some(scratch);
+        Ok(read(as_f32(&scratch.packed, count * columns as usize)?))
+    }
+
+    /// An error if the last layer did not end with the last matrix and the last gain.
+    fn used_all(&self, at: &Position, columns: u32) -> Result<()> {
+        let layers = self.pass.layers()?;
+        if (at.matrix + (OUT - columns) * W) as usize == layers.matrices().len()
+            && (at.gain + W) as usize == layers.gains().len()
+        {
+            return Ok(());
         }
-        Ok(result)
+        Err(runtime("the layers did not use every weight"))
     }
 
     /// Encodes `layers` of a pass over `m` rows, and the output rows after the last one.
@@ -445,8 +539,14 @@ impl TextState {
             scalar(enc, 4, &gain);
             dispatch(rows, 1, SIMD_LANES);
         };
-        let split = scratch.batch.is_some();
-        let step = scratch.batch.unwrap_or(scratch.rows);
+        // Too little room for all heads of a row at once: the queries go in batches, and so do the
+        // rows of the feed-forward block, in whole tiles.
+        let split = scratch.room() < (m * 2 * F) as usize;
+        let step = if split {
+            scratch.room() / (2 * F) as usize / TILE[1] as usize * TILE[1] as usize
+        } else {
+            m as usize
+        };
         let residual = |first: u32, rows: u32, gain: u32, block: u32| {
             enc.set_compute_pipeline_state(&k.residual);
             bind(enc, 0, x);
@@ -580,15 +680,8 @@ impl TextState {
             residual(0, m, after_heads + 3 * W, 2);
             at.gain = after_heads + 4 * W + 1;
         }
-        if end < LAYERS {
-            return Ok(());
-        }
-        whole(x, x, packed, matrix(W, columns), [columns, W]);
-        let layers = self.pass.layers()?;
-        if (at.matrix + (OUT - columns) * W) as usize != layers.matrices().len()
-            || (at.gain + W) as usize != layers.gains().len()
-        {
-            return Err(runtime("the layers did not use every weight"));
+        if end == LAYERS {
+            whole(x, x, packed, matrix(W, columns), [columns, W]);
         }
         Ok(())
     }

@@ -567,8 +567,10 @@ impl Pipelines {
 /// The layers of one EmbeddingGemma 2 model on the GPU.
 ///
 /// Create it from a loaded model with [`MetalEmbeddingGemma2State::new`] and use it only with that
-/// model, through its methods whose names end in `_metal`. The text layers return the same bits as
-/// on the CPU and read the matrices of the model in place, so a state adds little to its memory.
+/// model, through its methods whose names end in `_metal`. The text layers read the matrices of the
+/// model in place, so a state adds little to its memory. They return the same bits as on the CPU,
+/// but for a text of 256 to 2,048 tokens on a GPU with matrix units. There a number of a vector of
+/// length one differs by at most 2e-6.
 /// The input rows, the mean and the normalization are computed on the host. The caller holds the
 /// machine GPU lock for the whole call when measuring or testing.
 pub struct MetalEmbeddingGemma2State {
@@ -685,6 +687,22 @@ impl MetalEmbeddingGemma2State {
         width: usize,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.text.sums(rows, lengths, width)
+    }
+
+    /// As [`Self::sums`], but one text alone of at least [`Self::quick_from`] tokens can differ from
+    /// the CPU in its last bits.
+    pub(crate) fn quick_sums(
+        &mut self,
+        rows: &[f32],
+        lengths: &[usize],
+        width: usize,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        self.text.quick_sums(rows, lengths, width)
+    }
+
+    /// The least length of a text that is faster alone than in a pass with others.
+    pub(crate) fn quick_from(&self) -> usize {
+        self.text.quick_from()
     }
 
     /// Every output row of one text, `[tokens, embedding_dim]`, checked as in [`Self::sums`].

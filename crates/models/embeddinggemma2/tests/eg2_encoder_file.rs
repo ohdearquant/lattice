@@ -263,7 +263,7 @@ fn the_published_checkpoint_gives_the_bits_of_the_converted_file() {
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 #[test]
 #[ignore = "requires the published checkpoint and a Metal device"]
-fn the_gpu_gives_the_bits_of_the_processor_with_the_published_weights() {
+fn the_gpu_agrees_with_the_processor_with_the_published_weights() {
     use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
     use lattice_model_embeddinggemma2::model::{EmbeddingGemma2Model, EmbeddingGemma2Task};
 
@@ -281,20 +281,43 @@ fn the_gpu_gives_the_bits_of_the_processor_with_the_published_weights() {
                 .unwrap()
         })
         .collect();
-    // The last one is longer than the rows that one command takes.
-    assert!(batch[5].len() > 2048);
+    // The fifth takes the quick form. The last is longer than the rows that one command takes.
+    assert!((256..=2048).contains(&batch[4].len()) && batch[5].len() > 2048);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let agrees = |got: &[f32], want: &[f32], tokens: usize, what: &str| {
+        if (256..=2048).contains(&tokens) {
+            let far = got.iter().zip(want).map(|(x, y)| (x - y).abs());
+            let far = far.fold(0f32, f32::max);
+            println!("{what}, {tokens} tokens: {far:.2e}");
+            assert!(far <= 2e-6, "{what}, {tokens} tokens: {far:e}");
+        } else {
+            assert_eq!(bits(got), bits(want), "{what}, {tokens} tokens");
+        }
+    };
     for width in [512, 768] {
         let cpu = model.encode_ids_batch(&batch, width).unwrap();
         let together = model
             .encode_ids_batch_metal(&mut gpu, &batch, width)
             .unwrap();
         for ((ids, want), row) in batch.iter().zip(&cpu).zip(&together) {
-            assert_eq!(bits(row), bits(want), "{} tokens in a batch", ids.len());
+            agrees(row, want, ids.len(), "in a batch");
             let alone = model
                 .encode_ids_at_widths_metal(&mut gpu, ids, &[width])
                 .unwrap();
-            assert_eq!(bits(&alone[0]), bits(want), "{} tokens alone", ids.len());
+            agrees(&alone[0], want, ids.len(), "alone");
+            assert_eq!(bits(&alone[0]), bits(row), "{} tokens", ids.len());
+        }
+    }
+    // One repeated piece gives nearly equal rows, where the errors of a sum all have one sign.
+    for piece in [3, 107, 50_000, 255_999] {
+        for tokens in [512, 1024, 2048] {
+            let mut ids = vec![piece; tokens];
+            (ids[0], ids[tokens - 1]) = (2, 1);
+            let want = model.encode_ids(&ids, Some(512)).unwrap();
+            let got = model
+                .encode_ids_at_widths_metal(&mut gpu, &ids, &[512])
+                .unwrap();
+            agrees(&got[0], &want, tokens, &format!("piece {piece}"));
         }
     }
 }
