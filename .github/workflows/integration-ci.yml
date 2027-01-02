@@ -80,7 +80,22 @@ jobs:
           sudo apt-get "${options[@]}" update
           sudo apt-get "${options[@]}" install -y ripgrep
           rg --version
-      - run: ./scripts/ci-scoped.sh HEAD^1
+      - name: Check release inputs and affected packages
+        shell: bash
+        run: |
+          # Decide before the scoped checks can skip a change outside the Rust workspace.
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock' npm/ .github/workflows/npm-prebuild.yml scripts/publish.sh README.md \
+            docs/architecture.md docs/capability-matrix.md docs/serve-http-api.md \
+            docs/models.md docs/RELEASE.md docs/getting-started.md ':(glob)docs/releases/v*.md')
+          if [[ -n "$changed" ]]; then
+            cargo metadata --locked --format-version 1 --manifest-path npm/lattice-embed-native/Cargo.toml >/dev/null
+            python3 tests/test_publish_script.py -v
+            python3 tests/test_check_docs_current.py -v
+            python3 -m pip install --target "$RUNNER_TEMP/yaml" --disable-pip-version-check --only-binary=:all: --no-deps "PyYAML==6.0.3"
+            PYTHONPATH="$RUNNER_TEMP/yaml" python3 tests/test_library_dependencies.py -v
+          fi
+          ./scripts/ci-scoped.sh HEAD^1
         env:
           LATTICE_REQUIRE_DENO: '1'
 
