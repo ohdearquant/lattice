@@ -20,6 +20,13 @@ Give vectors a name that says how they were made. An application stores the name
 compare two that were made in different ways. For a store that wants to compute a vector again and get the same bytes,
 offer a way to bring a vector to length one that does not depend on the processor.
 
+This record was changed on 2027-01-02. Each decision now says where it comes from. What changed:
+
+- D1: only two `Full` names show that the files are the same. Two equal `Header` names do not, which D2 already said.
+- D4: a change that computes the same thing and only rounds differently keeps the name. Until now any moved bit gave a new
+  name, and an application had to compute its whole store again for it.
+- D4 and D8: the distance between the processor and the graphics processor is measured for EmbeddingGemma 2.
+
 ## Context
 
 Two vectors can be compared only if the same model made them in the same way. The name of the model and the number of
@@ -42,14 +49,19 @@ never called, and then removed ([appendix 01](appendix/01-sealed-and-never-calle
 
 ### D1: Equal names may be compared, and no name matches nothing
 
-Two vectors with equal names come from the same files, the same settings and the same version of the calculation. That
-is all a name says. It does not say that the vectors are good or that their bytes are equal on another processor (D8).
-It is no protection against somebody who changes a file while it is read.
+Two vectors with equal `Full` names come from the same files, the same settings and the same version of the calculation.
+That is all a name says. It does not say that the vectors are good or that their bytes are equal on another processor
+(D8). It is no protection against somebody who changes a file while it is read.
+
+Two equal `Header` names say the same only if no weight was changed in place (D2). The application has to know that from
+elsewhere, for example because it never writes to the file after the download.
 
 A vector without a name is `Unavailable`, and two of those do not match each other. Nothing else stands in for a name:
 not the name of the model, the number of dimensions, a revision that somebody wrote down, or the time of the load.
 
 Vectors that were stored without a name stay without one. To give them a name they have to be computed again.
+
+Comes from: the instruction. That a missing name matches nothing is a choice of this record, and the tests hold it.
 
 Violated when: a comparison treats two vectors without a name as equal, or an old vector gets a name afterwards.
 
@@ -63,6 +75,9 @@ changed in place is not noticed**, and the documentation of every place that off
 
 The two kinds never match each other, and one is not turned into the other.
 
+Comes from: a changed weight is what the name is for, and the measurement in appendix 02 shows that reading all of them is
+cheap enough to be the default. The cheaper kind is a choice of this record.
+
 Violated when: a caller gets a `Header` name without asking for it, or two names of different kinds are equal.
 
 ### D3: The load fixes the name, and the name stays with the vector
@@ -74,6 +89,8 @@ in memory, or from a directory without a configuration file, has no name.
 The cache of EMB0002 keeps the name beside the vector and drops both together. A batch has a name only if each row
 carries the same one and the service confirms it. A vector that was stored by an ordinary call has no name, and a batch
 that contains it has none. The name of a row that was just computed is never given to a row that was found.
+
+Comes from: the instruction. Without this rule a name would say how some other vector was made. The tests hold it.
 
 Violated when: a vector carries a name that was not fixed by the load that computed it.
 
@@ -92,15 +109,30 @@ that is known. The text, the path of the files and other names of the model are 
 This rests on a prediction: with one name, each processor stays less than 1e-3 away from the same stored vectors,
 measured as 1 minus the cosine. If a model reaches that limit on one kind of processor, the processor goes back into the
 name for that class of models. Four BERT models were measured on arm64 and x86-64 and stay under
-it ([appendix 07](appendix/07-one-name-on-two-processors.md)). The other models are open.
+it ([appendix 07](appendix/07-one-name-on-two-processors.md)). EmbeddingGemma 2 was measured between the processor and the
+graphics processor of an Apple computer, and no number of a vector of text is more than 2e-6
+away ([EMB0009/D8](../0009-embeddinggemma-2-without-packages/ADR.md)). The other models are open.
 
 A change of the code can move vectors although nothing in the table changes. For that each family has an output
-revision, for example `bert-native-output-v3`. A change that moves vectors raises it. No test can find a forgotten one,
-so the description of such a change says which revision it raises or why it raises none. The BERT models went from `v2`
-to `v3` when they got the exact form of GELU.
+revision, for example `bert-native-output-v3`. What decides is whether the model still computes the same thing:
 
-Violated when: a change moves the vectors of a model and its name stays, a setting that was asked for and ignored changes
-the name, or a model reaches the limit on one kind of processor and the processor stays out of its name.
+- It computes something else, for example another activation function, another mean or another way to divide a text. The
+  revision goes up, however small the difference is. The BERT models went from `v2` to `v3` when they got the exact form
+  of GELU, and no comparison with the published model had shown the wrong one.
+- It computes the same and only rounds differently, for example because sums are added in another order. The revision
+  stays. The model is compared with its reference before and after the change, and stays within its limit
+  ([EMB0003/D2](../0003-supported-models/ADR.md), for EmbeddingGemma 2 EMB0009/D3).
+
+No test can find a forgotten revision, so the description of a change that moves vectors says which of the two it is. An
+application that needs equal bytes does not get them from the name (D8).
+
+Comes from: the instruction, for the settings. That the processor stays out of the name rests on the measurements above,
+and the limit of 1e-3 is a choice of this record. The rule for rounding follows from it: one name already covers two
+processors that round differently, so it never stood for equal bits.
+
+Violated when: a model computes something else and its name stays, a name changes for rounding alone, a setting that was
+asked for and ignored changes the name, or a model reaches the limit on one kind of processor and the processor stays out
+of its name.
 
 ### D5: There is one way to write a name
 
@@ -111,6 +143,8 @@ name.
 
 A field that only some models need is written only for them. So a new field gives new names to those models and leaves
 the names of all others alone. A change that would give every model a new name raises the version in the name.
+
+Comes from: a choice of this record. A test holds the bytes, so that stored names stay readable.
 
 Violated when: two places in the code write these bytes, or a new field changes the name of a model that does not use
 it.
@@ -124,6 +158,9 @@ The native service always computes the name at the load. The command line, the H
 the loaders of `lattice-serve` do it only on request, because it costs another pass over the weights. Without the
 request their output is the same as before, byte for
 byte. [Appendix 06](appendix/06-the-name-on-the-command-line-and-over-http.md) gives the form.
+
+Comes from: a choice of this record. The pass over the weights was measured in appendix 02, and clients that read the old
+output exist already.
 
 Violated when: a way to a vector leaves out the name without saying so, or a response changes for a client that did not
 ask.
@@ -142,15 +179,24 @@ It has a name of its own, `l2-ordered-f64-v1`. It is chosen before the load and 
 stays as it is, so no stored vector changes its name. A store that moves to the ordered way computes its vectors again.
 The `StrictEncoder` of EMB0001 always uses it.
 
+Comes from: the instruction, for a store that computes a vector again. Appendix 03 shows that the last step was what
+differed.
+
 Violated when: the ordered way gives other bits on another processor for the same input, or the default changes without
 a new name.
 
 ### D8: Equal bytes are promised only where they were measured
 
 The same bytes come back for an equal name, on the same kind of computing unit and the same path through the processor.
-The ordered way of D7 takes the path out of the last step only. The layers before it still depend on the path. Nobody
-has measured by how much, and between the processor and the graphics processor neither. Until then no text of this
-project promises it.
+The ordered way of D7 takes the path out of the last step only. The layers before it still depend on the path, and
+nobody has measured by how much.
+
+Between the processor and the graphics processor it was measured for text in EmbeddingGemma 2 on Apple silicon
+(EMB0009/D8). Under 256 and over 2,048 pieces the bits were equal, and between them the vectors differ within the limit of
+EMB0009/D3. Another graphics processor can round differently, so that is a result of a test and not a promise. Until more
+is measured no text of this project promises equal bytes across processors.
+
+Comes from: the measurements in appendix 03 and in EMB0009. The rest is not measured, so nothing is promised.
 
 Violated when: a text promises equal bytes across processors for a whole model of `lattice-embed`.
 
@@ -214,14 +260,14 @@ Paths are relative to `crates/embed/src/service`, other crates are named.
 
 - D2: the cost of a load is not measured for a larger file, for weights in several files, or for the other families.
   Issue 3460.
-- D4: the distance between processors is not measured for Qwen3-Embedding and EmbeddingGemma 2, and not between the
-  processor and the graphics processor. Issue 4124.
+- D4: for Qwen3-Embedding no distance is measured, neither between processors nor to the graphics processor. For
+  EmbeddingGemma 2 the one between arm64 and x86-64 is open. Issue 4124.
 - D5: `EncoderIdentity` in `lattice-arch` describes the same settings for a model in memory. It is no name for storing.
   Whether the two become one is not decided. Issue 4121.
 - D6: an image in EmbeddingGemma 2 has no name yet. Issue 4126.
 - D6: a program that calls a model crate directly gets vectors without a name. Issue 4126.
-- D8: the layers on different paths through the processor, and the processor against the graphics processor, are not
-  measured. Issue 4124.
+- D8: the layers on different paths through the processor are not measured, and the graphics processor only for
+  EmbeddingGemma 2. Issue 4124.
 
 ## References
 

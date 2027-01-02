@@ -6,8 +6,8 @@ use lattice_arch::embedding_space::{
     Artifact, ArtifactRole, EmbeddingSpaceDescriptor, IdentityMode, PolicyEntry, PolicyValue,
 };
 
-/// Names the program that computes the vectors. It changes when the same files and settings give
-/// other bits.
+/// Names the program that computes the vectors. It changes when the same files and settings are
+/// used to compute something else, and not when the same calculation rounds differently.
 const REVISION: &str = "embeddinggemma2-native-text-v2";
 
 impl EmbeddingGemma2Model {
