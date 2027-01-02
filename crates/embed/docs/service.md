@@ -283,6 +283,28 @@ This is distinct from `CachedEmbeddingService`'s in-memory LRU. The two can be u
 the outer LRU avoids service calls for repeated application requests, while Qwen can reuse
 model-local work for calls that do reach the native service.
 
+### The first call after a pause
+
+The times of a short text in the release notes are for calls that follow each other. After a pause the
+same call takes longer, because the operating system and the chip save energy. One text of 12 tokens with
+EmbeddingGemma 2 on an Apple M6, median of 20 calls in ms:
+
+| Pause before the call |  CPU | GPU |
+| --------------------- | ---: | --: |
+| none                  |  4.6 | 5.1 |
+| 30 ms                 |  4.9 | 4.2 |
+| 110 ms                | 21.1 | 8.4 |
+| 410 ms                | 28.3 | 8.4 |
+
+On the GPU the cause is its clock. It falls to less than a third after about 100 ms without work, and
+about 20 ms of continuous work bring it back. A short text is over before the clock rises. A text of 200
+tokens took 15.2 ms without a pause and 24.1 ms after 110 ms. No public call in macOS that holds the
+clock was found, and Lattice sends no work only to keep it up.
+
+An application with several pieces of work for the GPU gets short times by sending them without gaps: all
+texts that wait in one batch, and other models right before or after them. Measurements:
+[#4210](https://github.com/ohdearquant/lattice/issues/4210).
+
 ## CachedEmbeddingService
 
 `CachedEmbeddingService<S>` wraps an `Arc<S>` where `S: EmbeddingService`. It owns an
