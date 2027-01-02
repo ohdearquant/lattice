@@ -301,6 +301,8 @@ impl Server {
     fn spawn(model_dir: &Path) -> Self {
         let port = free_loopback_port();
         let child = Command::new(env!("CARGO_BIN_EXE_lattice_serve"))
+            // The test holds the GPU lock; the server it starts cannot hold it as well.
+            .env_remove("LATTICE_METAL_TEST_ENFORCE")
             .arg("--model")
             .arg(model_dir)
             .arg("--port")

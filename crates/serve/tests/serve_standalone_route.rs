@@ -83,6 +83,7 @@ fn checkpoint_dir(config: &[u8], weights_file: &str) -> tempfile::TempDir {
 /// fails the test.
 fn start(model: &Path, extra: &[&str]) -> Run {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lattice_serve"))
+        .env_remove(common::METAL_TEST_ENFORCE_ENV)
         .args(["--host", "127.0.0.1", "--port", "0", "--model"])
         .arg(model)
         .args(extra)
@@ -379,6 +380,7 @@ impl Server {
     fn spawn(model_dir: &Path) -> Self {
         let port = free_loopback_port();
         let child = Command::new(env!("CARGO_BIN_EXE_lattice_serve"))
+            .env_remove(common::METAL_TEST_ENFORCE_ENV)
             .arg("--model")
             .arg(model_dir)
             .arg("--port")
