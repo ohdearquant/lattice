@@ -2,13 +2,14 @@
 import csv
 import io
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from .build import RELEASES, release_error, shutil, snapshot, tree_id
+from .build import RELEASES, release_error, shutil, snapshot, stage, tree_id
 from .records import Different, Incomplete, Unfinished, covered, medians, outside_forward, paired, rotation, verdict
 from .runner import ONNX, OPTIMIZER, Runner, attention, environment, optimizer_record
 
@@ -142,6 +143,55 @@ def copies(root, out):
     require(not refused("again"))
 
 
+def staging(root):
+    """The E5 client follows the model, while dispatch is always in the shared crate."""
+    for release in ("0.23.0", "0.24.0", "0.25.0"):
+        require(release in RELEASES)
+        crates = root / release / "crates"
+        shared = crates / "encoder"
+        split = release == "0.25.0"
+        legacy = release == "0.23.0"
+        encoder = crates / "models/bert/encoder" if split else shared
+        package = "lattice-encoder-e5-small" if split else "lattice-encoder"
+        for path, name in ((shared, "lattice-encoder"), (encoder, package), (crates / "embed", "lattice-embed")):
+            (path / "src").mkdir(parents=True, exist_ok=True)
+            (path / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n')
+        (shared / "src/lib.rs").touch()
+        for path in ("models/bert/src/bert.rs", "embed/src/service/native.rs"):
+            (crates / path).parent.mkdir(parents=True, exist_ok=True)
+            (crates / path).touch()
+        (encoder / "src/lib.rs").write_text("let hidden = self.embed(&self.tokenize(role, text)?)?;")
+        lanes = shared / "src/lanes.rs"
+        if split:
+            lanes.write_text("""return pass.run_probed::<Neon<true>>(Some(&hardware));
+        }
+        pass.run::<Neon<false>>()
+        pass.run::<array::Quad<true>>()
+fn without_matrix() {
+        pass.run::<Neon<false>>()
+}""")
+        elif legacy:
+            lanes.write_text("layers::<Neon>\n// SAFETY: the processor has both features.\n"
+                             "            unsafe { fused(")
+        else:
+            lanes.write_text("return layers::<Neon<true>>\nlayers::<Neon<false>>\n"
+                             "layers::<array::Quad<true>>")
+        packages = stage(crates.parent, ("encoder", "embed"), legacy)
+        require(packages == {"encoder": package, "embed": "lattice-embed"})
+        client = (encoder / "src/bin/measure_encoder/main.rs").read_text()
+        require("use " + package.replace("-", "_") + "::{Encoder, Role};" in client)
+        require("lattice_encoder::benchmark_dispatch()" in client)
+        require("pub fn benchmark_ids" in (encoder / "src/lib.rs").read_text())
+        require("pub fn benchmark_dispatch" in (shared / "src/lib.rs").read_text())
+        trace = lanes.read_text()
+        require(re.findall(r"crate::observed\((\d+)\);", trace) == (["2", "8"] if legacy else ["1", "2", "4"]))
+        if split:
+            require("observed" not in trace.split("fn without_matrix")[1])
+            require(not (shared / "src/bin").exists())
+        embed = (crates / "embed/src/bin/measure_embed/main.rs").read_text()
+        require(("tokio::runtime" in embed) == legacy)
+
+
 def stopped(out):
     """The real launcher ends a worker at the limit and leaves a quick one alone."""
     out.mkdir()
@@ -185,6 +235,7 @@ def run(experiment, thread_counts):
     with tempfile.TemporaryDirectory() as tmp:
         releases(Path(tmp) / "source")
         copies(Path(tmp) / "source", Path(tmp) / "copies")
+        staging(Path(tmp) / "staging")
         stopped(Path(tmp) / "stopped")
         env = environment(Path(tmp), 1, "openvino")
         require(env["OPENVINO_TELEMETRY_OPTOUT"] == env["HF_HUB_OFFLINE"] == "1")
