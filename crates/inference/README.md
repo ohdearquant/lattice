@@ -354,7 +354,7 @@ Other tracked files (the README excluded):
 | `.f32`    | 6     | 72.0 KiB  |
 | `.jinja`  | 2     | 19.6 KiB  |
 | `.json`   | 49    | 81.7 MiB  |
-| `.md`     | 4     | 94.7 KiB  |
+| `.md`     | 4     | 95.0 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
 | `.toml`   | 2     | 21.4 KiB  |
@@ -512,37 +512,37 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-inference` or `c
 
 The newest Criterion point estimates `bench-update.yml` stored on the `perf-baselines` branch, from the `elementwise_cpu_bench` target. They come from GitHub-hosted runners and serve as trend data between commits, not as a performance claim; a claim needs a paired A/B (`make bench-compare`).
 
-- `aarch64-linux`: commit `9e62a7ab1967`, recorded 2027-01-01T01:10:14+00:00
-- `x86_64-linux`: commit `9e62a7ab1967`, recorded 2027-01-01T01:10:17+00:00
+- `aarch64-linux`: commit `53fdf7d00528`, recorded 2027-01-02T10:22:44+00:00
+- `x86_64-linux`: commit `53fdf7d00528`, recorded 2027-01-02T10:25:51+00:00
 
 <details>
 <summary>23 benchmarks</summary>
 
 | Benchmark                                          | `aarch64-linux` | `x86_64-linux` |
 | -------------------------------------------------- | --------------- | -------------- |
-| `add_bias_gelu/4096`                               | 6.87 µs         | 1.76 µs        |
-| `add_bias_gelu/896`                                | 1.50 µs         | 376.7 ns       |
-| `elementwise_mul/4096`                             | 325.0 ns        | 181.2 ns       |
-| `gelu/4096`                                        | 6.53 µs         | 1.58 µs        |
-| `gelu/896`                                         | 1.43 µs         | 342.2 ns       |
-| `l2_normalize/dispatched/1024`                     | 125.9 ns        | 62.4 ns        |
-| `l2_normalize/dispatched/384`                      | 54.1 ns         | 28.6 ns        |
-| `l2_normalize/dispatched/4096`                     | 470.1 ns        | 222.3 ns       |
-| `l2_normalize/ordered_f64_v1/1024`                 | 984.5 ns        | 1.00 µs        |
-| `l2_normalize/ordered_f64_v1/384`                  | 368.9 ns        | 375.1 ns       |
-| `l2_normalize/ordered_f64_v1/4096`                 | 4.05 µs         | 4.07 µs        |
-| `layer_norm/4096`                                  | 2.20 µs         | 624.7 ns       |
-| `layer_norm/896`                                   | 488.3 ns        | 142.4 ns       |
-| `residual_add_layer_norm/fused/hidden384_seq128`   | 29.74 µs        | 10.82 µs       |
-| `residual_add_layer_norm/fused/hidden768_seq128`   | 57.83 µs        | 19.91 µs       |
-| `residual_add_layer_norm/unfused/hidden384_seq128` | 62.24 µs        | 33.50 µs       |
-| `residual_add_layer_norm/unfused/hidden768_seq128` | 122.54 µs       | 65.91 µs       |
-| `rms_norm/4096`                                    | 653.5 ns        | 398.4 ns       |
-| `rms_norm/896`                                     | 151.9 ns        | 120.1 ns       |
-| `silu_inplace/4096`                                | 5.24 µs         | 5.98 µs        |
-| `silu_inplace/896`                                 | 1.15 µs         | 1.32 µs        |
-| `softmax_attention/128`                            | 19.86 µs        | 5.81 µs        |
-| `softmax_attention/512`                            | 315.04 µs       | 89.64 µs       |
+| `add_bias_gelu/4096`                               | 6.87 µs         | 2.68 µs        |
+| `add_bias_gelu/896`                                | 1.50 µs         | 621.7 ns       |
+| `elementwise_mul/4096`                             | 328.6 ns        | 205.9 ns       |
+| `gelu/4096`                                        | 6.53 µs         | 2.61 µs        |
+| `gelu/896`                                         | 1.43 µs         | 568.6 ns       |
+| `l2_normalize/dispatched/1024`                     | 126.0 ns        | 131.4 ns       |
+| `l2_normalize/dispatched/384`                      | 54.1 ns         | 42.0 ns        |
+| `l2_normalize/dispatched/4096`                     | 470.6 ns        | 427.8 ns       |
+| `l2_normalize/ordered_f64_v1/1024`                 | 1.02 µs         | 1.68 µs        |
+| `l2_normalize/ordered_f64_v1/384`                  | 373.2 ns        | 629.0 ns       |
+| `l2_normalize/ordered_f64_v1/4096`                 | 4.23 µs         | 6.71 µs        |
+| `layer_norm/4096`                                  | 2.20 µs         | 1.09 µs        |
+| `layer_norm/896`                                   | 488.4 ns        | 209.4 ns       |
+| `residual_add_layer_norm/fused/hidden384_seq128`   | 29.87 µs        | 16.79 µs       |
+| `residual_add_layer_norm/fused/hidden768_seq128`   | 58.13 µs        | 29.02 µs       |
+| `residual_add_layer_norm/unfused/hidden384_seq128` | 62.07 µs        | 61.13 µs       |
+| `residual_add_layer_norm/unfused/hidden768_seq128` | 122.48 µs       | 116.84 µs      |
+| `rms_norm/4096`                                    | 653.6 ns        | 710.2 ns       |
+| `rms_norm/896`                                     | 151.9 ns        | 186.2 ns       |
+| `silu_inplace/4096`                                | 5.30 µs         | 12.43 µs       |
+| `silu_inplace/896`                                 | 1.16 µs         | 2.70 µs        |
+| `softmax_attention/128`                            | 20.17 µs        | 9.57 µs        |
+| `softmax_attention/512`                            | 317.07 µs       | 139.36 µs      |
 
 </details>
 
