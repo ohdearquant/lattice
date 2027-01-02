@@ -1418,6 +1418,14 @@ mod interface_parity {
     fn same_type<T>(_: PhantomData<T>, _: PhantomData<T>) {}
 
     #[test]
+    fn embedding_normalization_keeps_its_facade_path() {
+        same_type(
+            PhantomData::<lattice_inference::encoder::Normalization>,
+            PhantomData::<extracted::encoder::Normalization>,
+        );
+    }
+
+    #[test]
     fn generation_types_are_the_same_type_at_every_path() {
         use lattice_inference::generation as facade;
         same_type(
@@ -2354,10 +2362,6 @@ mod embeddinggemma2_parity {
             PhantomData::<lattice_inference::forward::metal_embeddinggemma2::VisionTimings>,
             PhantomData::<lattice_model_embeddinggemma2::metal::VisionTimings>,
         );
-        same_type(
-            PhantomData::<lattice_inference::encoder::EmbeddingGemma2Encoder>,
-            PhantomData::<lattice_model_embeddinggemma2::encoder::EmbeddingGemma2Encoder>,
-        );
         let _: fn(&str, &str) -> String =
             lattice_inference::model::embeddinggemma2::format_titled_document;
         let _: fn(&str, &str) -> String =
@@ -2366,10 +2370,6 @@ mod embeddinggemma2_parity {
             lattice_inference::model::embeddinggemma2::EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS,
             lattice_model_embeddinggemma2::model::EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS
         );
-        assert!(std::ptr::eq(
-            &lattice_inference::family::EMBEDDING_GEMMA2,
-            &lattice_model_embeddinggemma2::family::EMBEDDING_GEMMA2
-        ));
     }
 }
 

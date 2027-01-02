@@ -328,7 +328,6 @@ use lattice_serve::serving_provider as _;
 use lattice_serve::serving_provider::CheckpointEvidence as _;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_serve::serving_provider::DEFAULT_SERVE_MAX_CONTEXT as _;
-use lattice_serve::serving_provider::EmbeddingSelectionError as _;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_serve::serving_provider::FALLBACK_MODEL_MAX_CONTEXT as _;
 use lattice_serve::serving_provider::ImplicitPooledEmbeddingPlan as _;
@@ -359,6 +358,7 @@ use lattice_serve::serving_provider::inspect_checkpoint as _;
 use lattice_serve::serving_provider::model_context_from_config as _;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_serve::serving_provider::parse_max_context as _;
+use lattice_serve::serving_provider::plan_claimed_text_embeddings as _;
 use lattice_serve::serving_provider::plan_pooled_embeddings as _;
 use lattice_serve::serving_provider::plan_text_embeddings as _;
 use lattice_serve::serving_provider::providers as _;

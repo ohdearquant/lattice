@@ -316,10 +316,10 @@ Targets declared by the manifest, including the ones Cargo discovers by director
 
 - rlib (1): `lattice_embed`
 - cdylib (1): `lattice_embed`
-- bin (2): `embed-drift` (requires `native`), `embed` (requires `native`)
-- example (5): `basic_embed` (requires `native`), `dump_parity_embeddings` (requires `native`), `identity_load_time`, `prompt_router_vectors`, `similarity`
+- bin (2): `embed-drift` (requires `service`), `embed` (requires `service`)
+- example (5): `basic_embed` (requires `bert`), `dump_parity_embeddings` (requires `bert`), `identity_load_time`, `prompt_router_vectors`, `similarity`
 - test (15): `async_service`, `drift_api`, `embed_cli_image_args`, `embed_drift_baseline`, `embed_drift_cli`, `embed_parity_vs_hf`, `encoder_consumer`, `family_consumer`, `inference_dot_product_parity`, `integration`, `simd_edge_cases`, `simd_precision`, `token_report`, `tokenizer_parity_e2e`, `vision_single_file_real_model`
-- bench (5): `embeddings`, `simd_bench`, `simd_opt_bench`, `simd` (requires `native`), `simsimd_comparison`
+- bench (5): `embeddings`, `simd_bench`, `simd_opt_bench`, `simd` (requires `service`), `simsimd_comparison`
 
 <!-- generated:layout:end -->
 
@@ -332,10 +332,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 40    | 12180 | 1223    | 1013  | 233   | 166         | 0        |
-| `tests/`    | 16    | 3622  | 474     | 481   | 131   | 0           | 0        |
+| `tests/`    | 16    | 3528  | 469     | 472   | 129   | 0           | 0        |
 | `benches/`  | 5     | 1731  | 288     | 369   | 0     | 0           | 0        |
 | `examples/` | 5     | 372   | 91      | 68    | 0     | 0           | 0        |
-| total       | 66    | 17905 | 2076    | 1931  | 364   | 166         | 0        |
+| total       | 66    | 17811 | 2071    | 1922  | 362   | 166         | 0        |
 
 Other tracked files (the README excluded):
 
@@ -368,19 +368,25 @@ Other tracked files (the README excluded):
 
 ### Features
 
-Default set: `download`, `image`, `native`, `parallel`, `tracing`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
+Default set: `bert`, `download`, `embeddinggemma2`, `image`, `parallel`, `tracing`. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
-- `aarch64-gemm`: Enables `lattice-compute/aarch64-gemm`, `lattice-model-bert/aarch64-gemm`, `lattice-model-qwen3-embedding/aarch64-gemm`.
+- `aarch64-gemm`: Enables `lattice-compute?/aarch64-gemm`, `lattice-model-bert?/aarch64-gemm`, `lattice-model-qwen3-embedding?/aarch64-gemm`.
 - `avx512`: Deprecated no-op: the AVX-512 VNNI int8 kernel this used to gate is now compiled unconditionally on x86_64 (runtime-dispatched via `SimdConfig::avx512vnni_enabled`, same pattern as the ungated f32 AVX-512F kernel in dot_product.rs) and no longer needs an opt-in Cargo feature. Enables nothing.
-- `declared-patterns`: Loads a tokenizer file whose regex `Split` or `Replace` is not one the listed models declare. Enables `native`, `lattice-tokenizer/declared-patterns`.
-- `download` (default): First-use model downloads for the native `embed` binary (its `--download-only` flag and the implicit fetch inside `BertModel::from_pretrained`). Enables `native`, `lattice-model-io/download`, `lattice-model-bert/download`, `lattice-model-qwen3-embedding/download`.
-- `image` (default): Feature forwards. Enables `native`, `lattice-model-qwen35/image`, `lattice-model-embeddinggemma2/image`.
-- `metal-gpu`: Enables `lattice-model-qwen3-embedding/metal-gpu`, `lattice-model-qwen35/metal-gpu`, `lattice-model-embeddinggemma2/metal-gpu`.
-- `native` (default): Enables `dep:lattice-model-bert`, `dep:lattice-model-qwen3-embedding`, `dep:lattice-model-qwen35`, `dep:lattice-model-embeddinggemma2`, `dep:lattice-compute`, `dep:lattice-model-io`, `dep:lattice-arch`, `dep:lattice-tokenizer`, `dep:lattice-weights`.
+- `bert` (default): Enables `service`, `dep:lattice-model-bert`, `lattice-model-bert/f16`, `dep:lattice-weights`.
+- `declared-patterns`: Loads a tokenizer file whose regex `Split` or `Replace` is not one the listed models declare. Enables `lattice-tokenizer?/declared-patterns`.
+- `download` (default): First-use model downloads for the `embed` binary (its `--download-only` flag and the implicit fetch inside `BertModel::from_pretrained`). Enables `lattice-model-io?/download`, `lattice-model-bert?/download`, `lattice-model-qwen3-embedding?/download`.
+- `embeddinggemma2` (default): One feature for each model family. Enables `service`, `dep:lattice-model-embeddinggemma2`.
+- `image` (default): Feature forwards. Enables `lattice-model-qwen35?/image`, `lattice-model-embeddinggemma2?/image`.
+- `metal-gpu`: Enables `lattice-model-qwen3-embedding?/metal-gpu`, `lattice-model-qwen35?/metal-gpu`, `lattice-model-embeddinggemma2?/metal-gpu`.
+- `native`: All four families. Enables `embeddinggemma2`, `bert`, `qwen3-embedding`, `qwen35-vision`.
 - `parallel` (default): Runs batches and large matrices on Rayon's shared thread pool. Enables `lattice-inference-core/parallel`.
+- `qwen3-embedding`: Enables `service`, `dep:lattice-model-qwen3-embedding`.
+- `qwen35-vision`: Enables `dep:lattice-model-qwen35`, `dep:lattice-arch`, `dep:lattice-compute`, `dep:lattice-tokenizer`, `dep:lattice-weights`.
+- `service`: The part that the text families share. Enables `dep:lattice-arch`, `dep:lattice-compute`, `dep:lattice-model-io`, `dep:lattice-tokenizer`.
+- `serving-support`: Internal synchronous directory access for the HTTP server and CLI. Enables `dep:lattice-model-bert`, `dep:lattice-weights`, `embeddinggemma2`, `lattice-model-embeddinggemma2/parallel`, `qwen3-embedding`.
 - `tracing` (default): Log events of this crate and the Lattice crates below it, as `tracing` events. Enables `lattice-inference-core/tracing`.
-- `wasm`: wasm-bindgen JS bindings (`LatticeEmbedder`) for building a browser-loadable `.wasm` module. Enables `native`, `dep:wasm-bindgen`, `dep:console_error_panic_hook`.
-- `x86-gemm`: Enables `lattice-compute/x86-gemm`, `lattice-model-bert/x86-gemm`, `lattice-model-qwen3-embedding/x86-gemm`.
+- `wasm`: wasm-bindgen JS bindings (`LatticeEmbedder`) for building a browser-loadable `.wasm` module. Enables `bert`, `dep:wasm-bindgen`, `dep:console_error_panic_hook`.
+- `x86-gemm`: Enables `lattice-compute?/x86-gemm`, `lattice-model-bert?/x86-gemm`, `lattice-model-qwen3-embedding?/x86-gemm`.
 
 <!-- generated:features:end -->
 
@@ -388,9 +394,10 @@ Default set: `download`, `image`, `native`, `parallel`, `tracing`. Each descript
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch` (optional, enabled by `native`), `lattice-compute` (optional, enabled by `aarch64-gemm`, `native`, `x86-gemm`; no default features), `lattice-inference-core`, `lattice-model-bert` (optional, enabled by `aarch64-gemm`, `download`, `native`, `x86-gemm`; no default features; features `std`, `f16`), `lattice-model-embeddinggemma2` (optional, enabled by `image`, `metal-gpu`, `native`; no default features), `lattice-model-io` (optional, enabled by `download`, `native`; no default features), `lattice-model-qwen3-embedding` (optional, enabled by `aarch64-gemm`, `download`, `metal-gpu`, `native`, `x86-gemm`; no default features), `lattice-model-qwen35` (optional, enabled by `image`, `metal-gpu`, `native`; no default features; features `f16`), `lattice-simd`, `lattice-tokenizer` (optional, enabled by `declared-patterns`, `native`; no default features), `lattice-weights` (optional, enabled by `native`; features `f16`)
-- Dev-depends on: `lattice-inference` (no default features; features `bert`, `qwen3`, `std`, `test-utils`, `qwen35`), `lattice-metal-runtime` (features `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-model-embeddinggemma2` (no default features; features `test-utils`), `lattice-tokenizer` (no default features)
-- Used by: no other crate in this workspace
+- Depends on: `lattice-arch` (optional, enabled by `qwen35-vision`, `service`), `lattice-compute` (optional, enabled by `qwen35-vision`, `service`; no default features), `lattice-inference-core`, `lattice-model-bert` (optional, enabled by `bert`, `serving-support`; no default features; features `std`), `lattice-model-embeddinggemma2` (optional, enabled by `embeddinggemma2`, `serving-support`; no default features), `lattice-model-io` (optional, enabled by `service`; no default features), `lattice-model-qwen3-embedding` (optional, enabled by `qwen3-embedding`; no default features), `lattice-model-qwen35` (optional, enabled by `qwen35-vision`; no default features; features `f16`), `lattice-simd`, `lattice-tokenizer` (optional, enabled by `qwen35-vision`, `service`; no default features), `lattice-weights` (optional, enabled by `bert`, `qwen35-vision`, `serving-support`)
+- Dev-depends on: `lattice-embed` (features `native`), `lattice-inference` (no default features; features `bert`, `qwen3`, `std`, `test-utils`, `qwen35`), `lattice-metal-runtime` (features `metal-gpu`; only on `cfg(target_os = "macos")`), `lattice-model-embeddinggemma2` (no default features; features `test-utils`), `lattice-tokenizer` (no default features)
+- Used by: `lattice-serve`
+- Used in tests by: `lattice-embed`
 
 <!-- generated:dependencies:end -->
 

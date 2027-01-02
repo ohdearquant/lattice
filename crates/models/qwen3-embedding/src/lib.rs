@@ -6,15 +6,12 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 mod embedding_result;
-mod encoder;
 /// Qwen3 Metal backend, with an off-platform stub.
 pub mod metal;
 
 /// WGPU forward graph for Qwen3.
 #[cfg(feature = "wgpu-gpu")]
 pub mod gpu;
-
-pub use encoder::QwenEncoder;
 
 #[cfg(feature = "test-utils")]
 std::thread_local! {

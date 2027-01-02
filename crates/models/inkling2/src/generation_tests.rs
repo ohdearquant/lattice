@@ -10,7 +10,7 @@ use lattice_arch::decoder::{
     AcceptedToken, DecoderModel, DecoderSession, FinishDisposition, MetadataRequest, SelectOutcome,
     SelectionCandidate, SelectionRequest, SessionRequest,
 };
-use lattice_arch::family::{LoadRequest, ModelKind, Registry, ResolveKey};
+use lattice_arch::family::{LoadRequest, Registry, ResolveKey};
 use lattice_arch::generation::GenerateConfig;
 use lattice_arch::inkling2_config::parse_config;
 use lattice_arch::stop_reason::StopReason;
@@ -381,7 +381,7 @@ fn admission_tokenizes_special_tokens_and_sessions_refuse_another_policy() {
 fn the_family_claims_its_model_type_and_loads_a_checkpoint_directory() {
     let registry = Registry::new(&[&INKLING2]).expect("registry");
     let family = registry
-        .resolve(ResolveKey::ModelType("inkling2_loop"), ModelKind::Decoder)
+        .resolve(ResolveKey::ModelType("inkling2_loop"))
         .expect("resolve");
     assert_eq!(family.name(), "inkling2");
 

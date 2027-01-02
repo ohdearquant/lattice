@@ -29,7 +29,6 @@ mod tests {
         let mut reference = BertModel::from_directory(&path).expect("fixture must load");
         reference.set_pooling(BertPooling::CLS);
         let service = plan_text_embeddings(&path, None)
-            .expect("fixture must select a text provider")
             .load()
             .expect("fixture service must load");
         let mut inputs = input_strings();
@@ -86,7 +85,7 @@ mod tests {
             .unwrap();
             let model = BertModel::from_directory(&path).unwrap();
             assert_eq!(model.tokenizer().max_seq_len(), limit);
-            let service = plan_text_embeddings(&path, None).unwrap().load().unwrap();
+            let service = plan_text_embeddings(&path, None).load().unwrap();
             let window = service.max_context();
             assert_eq!(window, expected);
             let texts = ["hello ".repeat(window - 2), "hello ".repeat(window - 1)];
@@ -121,7 +120,6 @@ mod tests {
             let mut reference = BertModel::from_directory(&path).expect("fixture must load");
             reference.set_pooling(expected_pooling);
             let service = plan_text_embeddings(&path, override_value.map(str::to_owned))
-                .expect("fixture must select a text provider")
                 .load()
                 .expect("fixture service must load");
             assert_eq!(
@@ -139,9 +137,7 @@ mod tests {
     fn text_plan_reports_load_errors_before_invalid_pooling() {
         let temp = tempfile::tempdir().expect("temporary directory must be created");
         let missing = temp.path().join("missing");
-        let Err(missing_error) = plan_text_embeddings(&missing, Some("invalid".to_owned()))
-            .expect("missing paths use the legacy BERT fallback")
-            .load()
+        let Err(missing_error) = plan_text_embeddings(&missing, Some("invalid".to_owned())).load()
         else {
             panic!("missing path must fail before pooling validation");
         };
@@ -152,9 +148,8 @@ mod tests {
 
         let malformed = temp.path().join("malformed");
         fs::create_dir(&malformed).expect("malformed directory must be created");
-        let Err(malformed_error) = plan_text_embeddings(&malformed, Some("invalid".to_owned()))
-            .expect("malformed paths use the legacy BERT fallback")
-            .load()
+        let Err(malformed_error) =
+            plan_text_embeddings(&malformed, Some("invalid".to_owned())).load()
         else {
             panic!("checkpoint load must fail before pooling validation");
         };
@@ -166,7 +161,6 @@ mod tests {
 
     fn identified(path: &std::path::Path, pool: Option<&str>) -> TextEmbeddingHandle {
         plan_text_embeddings(path, pool.map(str::to_owned))
-            .unwrap()
             .load_identified()
             .unwrap()
     }
@@ -183,7 +177,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = identity_fixture(temp.path());
         let inputs = input_strings();
-        let ordinary = || plan_text_embeddings(&path, None).unwrap().load().unwrap();
+        let ordinary = || plan_text_embeddings(&path, None).load().unwrap();
         let expected = ordinary().encode_batch(&inputs).unwrap();
 
         fs::write(path.join("tokenizer.json"), b"{}").unwrap();
@@ -219,7 +213,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = identity_fixture(temp.path());
         let inputs = input_strings();
-        let ordinary = plan_text_embeddings(&path, None).unwrap().load().unwrap();
+        let ordinary = plan_text_embeddings(&path, None).load().unwrap();
         let (expected, absent, cpu) = ordinary.encode_batch_identified(&inputs).unwrap();
         assert_eq!(expected, ordinary.encode_batch(&inputs).unwrap());
         assert!(matches!(absent, EmbeddingSpaceIdentity::Unavailable));
@@ -301,7 +295,6 @@ mod tests {
         assert_eq!(backend, Some(Backend::Cpu));
         let error = || {
             plan_text_embeddings(&path, Some("invalid".into()))
-                .unwrap()
                 .load_identified()
                 .err()
                 .unwrap()

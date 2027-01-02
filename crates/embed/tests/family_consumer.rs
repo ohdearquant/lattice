@@ -1,77 +1,10 @@
-//! A consumer outside `lattice-inference` building its family table, resolving a checkpoint's
-//! `model_type`, loading through the family descriptor, and driving a loaded decoder through
-//! `Box<dyn DecoderModel>` with the shared driver.
+//! A decoder consumer using the shared generation driver.
 #![cfg(feature = "native")]
 
 use lattice_arch::decoder::driver;
-use lattice_inference::bert_pooling_fixture::{DIMENSIONS, INPUTS, write_checkpoint};
-use lattice_inference::family::{
-    BERT, Backend, DecoderModel, FamilyDescriptor, LoadRequest, ModelKind, QWEN35,
-    Qwen35CpuDecoder, Registry, RegistryError, ResolveKey,
-};
+use lattice_inference::family::{DecoderModel, Qwen35CpuDecoder};
 use lattice_inference::model::qwen35::test_support::tiny_zero_model;
-use lattice_inference::{BertModel, GenerateConfig, InferenceError, StopReason};
-use std::path::Path;
-
-fn model_type(dir: &Path) -> String {
-    let config = std::fs::read_to_string(dir.join("config.json")).expect("config.json reads");
-    let config: serde_json::Value = serde_json::from_str(&config).expect("config.json parses");
-    config["model_type"]
-        .as_str()
-        .expect("config.json names a model_type")
-        .to_string()
-}
-
-#[test]
-fn a_consumer_resolves_and_loads_the_bert_family_from_its_checkpoint() {
-    let parent = tempfile::tempdir().expect("a temporary directory");
-    let dir = parent.path().join("checkpoint");
-    write_checkpoint(&dir).expect("the synthetic checkpoint writes");
-    let registry = Registry::new(&[&QWEN35, &BERT]).expect("the consumer's table is valid");
-
-    let kind = model_type(&dir);
-    let family = registry
-        .resolve(ResolveKey::ModelType(&kind), ModelKind::Encoder)
-        .expect("the checkpoint's model_type resolves");
-    assert_eq!(family.name(), "bert");
-    assert_eq!(
-        registry
-            .resolve(ResolveKey::ModelType(&kind), ModelKind::Decoder)
-            .map(FamilyDescriptor::name),
-        Err(RegistryError::WrongKind {
-            requested: ModelKind::Decoder,
-            families: vec!["bert"],
-        })
-    );
-
-    // The descriptor and the load request cross the thread boundary; the loaded encoder is
-    // built on the worker that uses it.
-    let request = LoadRequest::new(&dir);
-    let encoder = std::thread::spawn(move || family.load_encoder(&request))
-        .join()
-        .expect("the worker joins")
-        .expect("the encoder loads");
-    let expected = BertModel::from_directory(&dir)
-        .expect("the checkpoint loads directly")
-        .encode_batch(&INPUTS)
-        .expect("the model encodes");
-    let outputs = encoder.encode_texts(&INPUTS).expect("the encoder encodes");
-    assert_eq!(encoder.output_dimension().get(), DIMENSIONS);
-    for (output, vector) in outputs.iter().zip(&expected) {
-        assert_eq!(output.vector(), vector.as_slice());
-    }
-
-    let metal = LoadRequest::new(&dir).with_backend(Backend::Metal);
-    assert!(matches!(
-        family.load_encoder(&metal).map(|_| ()),
-        Err(InferenceError::UnsupportedModel(_))
-    ));
-    assert!(
-        family
-            .load_encoder(&LoadRequest::new(parent.path().join("missing")))
-            .is_err()
-    );
-}
+use lattice_inference::{GenerateConfig, StopReason};
 
 fn greedy(max_new_tokens: usize) -> GenerateConfig {
     let mut config = GenerateConfig::default();

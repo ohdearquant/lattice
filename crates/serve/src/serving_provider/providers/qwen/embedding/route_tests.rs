@@ -899,7 +899,7 @@ fn pooled_plan_identifies_only_the_opt_in_load() {
 
     let tmp = tempfile::tempdir().unwrap();
     write_tiny_vlm_checkpoint(tmp.path(), 512);
-    let plan = || plan_pooled_embeddings(tmp.path()).unwrap();
+    let plan = || plan_pooled_embeddings(tmp.path());
     let plain = plan().load().unwrap();
     let handle = plan().load_identified().unwrap();
     let service = handle.clone();
@@ -967,7 +967,6 @@ fn identified_provider_admits_before_truncation_or_forwarding() {
     let model = EmbeddingModel::from_directory_identified(tmp.path()).unwrap();
     let image = decode_inline_image(&tiny_png_data_uri(0)).unwrap();
     let handle = crate::serving_provider::plan_pooled_embeddings(tmp.path())
-        .unwrap()
         .load_identified()
         .unwrap();
     for result in [

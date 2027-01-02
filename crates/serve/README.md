@@ -270,10 +270,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 159   | 60794 | 8994    | 4480  | 1263  | 632         | 0        |
+| `src/`      | 159   | 60749 | 8991    | 4477  | 1263  | 631         | 0        |
 | `tests/`    | 18    | 9657  | 427     | 606   | 170   | 33          | 0        |
 | `examples/` | 10    | 5908  | 501     | 338   | 86    | 0           | 7        |
-| total       | 187   | 76359 | 9922    | 5424  | 1519  | 665         | 7        |
+| total       | 187   | 76314 | 9919    | 5421  | 1519  | 664         | 7        |
 
 Other tracked files (the README excluded):
 
@@ -306,7 +306,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 - `bench-internals`: Enables `lattice-inference/bench-internals`.
 - `download` (default): Enables `lattice-inference/download`.
 - `f16`: Enables `lattice-inference/f16`.
-- `metal-gpu`: Enables `lattice-inference/metal-gpu`, `lattice-model-embeddinggemma2/metal-gpu`, `dep:lattice-fann`, `dep:metal`.
+- `metal-gpu`: Enables `lattice-inference/metal-gpu`, `lattice-embed/metal-gpu`, `dep:lattice-fann`, `dep:metal`.
 - `mixture`: Enables `lattice-inference/mixture`, `dep:lattice-fann`.
 - `router-learning`: Enables `mixture`, `lattice-inference/router-learning`.
 - `test-utils`: Enables `lattice-inference/test-utils`.
@@ -317,7 +317,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch`, `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`), `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `qwen35`), `lattice-inference-core` (features `parallel`, `tracing`), `lattice-lora`, `lattice-model-embeddinggemma2` (no default features; features `parallel`), `lattice-model-inkling2`, `lattice-model-io` (no default features), `lattice-model-qwen35` (no default features), `lattice-tokenizer` (no default features; features `declared-patterns`), `lattice-weights`
+- Depends on: `lattice-arch`, `lattice-embed` (no default features; features `serving-support`, `parallel`), `lattice-fann` (optional, enabled by `metal-gpu`, `mixture`), `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `qwen35`), `lattice-inference-core` (features `parallel`, `tracing`), `lattice-lora`, `lattice-model-inkling2`, `lattice-model-io` (no default features), `lattice-model-qwen35` (no default features), `lattice-tokenizer` (no default features; features `declared-patterns`), `lattice-weights`
 - Dev-depends on: `lattice-inference` (no default features; features `bert`, `qwen3`, `gemma4`, `ernie45`, `paddleocr-vl`, `std`, `serving-support`, `image`, `test-utils`, `qwen35`), `lattice-model-embeddinggemma2` (no default features; features `test-utils`), `lattice-model-inkling2` (features `test-utils`)
 - Used by: no other crate in this workspace
 

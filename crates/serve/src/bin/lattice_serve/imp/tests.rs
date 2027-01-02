@@ -544,7 +544,6 @@ fn test_embedding_state() -> Arc<EmbeddingState> {
         .filter(|dir| !dir.is_empty())
         .expect("set LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR to a BERT checkpoint");
     let service = serving_provider::plan_text_embeddings(std::path::Path::new(&dir), None)
-        .expect("test checkpoint must resolve to a text provider")
         .load()
         .expect("test embedding checkpoint must load");
     embedding_state(std::path::Path::new("test-embedding-model"), service)

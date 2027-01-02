@@ -94,12 +94,10 @@ pub fn run(args: &InitArgs) -> bool {
     // embedder is, and "it did not load" is an error rather than a downgrade.
     // `lattice serve` applies the same rule to the same flag.
     let embedder = lattice_serve::serving_provider::plan_pooled_embeddings(embedder_dir)
-        .map_err(|error| error.to_string())
-        .and_then(|plan| {
-            plan.load().map_err(|error| match error {
-                lattice_inference::error::InferenceError::InvalidInput(message) => message,
-                other => other.to_string(),
-            })
+        .load()
+        .map_err(|error| match error {
+            lattice_inference::error::InferenceError::InvalidInput(message) => message,
+            other => other.to_string(),
         });
     let embedder = match embedder {
         Ok(model) => model,
