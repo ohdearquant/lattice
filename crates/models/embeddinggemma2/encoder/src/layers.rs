@@ -5,7 +5,7 @@ pub(crate) mod team;
 #[cfg(test)]
 mod tests;
 
-use attention::Heads;
+use attention::{Heads, Store};
 use lattice_encoder::kernels::{PANEL, Rows, product};
 use lattice_encoder::lanes::{Lanes, Layout, Pass, Sme2, dispatch};
 use numbers::{Positions, gated, rms};
@@ -117,7 +117,7 @@ impl Tower {
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<f32>, Error> {
         valid_rows(scaled)?;
-        self.encode(scaled, columns, work, stop, None)
+        self.encode(scaled, columns, work, stop)
     }
 
     /// Every output row, `[rows, OUT]`.
@@ -128,18 +128,17 @@ impl Tower {
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<f32>, Error> {
         let m = valid_rows(scaled)?;
-        self.encode(scaled, OUT, work, stop, None)?;
+        self.encode(scaled, OUT, work, stop)?;
         Ok(work.first[..m * OUT].to_vec())
     }
 
     // Leaves the output rows at the start of `work.first`.
-    fn encode<'a>(
-        &'a self,
+    fn encode(
+        &self,
         scaled: &[f32],
         columns: usize,
         work: &mut Workspace,
         stop: &mut dyn FnMut() -> bool,
-        team: Option<&team::Team<'a, '_>>,
     ) -> Result<Vec<f32>, Error> {
         debug_assert!(columns == W || columns == OUT);
         let mut sum = vec![0.; columns];
@@ -148,7 +147,6 @@ impl Tower {
             scaled,
             work,
             stop,
-            team,
             sum: &mut sum,
         })?;
         Ok(sum)
@@ -175,30 +173,35 @@ pub(crate) struct Workspace {
     panel: Vec<f32>,
 }
 
-// The live ranges overlap only within each of these three phases. In particular,
-// both large projections turn their input into the space of the dead K/V or up rows.
+// Sizes of the two uses of the shared space: attention for `m` query rows whose keys span `span`
+// rows, and every other step, whose live ranges overlap only within one of them. Both large
+// projections turn their input into the space of the dead up rows.
 struct Slots {
-    kv: usize,
+    packs: usize,
     scores: usize,
-    shared: usize,
+    attention: usize,
+    steps: usize,
 }
 
-fn slots(m: usize, matrix: bool) -> Slots {
-    let padded = m.next_multiple_of(PANEL);
-    let n = m * W;
+fn slots(m: usize, span: usize, matrix: bool) -> Slots {
+    let padded = span.next_multiple_of(PANEL);
     let tile = m.min(TILE);
-    let kv = (3 * m + padded) * W;
+    let packs = (padded + span) * W;
     let scores = tile * padded;
-    let turned = if matrix { padded * W } else { 0 };
-    let attention = if matrix {
-        tile.next_multiple_of(PANEL) * W.max(padded)
+    let (turned, room) = if matrix {
+        (
+            m.next_multiple_of(PANEL) * W,
+            tile.next_multiple_of(PANEL) * W.max(padded),
+        )
     } else {
-        0
+        (0, 0)
     };
-    let shared = (kv + scores + attention)
-        .max(n + m * F + turned)
-        .max(n + 4 * turned);
-    Slots { kv, scores, shared }
+    Slots {
+        packs,
+        scores,
+        attention: packs + scores + room,
+        steps: m * W + (m * F + turned).max(4 * turned),
+    }
 }
 
 fn space(buf: &mut Vec<f32>, n: usize) -> &mut [f32] {
@@ -242,41 +245,27 @@ fn chunk<L: Lanes>(
     }
 }
 
-struct Matrices<'w, 'p, 'buf> {
+/// The next matrices and gains of a pass over some rows of a text.
+struct Cursor<'w, 'p> {
     rows: usize,
     weights: &'w [u16],
+    gains: &'w [f32],
     panel: Panel<'p>,
-    team: Option<&'p team::Team<'w, 'buf>>,
 }
-impl Matrices<'_, '_, '_> {
+impl Cursor<'_, '_> {
     #[inline(always)]
-    fn project<L: Lanes>(
-        &mut self,
-        input: &[f32],
-        out: &mut [f32],
-        room: &mut [f32],
-    ) -> Result<(), Error> {
+    fn project<L: Lanes>(&mut self, input: &[f32], out: &mut [f32], room: &mut [f32]) {
         self.columns::<L>(input, &mut [out], room)
     }
 
     #[inline(always)]
-    fn columns<L: Lanes>(
-        &mut self,
-        input: &[f32],
-        outputs: &mut [&mut [f32]],
-        room: &mut [f32],
-    ) -> Result<(), Error> {
+    fn columns<L: Lanes>(&mut self, input: &[f32], outputs: &mut [&mut [f32]], room: &mut [f32]) {
         let m = self.rows;
         let k = input.len() / m;
         let row = Rows {
             data: input,
             stride: k,
         };
-        if let Some(team) = self.team {
-            let cols: usize = outputs.iter().map(|out| out.len() / m).sum();
-            let w = take(&mut self.weights, k * cols);
-            return team.columns::<L>(row, w, &mut self.panel, outputs);
-        }
         if L::MATRIX {
             L::turn(row, m, k, room);
         }
@@ -292,31 +281,138 @@ impl Matrices<'_, '_, '_> {
                 chunk::<L>(row, room, source, &mut self.panel, &mut out[i * GROUP..], n);
             }
         }
+    }
+
+    #[inline(always)]
+    fn scale<L: Lanes>(&mut self, x: &mut [f32], width: usize) -> Result<(), Error> {
+        require(rms::<L>(x, take(&mut self.gains, width)))
+    }
+
+    #[inline(always)]
+    fn residual<L: Lanes>(&mut self, h: &mut [f32], x: &mut [f32]) -> Result<(), Error> {
+        self.scale::<L>(x, W)?;
+        for (a, b) in h.iter_mut().zip(x) {
+            *a += *b;
+        }
+        Ok(())
+    }
+
+    /// The queries, then the keys before the values, of rows that start with the position `start`.
+    #[inline(always)]
+    fn heads<L: Lanes>(
+        &mut self,
+        h: &[f32],
+        query: &mut [f32],
+        kv: &mut [f32],
+        shared: &mut [f32],
+        (positions, start): (&Positions, usize),
+    ) -> Result<(), Error> {
+        let width = query.len() / self.rows;
+        let d = width / H;
+        let (key, value) = kv.split_at_mut(h.len());
+        let (x, room) = shared.split_at_mut(h.len());
+        x.copy_from_slice(h);
+        self.scale::<L>(x, W)?;
+        self.columns::<L>(x, &mut [query, key, value], room);
+        self.scale::<L>(query, d)?;
+        self.scale::<L>(key, d)?;
+        require(rms::<L>(value, &[1.; W][..d]))?;
+        positions.turn(query, width, d, start);
+        positions.turn(key, W, d, start);
+        Ok(())
+    }
+
+    /// The rest of a layer, from the attention of `width` values per row at the start of `first`.
+    #[inline(always)]
+    fn finish<L: Lanes>(
+        &mut self,
+        scaled: &[f32],
+        ple_norm: &[f32],
+        h: &mut [f32],
+        (first, width): (&mut [f32], usize),
+        shared: &mut [f32],
+    ) -> Result<(), Error> {
+        let (m, n) = (self.rows, h.len());
+        let (x, room) = shared.split_at_mut(n);
+        self.project::<L>(&first[..m * width], x, room);
+        self.residual::<L>(h, x)?;
+
+        x.copy_from_slice(h);
+        self.scale::<L>(x, W)?;
+        let (up, tail) = room.split_at_mut(m * F);
+        self.columns::<L>(x, &mut [first, up], tail);
+        gate::<L>(first, up)?;
+        self.project::<L>(first, x, room);
+        self.residual::<L>(h, x)?;
+
+        let input = &mut first[..n];
+        let (change, tail) = room.split_at_mut(n);
+        self.project::<L>(scaled, input, tail);
+        let factor = (1. / (W as f64).sqrt()) as f32;
+        for x in &mut *input {
+            *x *= factor;
+        }
+        require(rms::<L>(input, ple_norm))?;
+        self.project::<L>(h, change, tail);
+        gate::<L>(change, input)?;
+        self.project::<L>(change, x, tail);
+        self.residual::<L>(h, x)?;
+        let scalar = take(&mut self.gains, 1)[0];
+        for x in h {
+            *x *= scalar;
+        }
+        Ok(())
+    }
+
+    /// The output rows, as many columns as `states` has room for.
+    #[inline(always)]
+    fn output<L: Lanes>(
+        &mut self,
+        h: &mut [f32],
+        states: &mut [f32],
+        room: &mut [f32],
+    ) -> Result<(), Error> {
+        self.scale::<L>(h, W)?;
+        // The last 256 output columns have no path to the first 512 means.
+        self.project::<L>(h, states, room);
+        debug_assert_eq!(self.weights.len(), (OUT - states.len() / self.rows) * W);
+        debug_assert!(self.gains.is_empty());
         Ok(())
     }
 }
 
-// Keep the two roles in one dispatch. On x86 the smaller helper pass alone can
-// inline the fallback into the thread closure, hiding its boundary from the FMA check.
-enum Encode<'w, 'p, 'buf> {
-    Help(&'p team::Team<'w, 'buf>),
+/// Adds the output rows in their order, which decides the rounding of the sums.
+fn add_rows(sum: &mut [f32], states: &[f32]) {
+    for row in states.chunks_exact(sum.len()) {
+        for (s, v) in sum.iter_mut().zip(row) {
+            *s += v;
+        }
+    }
+}
+
+fn heads_of(layer: usize) -> Heads {
+    let local = layer % 6 != 5;
+    Heads {
+        dim: if local { 256 } else { 512 },
+        queries: H,
+        local,
+    }
+}
+
+// Keep the two roles in one dispatch. On x86 the smaller pass alone can inline the
+// fallback into the thread closure, hiding its boundary from the FMA check.
+enum Encode<'w, 'p> {
+    Blocks {
+        team: &'p team::Team<'w>,
+        stop: &'p mut dyn FnMut() -> bool,
+    },
     Sum {
         tower: &'w Tower,
         scaled: &'p [f32],
         work: &'p mut Workspace,
         stop: &'p mut dyn FnMut() -> bool,
-        team: Option<&'p team::Team<'w, 'buf>>,
         sum: &'p mut [f32],
     },
-}
-
-#[inline(always)]
-fn residual<L: Lanes>(h: &mut [f32], x: &mut [f32], gain: &[f32]) -> Result<(), Error> {
-    require(rms::<L>(x, gain))?;
-    for (a, b) in h.iter_mut().zip(x) {
-        *a += *b;
-    }
-    Ok(())
 }
 
 #[inline(always)]
@@ -326,7 +422,7 @@ fn gate<L: Lanes>(x: &mut [f32], up: &[f32]) -> Result<(), Error> {
     Ok(())
 }
 
-impl Pass for Encode<'_, '_, '_> {
+impl Pass for Encode<'_, '_> {
     type Out = Result<(), Error>;
     #[inline(always)]
     fn run<L: Lanes>(self) -> Self::Out {
@@ -341,30 +437,23 @@ impl Pass for Encode<'_, '_, '_> {
             target_endian = "little"
         ))]
         tests::probes::participant(hardware);
-        let (tower, scaled, work, stop, team, sum) = match self {
-            Self::Help(team) => return team.help::<L>(hardware),
+        let (tower, scaled, work, stop, sum) = match self {
+            Self::Blocks { team, stop } => return team.take_part::<L>(hardware, stop),
             Self::Sum {
                 tower,
                 scaled,
                 work,
                 stop,
-                team,
                 sum,
-            } => (tower, scaled, work, stop, team, sum),
+            } => (tower, scaled, work, stop, sum),
         };
         let m = scaled.len() / W;
         let n = m * W;
-        let need = slots(m, L::MATRIX);
+        let need = slots(m, m, L::MATRIX);
         let h = space(&mut work.hidden, n);
         h.copy_from_slice(scaled);
         let first = space(&mut work.first, m * F);
-        let shared = space(&mut work.shared, need.shared);
-        let mut w = Matrices {
-            rows: m,
-            weights: tower.matrices(),
-            panel: (space(&mut work.panel, F * GROUP), hardware),
-            team,
-        };
+        let shared = space(&mut work.shared, (2 * n + need.attention).max(need.steps));
         let longer;
         let positions = if m <= MAX_TOKENS {
             tower.positions()
@@ -372,76 +461,33 @@ impl Pass for Encode<'_, '_, '_> {
             longer = Positions::new(m);
             &longer
         };
-        let mut gains = tower.gains.as_slice();
-        let ple_norm = take(&mut gains, W);
+        let (ple_norm, gains) = tower.gains.split_at(W);
+        let mut at = Cursor {
+            rows: m,
+            weights: tower.matrices(),
+            gains,
+            panel: (space(&mut work.panel, F * GROUP), hardware),
+        };
         for layer in 0..LAYERS {
             if stop() {
                 return Err(Error::Stopped);
             }
-            let local = layer % 6 != 5;
-            let d = if local { 256 } else { 512 };
-            let width = H * d;
-            let (kv, tail) = shared.split_at_mut(2 * n);
-            let (key, value) = kv.split_at_mut(n);
-            let (x, room) = tail.split_at_mut(n);
-            x.copy_from_slice(h);
-            require(rms::<L>(x, take(&mut gains, W)))?;
+            let heads = heads_of(layer);
+            let width = H * heads.dim;
             let query = &mut first[..m * width];
-            w.columns::<L>(x, &mut [query, key, value], room)?;
-            require(rms::<L>(query, take(&mut gains, d)))?;
-            require(rms::<L>(key, take(&mut gains, d)))?;
-            require(rms::<L>(value, &[1.; W][..d]))?;
-            positions.turn(query, width, d);
-            positions.turn(key, W, d);
-            let (kv, tail) = shared.split_at_mut(need.kv);
-            let (scores, room) = tail.split_at_mut(need.scores);
-            Heads {
-                dim: d,
-                queries: H,
-                local,
-            }
-            .apply::<L>(query, kv, scores, room)?;
-            let (x, room) = shared.split_at_mut(n);
-            w.project::<L>(query, x, room)?;
-            residual::<L>(h, x, take(&mut gains, W))?;
-
-            x.copy_from_slice(h);
-            require(rms::<L>(x, take(&mut gains, W)))?;
-            let (up, tail) = room.split_at_mut(m * F);
-            w.columns::<L>(x, &mut [first, up], tail)?;
-            gate::<L>(first, up)?;
-            w.project::<L>(first, x, room)?;
-            residual::<L>(h, x, take(&mut gains, W))?;
-
-            let input = &mut first[..n];
-            let (change, tail) = room.split_at_mut(n);
-            w.project::<L>(scaled, input, tail)?;
-            let factor = (1. / (W as f64).sqrt()) as f32;
-            for x in &mut *input {
-                *x *= factor;
-            }
-            require(rms::<L>(input, ple_norm))?;
-            w.project::<L>(h, change, tail)?;
-            gate::<L>(change, input)?;
-            w.project::<L>(change, x, tail)?;
-            residual::<L>(h, x, take(&mut gains, W))?;
-            let scalar = take(&mut gains, 1)[0];
-            for x in &mut *h {
-                *x *= scalar;
-            }
+            let (kv, rest) = shared.split_at_mut(2 * n);
+            at.heads::<L>(h, query, kv, rest, (positions, 0))?;
+            let store = Store {
+                parts: &[kv],
+                rows: m,
+                first: 0,
+            };
+            heads.apply::<L>(query, (0, m), &store, rest)?;
+            at.finish::<L>(scaled, ple_norm, h, (first, width), shared)?;
         }
-        require(rms::<L>(h, take(&mut gains, W)))?;
-        // The last 256 output columns have no path to the first 512 means.
-        let columns = sum.len();
-        let states = &mut first[..m * columns];
-        w.project::<L>(h, states, shared)?;
-        debug_assert_eq!(w.weights.len(), (OUT - columns) * W);
-        debug_assert!(gains.is_empty());
-        for row in states.chunks_exact(columns) {
-            for (s, v) in sum.iter_mut().zip(row) {
-                *s += v;
-            }
-        }
+        let states = &mut first[..m * sum.len()];
+        at.output::<L>(h, states, shared)?;
+        add_rows(sum, states);
         require(finite(sum))
     }
 }

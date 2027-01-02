@@ -15,9 +15,11 @@ impl Positions {
         }
     }
 
-    pub(super) fn turn(&self, rows: &mut [f32], width: usize, dim: usize) {
+    /// Rotates rows from the position `start` on.
+    pub(super) fn turn(&self, rows: &mut [f32], width: usize, dim: usize, start: usize) {
         let table = if dim == W { &self.full } else { &self.sliding };
-        for (row, pair) in rows.chunks_exact_mut(width).zip(table.chunks_exact(dim)) {
+        let pairs = table[start * dim..].chunks_exact(dim);
+        for (row, pair) in rows.chunks_exact_mut(width).zip(pairs) {
             let (cos, sin) = pair.split_at(dim / 2);
             for head in row.chunks_exact_mut(dim) {
                 let (a, b) = head.split_at_mut(dim / 2);

@@ -4,9 +4,7 @@
 //! same input, so a vector does not depend on the processor that made it.
 #![allow(unsafe_code)]
 
-#[cfg(target_arch = "x86_64")]
-use crate::kernels::Block;
-use crate::kernels::Rows;
+use crate::kernels::{Block, Rows};
 
 /// Where [`Lanes::multiply`] writes a product, for the `size` it gets.
 #[derive(Clone, Copy)]
@@ -37,14 +35,17 @@ pub trait Lanes: Copy {
         _size: usize,
     ) {
     }
-    #[cfg(target_arch = "x86_64")]
-    fn wide_tile<const R: usize>(
-        rows: [&[f32]; R],
-        panel: &[Block],
-        start: &Block,
-        out: &mut [f32],
-        stride: usize,
-    ) -> bool;
+    /// Computes `R` rows of one panel in a loop written for these lanes, or returns `false`.
+    #[inline(always)]
+    fn own_tile<const R: usize>(
+        _rows: [&[f32]; R],
+        _panel: &[Block],
+        _start: &Block,
+        _out: &mut [f32],
+        _stride: usize,
+    ) -> bool {
+        false
+    }
 
     /// Return the four sums of the processed prefix and the remaining blocks.
     #[inline(always)]
@@ -157,7 +158,7 @@ pub(crate) use neon::Neon;
 // the load and the store cover exactly the array they are given.
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::Lanes;
+    use super::{Block, Lanes};
     #[cfg(target_os = "macos")]
     use super::{Layout, Rows, matrix};
     use std::arch::aarch64::*;
@@ -184,6 +185,17 @@ mod neon {
             size: usize,
         ) {
             matrix::multiply(a, b, inner, start, out, layout, size);
+        }
+        #[inline(always)]
+        fn own_tile<const R: usize>(
+            rows: [&[f32]; R],
+            panel: &[Block],
+            start: &Block,
+            out: &mut [f32],
+            stride: usize,
+        ) -> bool {
+            by_lane(rows, panel, start, out, stride);
+            true
         }
         #[inline(always)]
         fn splat(x: f32) -> Self {
@@ -231,6 +243,53 @@ mod neon {
         #[inline(always)]
         fn sum(self) -> f32 {
             unsafe { vaddvq_f32(self.0) }
+        }
+    }
+
+    /// One load brings four inputs of a row, and each product takes its input from a lane of it. With
+    /// a load for every input, the loads are the limit: two to three times slower on an M6.
+    #[inline(never)]
+    fn by_lane<const R: usize>(
+        rows: [&[f32]; R],
+        panel: &[Block],
+        start: &Block,
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        let rows = rows.map(|row| row[..panel.len()].as_chunks::<4>());
+        let (groups, rest) = panel.as_chunks::<4>();
+        let load = |b: &Block| b.each_ref().map(|x| unsafe { vld1q_f32(x.as_ptr()) });
+        let mut sums = [load(start); R];
+        for (k, group) in groups.iter().enumerate() {
+            let x = rows.map(|(row, _)| unsafe { vld1q_f32(row[k].as_ptr()) });
+            macro_rules! step {
+                ($lane:literal) => {
+                    let b = load(&group[$lane]);
+                    for (sums, &x) in sums.iter_mut().zip(&x) {
+                        for (sum, &b) in sums.iter_mut().zip(&b) {
+                            *sum = unsafe { vfmaq_laneq_f32::<$lane>(*sum, b, x) };
+                        }
+                    }
+                };
+            }
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+        }
+        for (k, b) in rest.iter().enumerate() {
+            let b = load(b);
+            for (sums, (_, row)) in sums.iter_mut().zip(&rows) {
+                for (sum, &b) in sums.iter_mut().zip(&b) {
+                    *sum = unsafe { vfmaq_n_f32(*sum, b, row[k]) };
+                }
+            }
+        }
+        for (r, sums) in sums.iter().enumerate() {
+            let out = &mut out[r * stride..][..16];
+            for (out, &sum) in out.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
+                unsafe { vst1q_f32(out.as_mut_ptr(), sum) };
+            }
         }
     }
 }
@@ -935,7 +994,7 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
     const WIDE: bool = WIDE;
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn wide_tile<const R: usize>(
+    fn own_tile<const R: usize>(
         rows: [&[f32]; R],
         panel: &[Block],
         start: &Block,
@@ -956,7 +1015,7 @@ impl<const WIDE: bool> Lanes for array::Quad<WIDE> {
             return (Self::splat(0.0), blocks);
         }
         let (pairs, tail) = blocks.as_chunks_mut::<2>();
-        // SAFETY: as in wide_tile, only the AVX2 and FMA path uses Quad<true>.
+        // SAFETY: as in own_tile, only the AVX2 and FMA path uses Quad<true>.
         (Self(unsafe { avx_weigh(pairs, max.0[0], scale) }), tail)
     }
 
@@ -1156,11 +1215,16 @@ fn wide_weights_keep_the_four_lane_order() {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[test]
-fn wide_tiles_match_every_bit_and_keep_the_stride() {
+fn own_tiles_match_every_bit_and_keep_the_stride() {
     use crate::kernels::{PANEL, Rows, product};
 
+    #[cfg(target_arch = "aarch64")]
+    type Own = Neon<false>;
+    #[cfg(target_arch = "x86_64")]
+    type Own = array::Quad<true>;
+    #[cfg(target_arch = "x86_64")]
     if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
         // `scripts/check-encoder-fma.sh` fails on a CI machine that would skip this.
         return;
@@ -1175,7 +1239,7 @@ fn wide_tiles_match_every_bit_and_keep_the_stride() {
             })
             .collect::<Vec<_>>()
     };
-    for inner in [1, 3, 37, 64, 384, 512, 1536] {
+    for inner in [1, 3, 4, 6, 37, 64, 384, 512, 1536] {
         let left = values((inner + 3) * 21 + 1);
         let right = values(inner * columns + 1);
         let bias = values(columns + 1);
@@ -1196,7 +1260,7 @@ fn wide_tiles_match_every_bit_and_keep_the_stride() {
                     stride,
                     &mut [],
                 );
-                product::<array::Quad<true>>(
+                product::<Own>(
                     rows,
                     &right[1..],
                     inner,

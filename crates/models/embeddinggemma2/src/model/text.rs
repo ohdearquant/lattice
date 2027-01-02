@@ -3,9 +3,33 @@
 
 use crate::checkpoint::{detect_prefix, load_bf16_tensor};
 use crate::config::{EmbeddingGemma2Config, EmbeddingGemma2LayerKind, EmbeddingGemma2LayerShape};
-use lattice_encoder_embeddinggemma2::{Error, TextLayers};
-use lattice_inference_core::InferenceError;
+use lattice_encoder_embeddinggemma2::{Error, TextLayers, Workers};
+use lattice_inference_core::{InferenceError, pool};
 use lattice_weights::f32_weights::SafetensorsFile;
+use std::thread::{Builder, Scope, ScopedJoinHandle};
+
+/// Threads for one text, which only a processor without a matrix unit uses. They are as many as
+/// the shared pool has, and none beside the texts that the pool itself runs.
+struct Threads;
+
+impl Workers for Threads {
+    fn width(&self) -> usize {
+        match pool::current_thread_index() {
+            Some(_) => 1,
+            None => pool::current_num_threads(),
+        }
+    }
+    fn running(&self) -> bool {
+        true
+    }
+    fn start<'s, 'e: 's>(
+        &self,
+        scope: &'s Scope<'s, 'e>,
+        action: &'s mut (dyn FnMut() + Send),
+    ) -> std::io::Result<ScopedJoinHandle<'s, ()>> {
+        Builder::new().spawn_scoped(scope, action)
+    }
+}
 
 /// Input rows are `[tokens, hidden]`, the scaled token embeddings or the image rows between them.
 pub(crate) enum TextPass {
@@ -57,7 +81,9 @@ impl TextPass {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<f32>, InferenceError> {
         cancellable(should_cancel, |stop| match self {
-            Self::Encoder(layers) => layers.sums(rows, width, stop).map_err(encoder_error),
+            Self::Encoder(layers) => layers
+                .sums_parallel(rows, width, &Threads, stop)
+                .map_err(encoder_error),
             #[cfg(test)]
             Self::Reference(reference) => Ok(reference.sums(rows, width, stop)),
         })
@@ -71,7 +97,9 @@ impl TextPass {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<f32>, InferenceError> {
         cancellable(should_cancel, |stop| match self {
-            Self::Encoder(layers) => layers.states(rows, stop).map_err(encoder_error),
+            Self::Encoder(layers) => layers
+                .states_parallel(rows, &Threads, stop)
+                .map_err(encoder_error),
             #[cfg(test)]
             Self::Reference(reference) => Ok(reference.states(rows, stop)),
         })
