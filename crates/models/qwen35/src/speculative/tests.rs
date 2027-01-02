@@ -1,5 +1,37 @@
 use super::*;
 
+/// The draft head must rotate the pairs (i, half + i), like the target model.
+///
+/// The small draft-head fixtures rotate two numbers, where (i, half + i) and
+/// (2i, 2i + 1) are the same pair, so eight numbers are rotated here. The
+/// expected values come from the formula, not from the rotary table.
+#[test]
+fn mtp_partial_rope_pairs_each_number_with_the_second_half() {
+    let (rope_dim, head_dim, theta) = (8usize, 12usize, 10_000.0f64);
+    let half = rope_dim / 2;
+    let rope = lattice_compute::rope::RopeTable::new(rope_dim, 16, theta);
+    let input: Vec<f32> = (0..head_dim).map(|i| i as f32 + 1.0).collect();
+    for position in [0usize, 1, 7] {
+        let mut found = input.clone();
+        mtp_apply_partial_rope(&mut found, position, &rope, rope_dim);
+
+        let mut expected = input.clone();
+        for i in 0..half {
+            let angle = position as f64 / theta.powf(2.0 * i as f64 / rope_dim as f64);
+            let (sin, cos) = angle.sin_cos();
+            let (a, b) = (f64::from(input[i]), f64::from(input[half + i]));
+            expected[i] = (a * cos - b * sin) as f32;
+            expected[half + i] = (a * sin + b * cos) as f32;
+        }
+        for (i, (f, e)) in found.iter().zip(&expected).enumerate() {
+            assert!(
+                (f - e).abs() < 1e-5,
+                "position {position}, number {i}: found {f}, expected {e}"
+            );
+        }
+    }
+}
+
 // -- NgramSpeculator unit tests --
 
 #[test]

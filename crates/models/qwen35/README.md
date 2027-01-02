@@ -355,10 +355,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code   | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ------ | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 222   | 112277 | 20981   | 9304  | 1636  | 543         | 195      |
+| `src/`      | 222   | 112302 | 20986   | 9306  | 1637  | 543         | 195      |
 | `tests/`    | 3     | 262    | 7       | 16    | 7     | 0           | 0        |
 | `examples/` | 2     | 167    | 4       | 10    | 1     | 0           | 0        |
-| total       | 227   | 112706 | 20992   | 9330  | 1644  | 543         | 195      |
+| total       | 227   | 112731 | 20997   | 9332  | 1645  | 543         | 195      |
 
 Other tracked files (the README excluded):
 

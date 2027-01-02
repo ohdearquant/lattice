@@ -147,6 +147,7 @@ ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-qwen3-embe
 - [ADR-003: SafeTensors Weight Loading](../../../docs/adr/ADR-003-safetensors-loading.md)
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../../docs/adr/ADR-103-inference-crate-decomposition.md)
 - [ADR-107: An opt-in bf16 weight store for the Qwen3.5 CPU path](../../../docs/adr/ADR-107-cpu-bf16-weight-store.md)
+- [KRN0004: Accuracy and bad numbers in the kernels](../../../docs/decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md)
 
 <!-- generated:adrs:end -->
 
