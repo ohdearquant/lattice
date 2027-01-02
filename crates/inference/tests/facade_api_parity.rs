@@ -706,18 +706,6 @@ mod weights_parity {
             PhantomData::<extracted::f32_weights::TransformerLayerWeights<'static>>,
         );
         same_type(
-            PhantomData::<facade::q3_weights::Q3Block>,
-            PhantomData::<extracted::q3_weights::Q3Block>,
-        );
-        same_type(
-            PhantomData::<facade::q3_weights::Q3FileHeader>,
-            PhantomData::<extracted::q3_weights::Q3FileHeader>,
-        );
-        same_type(
-            PhantomData::<facade::q3_weights::Q3Tensor>,
-            PhantomData::<extracted::q3_weights::Q3Tensor>,
-        );
-        same_type(
             PhantomData::<facade::q4_weights::F16LoadError>,
             PhantomData::<extracted::q4_weights::F16LoadError>,
         );
@@ -826,58 +814,6 @@ mod weights_parity {
             extracted::f32_weights::resolve_shard,
         );
         same_function(
-            facade::q3_weights::dequantize_q3_to_f32,
-            extracted::q3_weights::dequantize_q3_to_f32,
-        );
-        same_function(
-            facade::q3_weights::dequantize_row_q3_0,
-            extracted::q3_weights::dequantize_row_q3_0,
-        );
-        same_function(
-            facade::q3_weights::gemm_q3_reference,
-            extracted::q3_weights::gemm_q3_reference,
-        );
-        same_function(
-            facade::q3_weights::gemv_q3_reference,
-            extracted::q3_weights::gemv_q3_reference,
-        );
-        same_function(
-            facade::q3_weights::load_q3_file,
-            extracted::q3_weights::load_q3_file,
-        );
-        same_function(
-            facade::q3_weights::quantize_bf16_to_q3,
-            extracted::q3_weights::quantize_bf16_to_q3,
-        );
-        same_function(
-            facade::q3_weights::quantize_f32_to_q3,
-            extracted::q3_weights::quantize_f32_to_q3,
-        );
-        same_function(
-            facade::q3_weights::quantize_f32_to_q3_mode,
-            extracted::q3_weights::quantize_f32_to_q3_mode,
-        );
-        same_function(
-            facade::q3_weights::quantize_row_q3_0,
-            extracted::q3_weights::quantize_row_q3_0,
-        );
-        same_function(
-            facade::q3_weights::quantize_tensor_q3_0,
-            extracted::q3_weights::quantize_tensor_q3_0,
-        );
-        same_function(
-            facade::q3_weights::read_q3_header::<std::fs::File>,
-            extracted::q3_weights::read_q3_header::<std::fs::File>,
-        );
-        same_function(
-            facade::q3_weights::save_q3_file,
-            extracted::q3_weights::save_q3_file,
-        );
-        same_function(
-            facade::q3_weights::validate_q3_mlp_role,
-            extracted::q3_weights::validate_q3_mlp_role,
-        );
-        same_function(
             facade::q4_weights::dequantize_q4_to_f32,
             extracted::q4_weights::dequantize_q4_to_f32,
         );
@@ -948,10 +884,6 @@ mod weights_parity {
 
     #[test]
     fn weights_constants_are_equal_at_both_paths() {
-        assert_eq!(
-            facade::q3_weights::Q3_BLOCK_BYTES,
-            extracted::q3_weights::Q3_BLOCK_BYTES
-        );
         assert_eq!(
             facade::q4_weights::Q4_BLOCK_BYTES,
             extracted::q4_weights::Q4_BLOCK_BYTES

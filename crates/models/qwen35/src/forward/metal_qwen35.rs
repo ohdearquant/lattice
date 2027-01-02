@@ -778,14 +778,13 @@ mod inner {
     #[cfg(feature = "bench-internals")]
     use buffers::read_buffer_offset;
     use buffers::{
-        GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf, Q4WeightBuf,
+        GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q4WeightBuf,
         Q8_0_BLOCK_SIZE, QK8_0, div_ceil, make_buffer, make_buffer_f16, make_buffer_q4_0,
         make_buffer_q8_0, make_zero_buffer, mmap_q4_weight, read_buffer, write_buffer,
     };
     #[cfg(test)]
     use buffers::{
-        QK4_0, convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, quantize_row_q8_0,
-        read_buffer_f16,
+        QK4_0, convert_f16_row, f16_to_f32, f32_to_f16, quantize_row_q8_0, read_buffer_f16,
     };
     #[cfg(test)]
     use diagnostics::{
@@ -889,12 +888,6 @@ mod inner {
     );
 
     pub(super) const MSL_Q4_TILED_SOURCE: &str = include_str!("shaders/gemm_q4_tiled.metal");
-
-    /// MSL source for the Q3 simdgroup-matrix tiled GEMM kernel (ADR-072 P1,
-    /// W3 MLP-only weight format, #420 Stage 2). Mirrors [`MSL_Q4_TILED_SOURCE`]
-    /// with the 16-byte plane-split 2+1 Q3 block payload substituted for Q4's
-    /// 20-byte asymmetric block. See `weights::q3_weights` for the on-disk format.
-    const MSL_Q3_TILED_SOURCE: &str = include_str!("shaders/gemm_q3_tiled.metal");
 
     /// Q8_0 tiles use 34-byte blocks and f32 matrix products. All four heights
     /// share the transposed weight load. The 64-row tile stages 13,568 bytes
@@ -1108,8 +1101,6 @@ mod inner {
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
         gemm_q4_short: Option<[ComputePipelineState; 3]>,
-        gemv_q3: ComputePipelineState,
-        gemm_q3_tiled: Option<ComputePipelineState>,
         conv1d_silu: ComputePipelineState,
         gdn_recurrence: ComputePipelineState,
         gdn_chunk_materialize_c32: ComputePipelineState,

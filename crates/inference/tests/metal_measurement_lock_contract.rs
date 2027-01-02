@@ -618,22 +618,6 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
-        "src/forward/metal_qwen35/inner/tests/q3.rs::gemv_q3_decode_matches_cpu_reference_across_shapes",
-    ),
-    (
-        "../models/qwen35",
-        "src/forward/metal_qwen35/inner/tests/q3.rs::gemm_q3_tiled_matches_cpu_reference_at_tile_boundaries",
-    ),
-    (
-        "../models/qwen35",
-        "src/forward/metal_qwen35/inner/tests/q3.rs::gemm_q3_tiled_differential_fails_closed_on_nan_scale",
-    ),
-    (
-        "../models/qwen35",
-        "src/forward/metal_qwen35/inner/tests/q3.rs::gemv_q3_decode_mutation_sensitive_high_plane_bit",
-    ),
-    (
-        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/checkpoint_refusals.rs::gemm_q8_short_matches_tiled_bits_at_both_offsets",
     ),
     (

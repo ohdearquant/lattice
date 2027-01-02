@@ -32,16 +32,6 @@ pub mod f32_weights {
     };
 }
 
-pub mod q3_weights {
-    #[doc(inline)]
-    pub use lattice_weights::q3_weights::{
-        Q3_BLOCK_BYTES, Q3Block, Q3FileHeader, Q3Tensor, dequantize_q3_to_f32, dequantize_row_q3_0,
-        gemm_q3_reference, gemv_q3_reference, load_q3_file, quantize_bf16_to_q3,
-        quantize_f32_to_q3, quantize_f32_to_q3_mode, quantize_row_q3_0, quantize_tensor_q3_0,
-        read_q3_header, save_q3_file, validate_q3_mlp_role,
-    };
-}
-
 pub mod q4_weights {
     #[doc(inline)]
     pub use lattice_weights::q4_weights::{

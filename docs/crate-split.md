@@ -29,7 +29,7 @@ The paths in the first column are facade paths that remain re-exported by `latti
 | `error::InferenceError`                                                                       | `lattice-inference-core`        | 0.14.0        |
 | `tokenizer::{bpe, common, gemma_bpe, sentencepiece, wordpiece}` and tokenizer root re-exports | `lattice-tokenizer`             | 0.14.0        |
 | `grammar`                                                                                     | `lattice-grammar`               | 0.15.0        |
-| `weights::{f32_weights, q3_weights, q4_weights, q8_weights}`, `model_format`                  | `lattice-weights`               | 0.15.0        |
+| `weights::{f32_weights, q4_weights, q8_weights}`, `model_format`                              | `lattice-weights`               | 0.15.0        |
 | `quant::q4_manifest`, `quant::quarot::*`                                                      | `lattice-quant`                 | 0.15.0        |
 | `model::{qwen_config, qwen35_config, gemma4_config, embeddinggemma2_config, bitnet_config}`   | `lattice-arch`                  | 0.15.0        |
 | `generation::{GenerateConfig, GenerateOutput}`, `sampling`, `stop_reason`                     | `lattice-arch`                  | 0.15.0        |

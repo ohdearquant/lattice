@@ -1,7 +1,7 @@
 //! Format-neutral mmap trust-boundary gate (#1037).
 //!
 //! Every checkpoint tensor lattice mmaps read-only and hands to the GPU
-//! no-copy (`Q4WeightBuf`, `Q3WeightBuf`, the MoE f16/f32 dequant-on-load
+//! no-copy (`Q4WeightBuf`, the MoE f16/f32 dequant-on-load
 //! buffers, and `ExpertByteTable`'s lazily-re-read expert cache) shares one
 //! trust concern: the file must not be mutable by any principal other than
 //! the process itself (or root, for shared root-deployed model directories)
@@ -10,7 +10,7 @@
 //! crate performs. [`open_trusted_mmap_file`] and
 //! [`reject_if_open_mmap_file_untrusted`] are the two chokepoints every load
 //! site routes through: the former opens the path itself under
-//! `O_NOFOLLOW`+`O_NONBLOCK` (Q4, Q3 -- lattice-produced quantized files that
+//! `O_NOFOLLOW`+`O_NONBLOCK` (Q4 -- lattice-produced quantized files that
 //! are never a HuggingFace hub-cache symlink), the latter takes a `File` the
 //! caller already opened by a path that must be allowed to resolve a
 //! final-component symlink (the F32/BF16 safetensors loader and the QuaRot
@@ -485,7 +485,7 @@ unsafe extern "C" {
 ///
 /// This module hands out no `File`, `&File`, or `&mut File` for this type --
 /// not even to a `pub(crate)` sibling. A caller that needs to read a header
-/// (Q4/Q3 preflight) between the trust-gated open and the mapping does so
+/// (Q4 preflight) between the trust-gated open and the mapping does so
 /// through [`std::io::Read`] and [`std::io::Seek`], which this type
 /// implements by delegating to the private `file` field, plus
 /// [`len`](Self::len) for the file's byte length. None of those three grant
@@ -804,7 +804,7 @@ fn reject_if_not_regular_file_no_hang(path: &Path, meta: &std::fs::Metadata) -> 
 /// the result runs [`reject_if_open_mmap_file_untrusted`] against it
 /// afterward (every symlink-following mmap loader in this crate already
 /// does); a caller that instead reads it into an owned buffer (lattice's own
-/// `.q4`/`.q3`/`.f16` sidecar files, which per this module's doc comment are
+/// `.q4`/`.f16` sidecar files, which per this module's doc comment are
 /// never a hub-cache symlink and so have never gone through the mode/uid/ACL
 /// gate at all) uses the returned handle directly -- adding that gate to
 /// those callers is a separate, broader hardening step this function does
@@ -949,7 +949,7 @@ pub fn verify_mmap_target_unchanged(
 /// guarded-then-unchanged file. See [`TrustedMmapFile`]'s doc comment for
 /// that defeat in full.
 ///
-/// A caller that needs to read the file's contents (a Q4/Q3 header, for
+/// A caller that needs to read the file's contents (a Q4 header, for
 /// instance) before the mapping is created does so between its
 /// `open_trusted_mmap_file` call and this one, via [`std::io::Read`] and
 /// [`std::io::Seek`] on the `&mut TrustedMmapFile` itself; nothing about

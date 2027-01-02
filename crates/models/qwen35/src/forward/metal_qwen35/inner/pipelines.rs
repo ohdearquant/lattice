@@ -1,8 +1,7 @@
 use super::dispatch::MATRIX_ATTENTION_ROWS;
 use super::{
-    LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, MSL_ATTENTION_MATRIX_SOURCE, MSL_Q3_TILED_SOURCE,
-    MSL_Q4_TILED_SOURCE, MSL_Q8_TILED_SOURCE, MSL_SOURCE, MetalQwen35Pipelines,
-    prefill_maxgrp_suffix,
+    LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, MSL_ATTENTION_MATRIX_SOURCE, MSL_Q4_TILED_SOURCE,
+    MSL_Q8_TILED_SOURCE, MSL_SOURCE, MetalQwen35Pipelines, prefill_maxgrp_suffix,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
 use metal::{
@@ -196,8 +195,6 @@ pub(super) fn build_pipelines(
         gemm_q4: make_pipeline("gemm_q4")?,
         gemm_q4_tiled,
         gemm_q4_short,
-        gemv_q3: make_pipeline("gemv_q3_decode")?,
-        gemm_q3_tiled: make_tiled(MSL_Q3_TILED_SOURCE, "gemm_q3_tiled"),
         rms_norm: make_pipeline("rms_norm_qwen35")?,
         partial_rope: make_pipeline("partial_rope_interleaved")?,
         per_head_rms_norm: make_pipeline("per_head_rms_norm")?,

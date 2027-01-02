@@ -337,11 +337,11 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 127   | 8905  | 2567    | 950   | 103   | 428         | 1        |
-| `tests/`    | 123   | 42152 | 2641    | 2455  | 599   | 74          | 18       |
+| `src/`      | 127   | 8896  | 2569    | 949   | 103   | 426         | 1        |
+| `tests/`    | 123   | 42063 | 2641    | 2455  | 599   | 74          | 18       |
 | `benches/`  | 28    | 11598 | 1399    | 1120  | 0     | 1           | 28       |
 | `examples/` | 44    | 12507 | 1358    | 1156  | 35    | 0           | 32       |
-| total       | 322   | 75162 | 7965    | 5681  | 737   | 503         | 79       |
+| total       | 322   | 75064 | 7967    | 5680  | 737   | 501         | 79       |
 
 Other tracked files (the README excluded):
 
@@ -351,7 +351,7 @@ Other tracked files (the README excluded):
 | `.f32`    | 6     | 72.0 KiB  |
 | `.jinja`  | 2     | 19.6 KiB  |
 | `.json`   | 49    | 81.7 MiB  |
-| `.md`     | 4     | 95.2 KiB  |
+| `.md`     | 4     | 96.0 KiB  |
 | `.png`    | 1     | 21.3 KiB  |
 | `.py`     | 2     | 19.9 KiB  |
 | `.toml`   | 2     | 21.3 KiB  |
