@@ -46,10 +46,9 @@ fn service_from_checkpoint(
 ) -> NativeEmbeddingService {
     let service = NativeEmbeddingService::with_model(model);
     let mut acquisitions = 0usize;
-    let loaded = load_model_sync_with_bert_acquisition(
+    let loaded = bert::load_with_acquisition(
         service.model_config,
         service.identity_mode,
-        None,
         |name| {
             acquisitions += 1;
             assert_eq!(name, expected_name, "production model-name selection");
@@ -211,10 +210,9 @@ fn native_pooling_acquisition_failure_preserves_model_name_and_error() {
         ),
     ] {
         let mut calls = 0usize;
-        let result = load_model_sync_with_bert_acquisition(
+        let result = bert::load_with_acquisition(
             ModelConfig::new(model),
             IdentityMode::Full,
-            None,
             |name| {
                 calls += 1;
                 assert_eq!(name, expected_name);

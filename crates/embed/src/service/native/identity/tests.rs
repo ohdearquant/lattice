@@ -1,6 +1,13 @@
-use super::super::{EmbeddingService, load_model_sync_with_bert_acquisition};
+use super::super::EmbeddingService;
+use super::super::bert::{load_with_acquisition, reference_input_limit};
+use super::bert::{
+    bert_family_recipe, bge_variant_descriptor, descriptor, e5_descriptor, identify_bytes,
+    minilm_descriptor, set_role_policy,
+};
 use super::*;
-use lattice_weights::consumed::{DigestKind, DigestRequest};
+use lattice_arch::embedding_space::{Artifact, ArtifactRole, PolicyEntry, PolicyValue};
+use lattice_model_bert::BertModel;
+use lattice_weights::consumed::{DigestKind, DigestRequest, WeightDigestMode};
 use std::path::Path;
 
 mod codec;
@@ -520,11 +527,11 @@ fn paraphrase_truncation_limit_is_pinned_to_its_identity_version() {
     // Truncating at another length produces other vectors: change the limit and the
     // identity version together, then update both values here.
     assert_eq!(
-        (super::super::reference_input_limit(model), identity_version),
+        (reference_input_limit(model), identity_version),
         (Some(128), "paraphrase-multilingual-minilm-l12-v2-native-v2")
     );
     // Chunks longer than the truncation limit would lose their tail without notice.
-    let limit = super::super::reference_input_limit(model).unwrap();
+    let limit = reference_input_limit(model).unwrap();
     assert!(model.max_input_tokens() <= limit);
 }
 
@@ -535,11 +542,11 @@ fn all_minilm_truncation_limit_is_pinned_to_its_identity_version() {
     // Truncating at another length produces other vectors: change the limit and the
     // identity version together, then update both values here.
     assert_eq!(
-        (super::super::reference_input_limit(model), identity_version),
+        (reference_input_limit(model), identity_version),
         (Some(256), "all-minilm-l6-v2-native-v2")
     );
     // Chunks longer than the truncation limit would lose their tail without notice.
-    let limit = super::super::reference_input_limit(model).unwrap();
+    let limit = reference_input_limit(model).unwrap();
     assert!(model.max_input_tokens() <= limit);
 }
 

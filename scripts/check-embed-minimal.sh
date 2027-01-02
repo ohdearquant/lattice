@@ -1,13 +1,16 @@
 #!/bin/sh
-# lattice-embed with `native` alone is the smallest build that embeds text. Other workspace members
-# turn its optional features on, so a workspace run never compiles it that way. This lints it so,
-# checks that no new outside package reaches it, runs the BERT encoder's tests without the thread
-# pool, and checks that its vectors are the same with the pool.
+# lattice-embed with one model family is the smallest build that embeds. Other workspace members turn
+# more features on, so a workspace run never compiles it that way. This lints each family alone and all
+# of them together, checks that no new outside package reaches them, runs the BERT encoder's tests
+# without the thread pool, and checks that its vectors are the same with the pool.
 set -eu
 
 expected=21
 
 cd "$(dirname "$0")/.."
+for family in embeddinggemma2 bert qwen3-embedding qwen35-vision; do
+    cargo clippy --locked -p lattice-embed --no-default-features --features "$family" -- -D warnings
+done
 set -- --locked -p lattice-embed --no-default-features --features native
 cargo clippy "$@" -- -D warnings
 for target in aarch64-apple-darwin x86_64-unknown-linux-gnu; do

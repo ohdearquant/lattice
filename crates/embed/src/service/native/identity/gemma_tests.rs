@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::ModelConfig;
+use lattice_arch::embedding_space::{PolicyEntry, PolicyValue};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 

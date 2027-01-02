@@ -76,7 +76,7 @@ and runs in f32 on the CPU; f16 activations are not supported.
 
 `is_local()` is true for every variant except `TextEmbedding3Small`;
 `is_remote()` is true only for `TextEmbedding3Small`. Native BERT pooling is
-available only with the `native` feature. BGE v1.5 uses the first-token (CLS)
+available only with the `bert` feature. BGE v1.5 uses the first-token (CLS)
 representation, whereas E5 and MiniLM variants use masked mean pooling. Qwen3
 and the remote model follow their own embedding paths and therefore return no
 BERT pooling choice.
@@ -371,7 +371,7 @@ including a trailing space; BGE and Qwen use only a query instruction; MiniLM an
 use neither. Prompted and unprompted text occupy different retrieval semantics, which is why
 callers should select a role instead of copying these strings ad hoc.
 
-With the `native` feature, BGE selects CLS pooling and E5 and MiniLM select masked mean pooling.
+With the `bert` feature, BGE selects CLS pooling and E5 and MiniLM select masked mean pooling.
 Qwen and the remote model return no BERT pooling choice because their inference paths own that
 operation. `key_version()` groups BGE/E5 as `v1.6`, MiniLM as `v2.1`, and Qwen/remote as `v3` for
 cache identity; it is not a substitute for the provider model identifier.

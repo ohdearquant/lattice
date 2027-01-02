@@ -1390,7 +1390,7 @@ jobs:
       - name: inference — metal-gpu (macOS only)
         run: cargo build -p lattice-inference --features metal-gpu
       - name: embed — metal-gpu (macOS only)
-        run: cargo build -p lattice-embed --features metal-gpu
+        run: cargo build -p lattice-embed --features native,metal-gpu
       # The two metal-gpu legs above build the lattice-inference and lattice-embed
       # libraries (the embed leg pulls in lattice-inference/metal-gpu transitively),
       # so a stale-field constructor in either library is already caught there. What
@@ -1504,7 +1504,7 @@ jobs:
           test -n "$passed"
           test "$passed" -ge 3
       - name: embed — metal-gpu clippy (macOS only)
-        run: cargo clippy -p lattice-embed --features metal-gpu -- -D warnings
+        run: cargo clippy -p lattice-embed --features native,metal-gpu -- -D warnings
       # `lattice_serve` and `chat_metal` require the metal-gpu feature (see
       # required-features in crates/inference/Cargo.toml), so their `#[cfg(test)]`
       # modules — including the #654 capability-matrix fixtures that pin the
@@ -1522,6 +1522,8 @@ jobs:
       # renderers would compile and lint clean while the test that guards
       # against it never ran. Run it alongside the other two serve binaries.
       - name: inference — serve-surface capability-matrix fixtures (macOS only)
+        env:
+          LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
           # test-utils (issue #828) gates the real tiny tokenizer
           # `lattice_serve.rs`'s own `parity_table`/`production_adapter_

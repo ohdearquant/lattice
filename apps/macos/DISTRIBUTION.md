@@ -35,6 +35,11 @@ Options:
 ./apps/macos/scripts/package-app.sh --out /path/to/out
 ```
 
+A plain `cargo build -p lattice-embed` leaves out Qwen3-Embedding and the image part of Qwen3.5. The app loads both, so
+an `embed` that you build yourself for `--skip-cargo` needs `--features native`. The same goes for running the app from
+a source checkout: it takes an existing `target/release/embed` before it builds one. `./scripts/build-app-bins.sh`
+builds all the programs into `target/release` with the right features.
+
 Use full Xcode when building with the macOS 27 SDK. On `2e221be6`, Swift
 6.4.0 with Command Line Tools and SDK 27.0 could not find
 `SwiftUIMacros.StateMacro`. That caused the later errors about assigning

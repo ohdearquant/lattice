@@ -9,20 +9,28 @@ use super::{
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
-use lattice_arch::family::Backend;
-use lattice_inference_core::{info, warn};
+#[cfg(feature = "bert")]
 use lattice_model_bert::BertModel;
-use lattice_model_embeddinggemma2::{EmbeddingGemma2Embedder, EmbeddingGemma2Model};
+#[cfg(feature = "embeddinggemma2")]
+use lattice_model_embeddinggemma2::EmbeddingGemma2Embedder;
+#[cfg(feature = "qwen3-embedding")]
 use lattice_model_qwen3_embedding::QwenModel;
 use lattice_tokenizer::EmbeddingTokenCounts;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "bert")]
+mod bert;
+#[cfg(feature = "embeddinggemma2")]
+mod gemma;
 mod identity;
 mod loading;
+#[cfg(feature = "qwen3-embedding")]
+mod qwen;
+use super::identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentityMode};
+use identity::IdentityFamily;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use identity::identify_bytes;
-pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
 #[doc(hidden)]
 pub use loading::block_on;
 
@@ -43,14 +51,17 @@ impl From<IdentityMode> for LoadPolicy {
 
 /// Loaded model: BERT-family (encoder), Qwen (decoder) or EmbeddingGemma 2 (bidirectional Gemma encoder).
 enum LoadedModel {
+    #[cfg(feature = "bert")]
     Bert {
         model: Arc<BertModel>,
         identity: std::result::Result<EmbeddingSpaceIdentity, String>,
     },
+    #[cfg(feature = "qwen3-embedding")]
     Qwen {
         model: Arc<QwenModel>,
         identity: std::result::Result<EmbeddingSpaceIdentity, String>,
     },
+    #[cfg(feature = "embeddinggemma2")]
     EmbeddingGemma2 {
         embedder: Box<EmbeddingGemma2Embedder>,
         output_dim: Option<usize>,
@@ -73,60 +84,41 @@ impl LoadedModel {
         texts: &[&str],
     ) -> std::result::Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>), String> {
         match self {
+            #[cfg(feature = "bert")]
             LoadedModel::Bert { model, .. } => Ok((
                 model.encode_batch(texts).map_err(|e| e.to_string())?,
                 Some(EmbeddingBackend::Cpu),
             )),
             // Cache-aware; on CPU the cache misses run as packed forwards.
-            LoadedModel::Qwen { model: m, .. } => {
-                Ok((m.encode_batch(texts).map_err(|e| e.to_string())?, None))
+            #[cfg(feature = "qwen3-embedding")]
+            LoadedModel::Qwen { model, .. } => {
+                Ok((model.encode_batch(texts).map_err(|e| e.to_string())?, None))
             }
+            #[cfg(feature = "embeddinggemma2")]
             LoadedModel::EmbeddingGemma2 {
                 embedder,
                 output_dim,
                 ..
-            } => {
-                let model = embedder.model();
-                let ids = texts
-                    .iter()
-                    .map(|text| model.tokenize(text))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                let width = output_dim.unwrap_or_else(|| model.dimensions());
-                let (embeddings, backend) = embedder
-                    .embed_ids_for_service(&ids, width)
-                    .map_err(|e| e.to_string())?;
-                let backend = match backend {
-                    Backend::Metal => Some(EmbeddingBackend::Metal),
-                    Backend::Cpu => Some(EmbeddingBackend::Cpu),
-                    _ => None,
-                };
-                Ok((embeddings, backend))
-            }
+            } => gemma::encode_batch(embedder, *output_dim, texts)
+                .map(|(embeddings, backend, _)| (embeddings, backend)),
         }
     }
 
     /// Token counts per text, from the tokenizer's own pre-truncation length.
     fn count_batch(&self, texts: &[&str]) -> std::result::Result<Vec<TokenCount>, String> {
         match self {
+            #[cfg(feature = "bert")]
             LoadedModel::Bert { model, .. } => Ok(texts
                 .iter()
                 .map(|text| token_count(model.embedding_token_counts(text)))
                 .collect()),
-            LoadedModel::Qwen { model: m, .. } => Ok(texts
+            #[cfg(feature = "qwen3-embedding")]
+            LoadedModel::Qwen { model, .. } => Ok(texts
                 .iter()
-                .map(|text| token_count(m.embedding_token_counts(text)))
+                .map(|text| token_count(model.embedding_token_counts(text)))
                 .collect()),
-            LoadedModel::EmbeddingGemma2 { embedder, .. } => texts
-                .iter()
-                .map(|text| {
-                    embedder
-                        .model()
-                        .tokenize_with_counts(text)
-                        .map(|(_, counts)| token_count(counts))
-                        .map_err(|e| e.to_string())
-                })
-                .collect(),
+            #[cfg(feature = "embeddinggemma2")]
+            LoadedModel::EmbeddingGemma2 { embedder, .. } => gemma::count_batch(embedder, texts),
         }
     }
 
@@ -139,6 +131,7 @@ impl LoadedModel {
         texts: &[&str],
     ) -> std::result::Result<(Vec<Vec<f32>>, Vec<TokenCount>), String> {
         match self {
+            #[cfg(feature = "bert")]
             LoadedModel::Bert { model, .. } => {
                 let mut counts = Vec::with_capacity(texts.len());
                 let vectors = model
@@ -149,37 +142,29 @@ impl LoadedModel {
                     .map_err(|e| e.to_string())?;
                 Ok((vectors, counts))
             }
+            #[cfg(feature = "qwen3-embedding")]
             LoadedModel::Qwen { .. } => {
                 let counts = self.count_batch(texts)?;
                 Ok((self.encode_batch(texts)?, counts))
             }
+            #[cfg(feature = "embeddinggemma2")]
             LoadedModel::EmbeddingGemma2 {
                 embedder,
                 output_dim,
                 ..
-            } => {
-                let model = embedder.model();
-                let mut batch = Vec::with_capacity(texts.len());
-                let mut counts = Vec::with_capacity(texts.len());
-                for text in texts {
-                    let (ids, text_counts) = model
-                        .tokenize_with_counts(text)
-                        .map_err(|e| e.to_string())?;
-                    batch.push(ids);
-                    counts.push(token_count(text_counts));
-                }
-                let width = output_dim.unwrap_or_else(|| model.dimensions());
-                let (embeddings, _) = embedder
-                    .embed_ids_for_service(&batch, width)
-                    .map_err(|e| e.to_string())?;
-                Ok((embeddings, counts))
-            }
+            } => gemma::encode_batch(embedder, *output_dim, texts)
+                .map(|(embeddings, _, counts)| (embeddings, counts)),
         }
     }
 
     fn cache_size(&self) -> usize {
         match self {
-            LoadedModel::Qwen { model: m, .. } => m.cache_size(),
+            #[cfg(feature = "qwen3-embedding")]
+            LoadedModel::Qwen { model, .. } => model.cache_size(),
+            #[allow(
+                unreachable_patterns,
+                reason = "Qwen may be the only family of the build"
+            )]
             _ => 0,
         }
     }
@@ -313,21 +298,10 @@ impl NativeEmbeddingService {
     /// count. Only a model with the same [`IdentityMode::Full`] identity reads
     /// them back. Returns `0` if nothing is loaded or the model has no such identity.
     pub fn save_cache(&self) -> Result<usize> {
-        let Some(Ok(model)) = self.model.get() else {
-            return Ok(0);
-        };
-        match model {
-            LoadedModel::Qwen { model: m, identity } => {
-                let Some(path) =
-                    saved_embeddings_path(self.model_config.model, m.dimensions(), identity)
-                else {
-                    warn!(
-                        "Qwen embeddings not saved: the model was loaded without a full identity"
-                    );
-                    return Ok(0);
-                };
-                m.cache_save(&path)
-                    .map_err(|e| EmbedError::InferenceFailed(e.to_string()))
+        match self.model.get() {
+            #[cfg(feature = "qwen3-embedding")]
+            Some(Ok(LoadedModel::Qwen { model, identity })) => {
+                qwen::save_cache(self.model_config.model, model, identity)
             }
             _ => Ok(0),
         }
@@ -481,237 +455,37 @@ impl NativeEmbeddingService {
 }
 
 /// Synchronous model loading (runs on blocking thread pool).
+#[cfg_attr(
+    not(feature = "qwen3-embedding"),
+    expect(unused_variables, reason = "only Qwen saves embeddings")
+)]
 fn load_model_sync(
     model_config: ModelConfig,
     policy: LoadPolicy,
     directory: Option<&std::path::Path>,
     restore_saved_embeddings: bool,
 ) -> std::result::Result<LoadedModel, String> {
-    if matches!(
-        model_config.model,
-        EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B
-    ) {
-        return load_qwen_model(model_config, policy, directory, restore_saved_embeddings);
+    use IdentityFamily::*;
+    let model = model_config.model;
+    let family = identity::identity_family(model);
+    match family {
+        #[cfg(feature = "bert")]
+        BertSmall | BertFull => bert::load(model_config, policy, directory),
+        #[cfg(feature = "qwen3-embedding")]
+        Qwen => qwen::load(model_config, policy, directory, restore_saved_embeddings),
+        #[cfg(feature = "embeddinggemma2")]
+        Gemma => gemma::load(model_config, policy, directory),
+        Unavailable => Err(format!("unsupported model: {model:?}")),
+        #[allow(unreachable_patterns, reason = "the build may have every family")]
+        _ => Err(format!(
+            "this build cannot load {model}: turn on the feature `{}` of lattice-embed",
+            family.feature()
+        )),
     }
-    let mode = policy.mode;
-    load_model_sync_with_bert_acquisition(
-        model_config,
-        policy,
-        directory,
-        |model_name| {
-            if identity::identity_family(model_config.model) == identity::IdentityFamily::BertSmall
-            {
-                let mode = identity::weight_mode(mode);
-                match directory {
-                    Some(dir) => BertModel::from_directory_with_digest_mode(dir, mode, &mut |_| {}),
-                    None => BertModel::from_pretrained_with_digest_mode(model_name, mode),
-                }
-                .map_err(|e| e.to_string())
-            } else if identity::identity_family(model_config.model)
-                == identity::IdentityFamily::BertFull
-            {
-                match (mode, directory) {
-                    (IdentityMode::Full, Some(dir)) => BertModel::from_directory_with_digest_mode(
-                        dir,
-                        identity::weight_mode(mode),
-                        &mut |_| {},
-                    ),
-                    (IdentityMode::Full, None) => BertModel::from_pretrained_with_digest_mode(
-                        model_name,
-                        identity::weight_mode(mode),
-                    ),
-                    (IdentityMode::Header, Some(dir)) => BertModel::from_directory(dir),
-                    (IdentityMode::Header, None) => BertModel::from_pretrained(model_name),
-                }
-                .map_err(|e| e.to_string())
-            } else {
-                BertModel::from_pretrained(model_name).map_err(|e| e.to_string())
-            }
-        },
-        identity::identify,
-    )
-}
-
-/// `max_seq_length` of the paraphrase-multilingual-MiniLM-L12-v2 sentence-transformers
-/// configuration. Its native identity names vectors of inputs truncated at this length, so
-/// a change here changes the vectors and needs a new identity version.
-const PARAPHRASE_MULTILINGUAL_REFERENCE_INPUT_LIMIT: usize = 128;
-
-/// `max_seq_length` of the all-MiniLM-L6-v2 sentence-transformers configuration, below the
-/// model's 512 positions. Its native identity names vectors of inputs truncated at this
-/// length, so a change here changes the vectors and needs a new identity version.
-const ALL_MINILM_L6_V2_REFERENCE_INPUT_LIMIT: usize = 256;
-
-/// Input length limit of the model's reference implementation where it is below the
-/// limit the native tokenizer loads with. A longer input is truncated to it.
-fn reference_input_limit(model: EmbeddingModel) -> Option<usize> {
-    match model {
-        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => {
-            Some(PARAPHRASE_MULTILINGUAL_REFERENCE_INPUT_LIMIT)
-        }
-        EmbeddingModel::AllMiniLmL6V2 => Some(ALL_MINILM_L6_V2_REFERENCE_INPUT_LIMIT),
-        _ => None,
-    }
-}
-
-fn load_model_sync_with_bert_acquisition(
-    model_config: ModelConfig,
-    policy: impl Into<LoadPolicy>,
-    directory: Option<&std::path::Path>,
-    acquire_bert: impl FnOnce(&str) -> std::result::Result<BertModel, String>,
-    identify: impl FnOnce(
-        &BertModel,
-        IdentityMode,
-    ) -> std::result::Result<EmbeddingSpaceIdentity, String>,
-) -> std::result::Result<LoadedModel, String> {
-    let policy = policy.into();
-    let mode = policy.mode;
-    match model_config.model {
-        EmbeddingModel::BgeSmallEnV15
-        | EmbeddingModel::BgeBaseEnV15
-        | EmbeddingModel::BgeLargeEnV15
-        | EmbeddingModel::MultilingualE5Small
-        | EmbeddingModel::MultilingualE5Base
-        | EmbeddingModel::AllMiniLmL6V2
-        | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => {
-            let model_name = model_config.model.to_string();
-            info!(model = %model_name, "loading native BERT embedding model");
-            let mut bert = acquire_bert(&model_name)?;
-            if policy.ordered_l2 {
-                bert = bert.with_ordered_l2();
-            }
-            // Route each model family through its correct pooling strategy.
-            // BGE uses CLS pooling; E5 and MiniLM use mean pooling.
-            if let Some(pooling) = model_config.model.bert_pooling() {
-                bert.set_pooling(pooling);
-            }
-            if let Some(limit) = reference_input_limit(model_config.model) {
-                bert.limit_input_tokens(limit).map_err(|e| e.to_string())?;
-            }
-            let identity = match model_config.model {
-                EmbeddingModel::BgeSmallEnV15 => identify(&bert, mode),
-                EmbeddingModel::BgeBaseEnV15 | EmbeddingModel::BgeLargeEnV15 => {
-                    identity::identify_bge_variant(&bert, mode, model_config.model)
-                }
-                EmbeddingModel::MultilingualE5Small | EmbeddingModel::MultilingualE5Base => {
-                    identity::identify_e5(&bert, mode, model_config.model)
-                }
-                EmbeddingModel::AllMiniLmL6V2
-                | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => {
-                    identity::identify_minilm(&bert, mode, model_config.model)
-                }
-                _ => Ok(EmbeddingSpaceIdentity::Unavailable),
-            };
-            Ok(LoadedModel::Bert {
-                model: Arc::new(bert),
-                identity,
-            })
-        }
-        EmbeddingModel::EmbeddingGemma2 => {
-            load_embeddinggemma2_model(model_config, policy, directory)
-        }
-        other => Err(format!("unsupported model: {other:?}")),
-    }
-}
-
-fn load_qwen_model(
-    model_config: ModelConfig,
-    policy: impl Into<LoadPolicy>,
-    directory: Option<&std::path::Path>,
-    restore_saved_embeddings: bool,
-) -> std::result::Result<LoadedModel, String> {
-    model_config.validate().map_err(|e| e.to_string())?;
-    let policy = policy.into();
-    let mode = policy.mode;
-    let model_type = model_config.model;
-    let model_name = model_type.to_string();
-    info!(
-        model = %model_name,
-        output_dim = ?model_config.output_dim,
-        "loading Qwen embedding model"
-    );
-    let model_dir = match directory {
-        Some(directory) => directory.to_path_buf(),
-        None => snapshot_model_dir(model_type)?,
-    };
-    let mut model = if mode == IdentityMode::Full {
-        QwenModel::from_directory_with_full_report(&model_dir)
-    } else {
-        QwenModel::from_directory(&model_dir)
-    }
-    .map_err(|e| e.to_string())?;
-    let hidden = model.config().hidden_size;
-    if let Some(width) = model_config.output_dim
-        && width > hidden
-    {
-        return Err(format!(
-            "embedding output dimension {width} exceeds checkpoint hidden size {hidden} for {model_name}"
-        ));
-    }
-    model.set_output_dim(model_config.output_dim);
-    if policy.ordered_l2 {
-        model = model.with_ordered_l2();
-    }
-    let identity = identity::identify_qwen(&model, model_type, mode);
-    if restore_saved_embeddings {
-        restore_qwen_cache(&model, model_type, &identity);
-    }
-    Ok(LoadedModel::Qwen {
-        model: Arc::new(model),
-        identity,
-    })
-}
-
-fn restore_qwen_cache(
-    model: &QwenModel,
-    model_type: EmbeddingModel,
-    identity: &std::result::Result<EmbeddingSpaceIdentity, String>,
-) {
-    let Some(path) = saved_embeddings_path(model_type, model.dimensions(), identity) else {
-        return;
-    };
-    match model.cache_load(&path) {
-        Ok(0) => {}
-        Ok(n) => info!(entries = n, path = %path.display(), "loaded embedding cache"),
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "embedding cache failed integrity check, ignoring (will regenerate on next save)");
-        }
-    }
-}
-
-fn load_embeddinggemma2_model(
-    model_config: ModelConfig,
-    policy: LoadPolicy,
-    directory: Option<&std::path::Path>,
-) -> std::result::Result<LoadedModel, String> {
-    model_config.validate().map_err(|e| e.to_string())?;
-    info!(
-        output_dim = ?model_config.output_dim,
-        "loading EmbeddingGemma 2 embedding model"
-    );
-    let model_dir = match directory {
-        Some(directory) => directory.to_path_buf(),
-        None => snapshot_model_dir(EmbeddingModel::EmbeddingGemma2)?,
-    };
-    let mode = policy.mode;
-    let mut model = if mode == IdentityMode::Full {
-        EmbeddingGemma2Model::from_model_dir_with_full_report(&model_dir, &mut |_| {})
-    } else {
-        EmbeddingGemma2Model::from_model_dir(&model_dir)
-    }
-    .map_err(|e| e.to_string())?;
-    if policy.ordered_l2 {
-        model = model.with_ordered_l2();
-    }
-    let identity = identity::identify_gemma(&model, model_config.output_dim, mode);
-    Ok(LoadedModel::EmbeddingGemma2 {
-        embedder: Box::new(EmbeddingGemma2Embedder::new(model)),
-        output_dim: model_config.output_dim,
-        identity,
-    })
 }
 
 /// Locate an encoder without installing through a user override.
+#[cfg(any(feature = "qwen3-embedding", feature = "embeddinggemma2"))]
 fn snapshot_model_dir(model: EmbeddingModel) -> std::result::Result<std::path::PathBuf, String> {
     let key = match model {
         EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B => {
@@ -740,40 +514,6 @@ fn snapshot_model_dir(model: EmbeddingModel) -> std::result::Result<std::path::P
             dir.display(),
         ))
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_CACHE_DIRECTORY: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-fn saved_embeddings_directory() -> std::path::PathBuf {
-    #[cfg(test)]
-    if let Some(directory) = TEST_CACHE_DIRECTORY.with(|value| value.borrow().clone()) {
-        return directory;
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    std::path::PathBuf::from(home)
-        .join(".lattice")
-        .join("cache")
-}
-
-/// The file for the saved embeddings of one loaded model. Its name carries the
-/// identity of everything that decides a vector: all bytes of the weights, the
-/// tokenizer and the settings. A revision label does not prove any of them.
-fn saved_embeddings_path(
-    model: EmbeddingModel,
-    dimensions: usize,
-    identity: &std::result::Result<EmbeddingSpaceIdentity, String>,
-) -> Option<std::path::PathBuf> {
-    let Ok(EmbeddingSpaceIdentity::Known(id)) = identity else {
-        return None;
-    };
-    if id.mode() != IdentityMode::Full {
-        return None;
-    }
-    let digest = lattice_inference_core::hex_lower(&id.digest());
-    Some(saved_embeddings_directory().join(format!("embed_{model}_{dimensions}d_{digest}.bin")))
 }
 
 impl EmbeddingService for NativeEmbeddingService {
@@ -932,6 +672,7 @@ mod pooling_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::qwen::{saved_embeddings_directory, saved_embeddings_path};
     use super::*;
 
     mod qwen_fixture {

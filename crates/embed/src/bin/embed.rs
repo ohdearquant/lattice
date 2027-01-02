@@ -16,14 +16,15 @@
 //! is categorically unsupported on `wasm32-unknown-unknown` (no OS threads). It
 //! has no browser equivalent, so the whole CLI is gated to native targets; wasm32
 //! gets a no-op `main` below so the crate's bin target still links
-//! (`required-features` can't exclude a target, only a feature set, and `native`
-//! stays on by default).
+//! (`required-features` can't exclude a target, only a feature set, and the
+//! default set has model families).
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "embed/limits.rs"]
 mod limits;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "embed"]
 mod cli {
     use std::io::Read;
     use std::process::ExitCode;
@@ -32,15 +33,15 @@ mod cli {
 
     use super::limits::{INPUT_JSON_BYTES, INPUT_JSON_MIB};
     use lattice_embed::service::{EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
-    use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
     use lattice_embed::{
         DEFAULT_MAX_BATCH_SIZE, EmbedError, EmbeddingModel, EmbeddingRole, EmbeddingService,
         NativeEmbeddingService,
     };
-    use lattice_inference_core::InferenceError;
-    use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
-    use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
-    use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part;
+
+    #[cfg(feature = "embeddinggemma2")]
+    mod gemma_images;
+    #[cfg(feature = "qwen35-vision")]
+    mod qwen35_images;
 
     fn usage() -> String {
         format!(
@@ -238,9 +239,9 @@ common options:
         if images.is_empty() && vision_model_dir.is_some() {
             return Err("--vision-model-dir requires --image".into());
         }
-        let pooling = match pooling_arg.as_deref() {
-            None | Some("mean_visual") => PoolingStrategy::MeanVisualTokens,
-            Some("last_token") => PoolingStrategy::LastToken,
+        let last_token = match pooling_arg.as_deref() {
+            None | Some("mean_visual") => false,
+            Some("last_token") => true,
             Some(other) => {
                 return Err(format!(
                     "--pooling must be 'mean_visual' or 'last_token', got '{other}'"
@@ -259,16 +260,10 @@ common options:
                 prompt.unwrap_or_default()
             };
             if gemma {
-                return Ok(
-                    gemma_images(&images, dir, &prompt, output).unwrap_or_else(|err| {
-                        failure(format_args!(
-                            "EmbeddingGemma 2 image embedding failed: {err}"
-                        ))
-                    }),
-                );
+                return Ok(gemma_images(&images, dir, &prompt, output).unwrap_or_else(failure));
             }
             return Ok(
-                run_image_mode(&images, dir, &prompt, pooling, use_metal, output)
+                qwen35_images(&images, dir, &prompt, last_token, use_metal, output)
                     .unwrap_or_else(failure),
             );
         }
@@ -482,131 +477,28 @@ common options:
         out.flush()
     }
 
-    fn read_gemma_image(path: &str) -> Result<EmbeddingGemma2Rgb8Image, InferenceError> {
-        const LIMIT: u64 = 64 * 1024 * 1024;
-        let invalid =
-            |err: std::io::Error| InferenceError::InvalidInput(format!("reading '{path}': {err}"));
-        let too_large = || InferenceError::InvalidInput(format!("image '{path}' exceeds 64 MiB"));
-        let file = std::fs::File::open(path).map_err(invalid)?;
-        let len = file.metadata().map_err(invalid)?.len();
-        if len > LIMIT {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::with_capacity(len as usize + 1);
-        file.take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(invalid)?;
-        if bytes.len() as u64 > LIMIT {
-            return Err(too_large());
-        }
-        EmbeddingGemma2Rgb8Image::from_encoded(&bytes)
+    #[cfg(feature = "embeddinggemma2")]
+    use gemma_images::run as gemma_images;
+    #[cfg(not(feature = "embeddinggemma2"))]
+    fn gemma_images(_: &[String], _: &str, _: &str, _: Output) -> Result<ExitCode, &'static str> {
+        Err(
+            "this build has no EmbeddingGemma 2: turn on the feature `embeddinggemma2` of lattice-embed",
+        )
     }
-
-    fn gemma_images(
-        images: &[String],
-        dir: &str,
-        prompt: &str,
-        output: Output,
-    ) -> Result<ExitCode, InferenceError> {
-        eprintln!("Loading EmbeddingGemma 2 checkpoint from {dir}...");
-        let model = EmbeddingGemma2Model::from_model_dir(std::path::Path::new(dir))?;
-        let dims = model.dimensions();
-        eprintln!("Dimensions: {dims}");
-        eprintln!("Images:     {}\n", images.len());
-        let t0 = Instant::now();
-        let mut parts = Vec::with_capacity(2);
-        if !prompt.is_empty() {
-            parts.push(EmbeddingGemma2Part::Text(prompt.to_owned()));
-        }
-        let mut embeddings = Vec::with_capacity(images.len());
-        for path in images {
-            parts.push(EmbeddingGemma2Part::Image(read_gemma_image(path)?));
-            let mut rows = model
-                .encode_parts_at_widths(&parts, &[dims], &mut || false)?
-                .embeddings;
-            parts.pop();
-            if rows.len() != 1 || rows[0].len() != dims {
-                return Err(InferenceError::Inference(
-                    "unexpected EmbeddingGemma 2 image output shape".into(),
-                ));
-            }
-            embeddings.append(&mut rows);
-        }
-        let elapsed_ms = t0.elapsed().as_millis();
-        Ok(report(dir, &embeddings, elapsed_ms, true, output))
-    }
-
-    /// `--image` mode: pool one embedding per image through a loaded
-    /// vision-language checkpoint. Kept synchronous (unlike the text path's
-    /// `NativeEmbeddingService`, which downloads over the network) since
-    /// checkpoint loading and pooled inference here are local, CPU/GPU-bound
-    /// work with nothing to `.await`.
-    fn run_image_mode(
-        images: &[String],
-        vision_model_dir: &str,
-        prompt: &str,
-        pooling: PoolingStrategy,
-        use_metal: bool,
-        mut output: Output,
-    ) -> Result<ExitCode, String> {
-        eprintln!("Loading vision-language checkpoint from {vision_model_dir}...");
-        let dir = std::path::Path::new(vision_model_dir);
-        let model = if output.identity {
-            VisionEmbeddingModel::from_directory_identified(dir)
-        } else {
-            VisionEmbeddingModel::from_directory(dir)
-        }
-        .map_err(|err| format!("failed to load vision-language checkpoint: {err}"))?;
-        let dims = model.dimensions();
-        eprintln!("Dimensions: {dims}");
-        eprintln!("Images:     {}\n", images.len());
-
-        let t0 = Instant::now();
-        let mut embeddings = Vec::with_capacity(images.len());
-        for path in images {
-            let bytes = std::fs::read(path)
-                .map_err(|err| format!("failed to read image '{path}': {err}"))?;
-            let failed = |err| {
-                if use_metal {
-                    format!(
-                        "Metal embedding failed for '{path}': {err}\n\
-                         Falling back to the CPU path is not automatic -- rerun without \
-                         --metal if that is what you want."
-                    )
-                } else {
-                    format!("embedding failed for '{path}': {err}")
-                }
-            };
-            if output.identity {
-                let batch = if use_metal {
-                    model.embed_image_metal_identified(&bytes, prompt, pooling)
-                } else {
-                    model.embed_image_identified(&bytes, prompt, pooling)
-                }
-                .map_err(failed)?;
-                let rows = output.bind(batch, 1).map_err(|err| err.to_string())?;
-                if rows[0].len() != dims {
-                    return Err(format!("unexpected image output width for '{path}'"));
-                }
-                embeddings.extend(rows);
-            } else {
-                let row = if use_metal {
-                    model.embed_image_metal(&bytes, prompt, pooling)
-                } else {
-                    model.embed_image(&bytes, prompt, pooling)
-                }
-                .map_err(failed)?;
-                embeddings.push(row);
-            }
-        }
-        let elapsed_ms = t0.elapsed().as_millis();
-        Ok(report(
-            vision_model_dir,
-            &embeddings,
-            elapsed_ms,
-            true,
-            output,
-        ))
+    #[cfg(feature = "qwen35-vision")]
+    use qwen35_images::run as qwen35_images;
+    #[cfg(not(feature = "qwen35-vision"))]
+    fn qwen35_images(
+        _: &[String],
+        _: &str,
+        _: &str,
+        _: bool,
+        _: bool,
+        _: Output,
+    ) -> Result<ExitCode, &'static str> {
+        Err(
+            "this build has no Qwen3.5 images: turn on the feature `qwen35-vision` of lattice-embed",
+        )
     }
 
     #[test]
@@ -695,12 +587,16 @@ fn main() -> std::process::ExitCode {
     // Answer before anything else. Neither models nor standard input are needed.
     let flags = std::env::args_os().skip(1);
     if flags.len() == 2 && flags.eq(["--help", "--json"].map(std::ffi::OsString::from)) {
+        let mut features = vec!["input-json", "token-counts", "identity"];
+        if cfg!(feature = "embeddinggemma2") {
+            features.push("embeddinggemma-2-images");
+        }
         println!(
             "{}",
             serde_json::json!({
                 "schema": "lattice.embed/1",
                 "version": env!("CARGO_PKG_VERSION"),
-                "features": ["input-json", "token-counts", "identity", "embeddinggemma-2-images"]
+                "features": features
             })
         );
         return std::process::ExitCode::SUCCESS;

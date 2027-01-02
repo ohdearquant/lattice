@@ -1582,6 +1582,7 @@ dependencies = [
  "image",
  "lattice-arch",
  "lattice-compute",
+ "lattice-embed",
  "lattice-inference",
  "lattice-inference-core",
  "lattice-metal-runtime",

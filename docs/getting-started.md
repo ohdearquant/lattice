@@ -190,16 +190,22 @@ Vectors of different sizes cannot be compared, so store them separately.
 
 | Feature                    | Default | Description                                                               |
 | -------------------------- | ------- | ------------------------------------------------------------------------- |
-| `native`                   | yes     | The embedding models and `NativeEmbeddingService`                         |
+| `embeddinggemma2`          | yes     | EmbeddingGemma 2, text and images                                         |
+| `bert`                     | yes     | BGE, multilingual E5 and MiniLM                                           |
+| `qwen3-embedding`          | no      | Qwen3-Embedding                                                           |
+| `qwen35-vision`            | no      | Image embeddings with Qwen3.5                                             |
+| `native`                   | no      | All four model families                                                   |
 | `image`                    | yes     | PNG and JPEG decoding for image embeddings                                |
 | `download`                 | yes     | Downloads on first use                                                    |
 | `metal-gpu`                | no      | Metal on macOS for Qwen3-Embedding and EmbeddingGemma 2                   |
 | `x86-gemm`, `aarch64-gemm` | no      | The `gemm` crate for matrix products                                      |
-| `wasm`                     | no      | WebAssembly bindings, used without `native`                               |
+| `wasm`                     | no      | WebAssembly bindings for the `bert` models                                |
 | `avx512`                   | no      | Does nothing and is kept for old manifests; AVX-512 is chosen at run time |
 
-To build without the downloader, for WebAssembly or a cross-compile, use
-`--no-default-features --features native`.
+Loading a model whose family is not in the build returns an error that names the feature.
+
+To build without the downloader, for WebAssembly or a cross-compile, use `--no-default-features` and
+name the families, for example `--features embeddinggemma2,bert`.
 
 ### lattice-inference
 

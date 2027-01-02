@@ -121,7 +121,7 @@ fann (7.7K)                                      ← depends on lora (LoRA descr
 inference (~118K)                                 ← depends on inference-core + tokenizer + grammar + weights + quant + arch + compute + model-io;
                                                    optional metal-runtime under `metal-gpu`;
     |                                               optional dep on fann (`mixture` or `metal-gpu` feature)
-embed (12K)   tune (20K)   serve               ← embed uses inference-core + inference; tune uses fann + inference;
+embed (12K)   tune (20K)   serve               ← embed uses inference-core + the model crates; tune uses fann + inference;
                                                  serve (application) uses inference (`serving-support`) + tokenizer + weights
 ```
 
@@ -134,17 +134,18 @@ those two and on `arch`, while `compute` depends on `inference-core`,
 `tokenizer`, `weights` and `arch`. `model-io` depends only on
 `inference-core`. `inference` re-exports the extracted public items at their
 original paths. `fann` depends on `lora` unconditionally and re-exports it at
-`lattice_fann::lora`, the path it had before the move. Of the four edges among the other crates, three are
+`lattice_fann::lora`, the path it had before the move. Of the three edges among the other crates, two are
 feature-gated, and the gates do not all default the same way, so "depends on" in
 the diagram is not one relationship. `tune` depends on `fann` unconditionally.
-The other three are optional deps: `embed` to `inference` is enabled through
-`native`, which is in embed's default set, so it is present in an ordinary
-build; `inference` to `fann` is behind `mixture` or `metal-gpu`, and `tune` to
+The other two are optional deps: `inference` to `fann` is behind `mixture` or `metal-gpu`, and `tune` to
 `inference` is behind `inference-hook` or `train-backward`, and neither of those
 is in its crate's default set. A default `cargo build -p lattice-tune` therefore
 does not compile `lattice-inference` at all — six targets pull it in through
 `required-features` and that is the whole of its reach. Check the manifest
-before assuming an edge is live in the build you are looking at.
+before assuming an edge is live in the build you are looking at. `embed` takes
+the model crates directly, one for each family feature (`embeddinggemma2` and
+`bert` are on by default, `qwen3-embedding` and `qwen35-vision` are not), and
+uses `inference` in its tests only.
 
 `serve` (`lattice-serve`) is an application crate, not a library layer: it holds
 the OpenAI-compatible HTTP server and the `lattice` and `lattice_serve`

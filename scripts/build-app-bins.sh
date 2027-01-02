@@ -47,8 +47,9 @@ build_bin -p lattice-inference --bin eval_perplexity --features f16,metal-gpu
 build_bin -p lattice-inference --bin chat_metal      --features f16,metal-gpu
 build_bin -p lattice-serve     --bin lattice_serve   --features f16,metal-gpu
 
-# lattice-embed — `native` is a default feature, so no explicit --features.
-build_bin -p lattice-embed     --bin embed
+# lattice-embed: the app selects Qwen3 text models and Qwen3.5 image embeddings, which are not in the
+# default features.
+build_bin -p lattice-embed     --bin embed --features native
 
 if [ "$FAIL" -ne 0 ]; then
     echo ""

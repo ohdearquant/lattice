@@ -177,20 +177,28 @@ println!("Hit rate: {:.1}%", stats.hit_rate() * 100.0);
 
 ## Feature Flags
 
-| Feature     | Default | Description                                                                                                                                                                                                                         |
-| ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `native`    | Yes     | Enable local embedding via pure Rust inference                                                                                                                                                                                      |
-| `image`     | Yes     | PNG/JPEG decoding for vision embeddings (implies `native`)                                                                                                                                                                          |
-| `download`  | Yes     | First-use model downloads (implies `native`)                                                                                                                                                                                        |
-| `wasm`      | No      | wasm-bindgen JS bindings for a browser-loadable `.wasm` module                                                                                                                                                                      |
-| `metal-gpu` | No      | Forwards Metal support to the model crates                                                                                                                                                                                          |
-| `avx512`    | No      | Deprecated no-op — the AVX-512 VNNI int8 kernel is compiled unconditionally on stable x86_64 and is selected at runtime only when AVX-512F/BW/VNNI are all detected; otherwise AVX2 or scalar runs; kept for manifest compatibility |
+| Feature           | Default | Description                                                                                                                                                                                                                         |
+| ----------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `embeddinggemma2` | Yes     | EmbeddingGemma 2, text and images                                                                                                                                                                                                   |
+| `bert`            | Yes     | BGE, multilingual E5 and MiniLM                                                                                                                                                                                                     |
+| `qwen3-embedding` | No      | Qwen3-Embedding                                                                                                                                                                                                                     |
+| `qwen35-vision`   | No      | Image embeddings with Qwen3.5 (`lattice_embed::vision`); brings in the Qwen3.5 text generator                                                                                                                                       |
+| `native`          | No      | All four model families                                                                                                                                                                                                             |
+| `image`           | Yes     | PNG and JPEG decoding for the families that take images                                                                                                                                                                             |
+| `download`        | Yes     | Downloads of a model at its first use                                                                                                                                                                                               |
+| `wasm`            | No      | wasm-bindgen JS bindings for a browser-loadable `.wasm` module                                                                                                                                                                      |
+| `metal-gpu`       | No      | Forwards Metal support to the model crates                                                                                                                                                                                          |
+| `avx512`          | No      | Deprecated no-op — the AVX-512 VNNI int8 kernel is compiled unconditionally on stable x86_64 and is selected at runtime only when AVX-512F/BW/VNNI are all detected; otherwise AVX2 or scalar runs; kept for manifest compatibility |
 
 ```toml
 [dependencies]
 lattice-embed = { version = "0.25", default-features = false }  # SIMD only
-lattice-embed = { version = "0.25" }  # Full (native + SIMD)
+lattice-embed = { version = "0.25" } # EmbeddingGemma 2, BGE, E5 and MiniLM
 ```
+
+From 0.26 on each model family has its own feature. A build holds only the families it names, and
+loading a model of another family returns an error that names the missing feature. For EmbeddingGemma 2
+alone use `default-features = false, features = ["embeddinggemma2", "parallel"]`.
 
 ## Batch Processing
 

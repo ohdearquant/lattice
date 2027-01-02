@@ -1,7 +1,5 @@
-use super::{
-    Artifact, ArtifactRole, EmbeddingModel, EmbeddingSpaceDescriptor, EmbeddingSpaceIdentity,
-    IdentityMode, PolicyEntry, PolicyValue,
-};
+use super::{EmbeddingModel, EmbeddingSpaceDescriptor, EmbeddingSpaceIdentity, IdentityMode};
+use lattice_arch::embedding_space::{Artifact, ArtifactRole, PolicyEntry, PolicyValue};
 use lattice_model_qwen3_embedding::QwenModel;
 use lattice_tokenizer::common::TokenizerPolicyValue;
 

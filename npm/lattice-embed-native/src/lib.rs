@@ -32,8 +32,8 @@
 // guardrails (`crates/embed/src/service/mod.rs`) so this binding and
 // `NativeEmbeddingService`/`CachedEmbeddingService` stay a single source of
 // truth for what "too large" means -- both are `pub` and re-exported
-// unconditionally at the `lattice_embed` crate root (not gated behind the
-// `native` feature), so this crate can depend on them directly.
+// unconditionally at the `lattice_embed` crate root (not gated behind a
+// model family's feature), so this crate can depend on them directly.
 use lattice_embed::{DEFAULT_MAX_BATCH_SIZE, EmbeddingModel as ModelFamily, MAX_TEXT_BYTES};
 use lattice_model_bert::BertModel;
 use napi::bindgen_prelude::{AsyncTask, Float32Array, Task};
