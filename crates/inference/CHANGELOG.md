@@ -46,7 +46,7 @@ workspace version; the workspace release notes are in
 
 ### Removed
 
-- **Breaking:** the module `batch`, which re-exported `lattice_compute::batch`. The continuous batching engine (`BatchWorker`, `FifoScheduler`, `Sequence`, `SequenceManager` and their settings) was never used by a server or a model of lattice. A program that used it stays on 0.25 or runs the steps of its sequences itself.
+- **Breaking:** the module `batch`, which re-exported `lattice_compute::batch`. Its documentation named 1.0 as the release that removes it; it goes now because the code behind it goes. The continuous batching engine (`BatchWorker`, `FifoScheduler`, `Sequence`, `SequenceManager` and their settings) was never used by a server or a model of lattice. A program that used it stays on 0.25 or runs the steps of its sequences itself.
 
 ## [0.13.0] - 2026-10-18
 
