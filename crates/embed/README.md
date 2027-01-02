@@ -325,18 +325,18 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 40    | 13570 | 1486    | 1212  | 318   | 214         | 0        |
+| `src/`      | 40    | 13570 | 1491    | 1213  | 318   | 214         | 0        |
 | `tests/`    | 16    | 3667  | 475     | 484   | 131   | 0           | 0        |
 | `benches/`  | 5     | 1731  | 288     | 369   | 0     | 0           | 0        |
 | `examples/` | 5     | 372   | 91      | 68    | 0     | 0           | 0        |
-| total       | 66    | 19340 | 2340    | 2133  | 449   | 214         | 0        |
+| total       | 66    | 19340 | 2345    | 2134  | 449   | 214         | 0        |
 
 Other tracked files (the README excluded):
 
 | Extension | Files | Size      |
 | --------- | ----- | --------- |
 | `.json`   | 14    | 796.3 KiB |
-| `.md`     | 10    | 154.4 KiB |
+| `.md`     | 10    | 154.6 KiB |
 | `.mjs`    | 2     | 27.2 KiB  |
 | `.toml`   | 2     | 12.1 KiB  |
 | `.txt`    | 1     | 386 B     |
