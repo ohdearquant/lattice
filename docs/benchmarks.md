@@ -278,7 +278,7 @@ Benchmarks in `crates/inference/benches/`:
 
 - `inference_bench.rs` — matmul, attention, layer norm, GELU, softmax at BERT-small dimensions
 - `decode_attn_bench.rs` — decoder attention path (Qwen3)
-- `kv_cache_layout_bench.rs` — KV cache access patterns (flat vs. paged)
+- `kv_cache_layout_bench.rs` — KV cache reads by sequence position and by head
 - `tokenizer_bench.rs` — tokenizer throughput for WordPiece/BPE/SentencePiece
 - `e2e_bench.rs` — end-to-end embedding latency (requires downloaded models, marked `#[ignore]`)
 - `topk_readback.rs` — top-k sampling readback from GPU
@@ -311,9 +311,10 @@ without running a full model.
 **Attention scaling**: Sequence length strongly affects attention cost. The attention benchmarks
 cover 32, 64, 128, 256, and 512 token sequences with BERT-small head dimensions.
 
-**KV cache layout**: The `kv_cache_layout_bench.rs` benchmark compares flat (contiguous)
-and paged KV cache memory layouts. This matters for batched inference where sequence lengths
-differ.
+**KV cache layout**
+
+`kv_cache_layout_bench.rs` compares sequence-major and head-major reads at 512, 1,024 and
+2,048 tokens with four KV heads of width 128.
 
 **Tokenizer throughput**: Tokenization is often overlooked as a bottleneck. The tokenizer
 benchmark measures tokens/second for all three tokenizer implementations.

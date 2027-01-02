@@ -14,9 +14,9 @@ Metal shader proposed here. The shipped solution is chunked batched prefill:
 prefill time. The full Metal FA2 kernel (new shader extraction into `crates/lattice-metal/`) and the
 int8/int4 KV-cache quantization chain described in this ADR were not built. F16 storage has partially
 shipped: `FlatKVCache` always stores f16, while the Qwen3.5 `MetalKvCache` has an opt-in f16 path
-selected by `LATTICE_KV_F16`. `PagedKVCache` and `PrefixPageCache` still store f32. The ADR remains
-as the historical design proposal; paged/prefix f16 storage and the int8/int4 chain are open future
-work.
+selected by `LATTICE_KV_F16`. `PagedKVCache` and `PrefixPageCache` stored f32 and are gone since 0.26
+([ADR-047](ADR-047-paged-kv-cache.md)). The ADR remains as the historical design proposal; the int8/int4
+chain is open future work.
 
 ---
 

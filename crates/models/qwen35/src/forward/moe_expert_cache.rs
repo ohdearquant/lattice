@@ -115,8 +115,8 @@ use std::path::Path;
 /// device-budget derivation.
 pub const MOE_EXPERT_CACHE_SLOTS_ENV: &str = "LATTICE_MOE_EXPERT_CACHE_SLOTS";
 
-/// Cache-pool sizing knobs, mirroring the shape of `PagedKVCacheConfig`
-/// (`kv_cache/paged.rs`) for the analogous MoE-expert paging problem.
+/// Sets the number of resident expert slots. The default uses the device
+/// budget calculated by [`moe_expert_cache_num_slots`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MoeExpertCacheConfig {
     /// Explicit slot-count override. `None` defers to

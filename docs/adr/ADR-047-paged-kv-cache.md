@@ -1,6 +1,6 @@
 # ADR-047: Paged KV Cache with Prefix Reuse
 
-**Status**: Accepted (KV element format superseded by ADR-062 for f16/int8/int4)
+**Status**: Retired in 0.26 along with the paged KV implementation and `PrefixPageCache`. `AdapterId` remains in use for cross-turn planning.
 **Date**: 2026-05-19
 **Crate**: `lattice-inference`
 **Amendment (2026-05-27)**: ADR-062 proposes replacing `Arc<[f32]>` page storage with format-parameterized `KvFormat` (f16/int8/int4). The page adapter namespacing, LRU ownership, restore/promote semantics, and 256-token multi-sequence page design remain unchanged. `PrefixPageCache` `prefix_page_size` (default 64 tokens, `prefix.rs:111`) is the authoritative prefix matching granularity.

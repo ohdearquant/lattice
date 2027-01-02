@@ -139,7 +139,7 @@ pub mod forecast;
 pub mod generation;
 /// Grammar-constrained decoding and logit masking. See [`model`] and [`sampling`].
 pub mod grammar;
-/// Flat and paged key/value cache implementations. See [`model`] and [`forward`].
+/// Flat key/value storage and cross-turn planning. See [`model`] and [`forward`].
 pub mod kv_cache;
 /// PEFT/MLX LoRA safetensors loading: a path in, the `(layers, descriptor)` pair the
 /// Metal engine takes out. Every item in it is Metal-only, so the module itself is

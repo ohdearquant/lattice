@@ -10,6 +10,8 @@ Source ref: `origin/main` at `4772d5b`.
 
 Inventory basis: `../explorer/adr-inventory.md` listed 65 markdown files under `docs/adr/` on `origin/main`: 64 numbered ADRs plus `INDEX.md`. This change adds ADR-065 (the companion methodology ADR), bringing committed HEAD to 65 numbered ADRs plus `INDEX.md`. Statuses below are classified from source evidence or concrete source gaps, not ADR prose alone. If an ADR makes no current code-checkable claim beyond an implemented path, it is marked `current` with the relevant source path.
 
+**Since 0.26:** the table below is the state of that source ref. The code it names for ADR-019, ADR-047 and ADR-048, and `PagedKVCache` for ADR-004, has been removed.
+
 ## Classification Table
 
 | ADR   | Title                                                                     | Status                | One-line Evidence                                                                                                                                                                                                           |
