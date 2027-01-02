@@ -56,9 +56,9 @@ This runs on the CPU. On a Mac, EmbeddingGemma 2 and Qwen3-Embedding also run on
 lattice-embed = { version = "0.25", features = ["metal-gpu"] }
 ```
 
-The feature is off by default because it adds the Metal packages to the build. The code above stays
-the same, the service takes the GPU by itself, and a batch that fails there runs again on the CPU. On
-other systems the models stay on the CPU.
+This feature also builds the EmbeddingGemma 2 GPU path for iOS. Qwen3-Embedding uses
+Metal only on macOS. The service selects the GPU when available and retries failed batches on
+the CPU. The feature is off by default to keep the Metal packages out of CPU builds.
 
 ### CachedEmbeddingService
 
@@ -183,7 +183,7 @@ println!("Hit rate: {:.1}%", stats.hit_rate() * 100.0);
 | `image`     | Yes     | PNG/JPEG decoding for vision embeddings (implies `native`)                                                                                                                                                                          |
 | `download`  | Yes     | First-use model downloads (implies `native`)                                                                                                                                                                                        |
 | `wasm`      | No      | wasm-bindgen JS bindings for a browser-loadable `.wasm` module                                                                                                                                                                      |
-| `metal-gpu` | No      | Enables `lattice-inference/metal-gpu`                                                                                                                                                                                               |
+| `metal-gpu` | No      | Forwards Metal support to the model crates                                                                                                                                                                                          |
 | `avx512`    | No      | Deprecated no-op — the AVX-512 VNNI int8 kernel is compiled unconditionally on stable x86_64 and is selected at runtime only when AVX-512F/BW/VNNI are all detected; otherwise AVX2 or scalar runs; kept for manifest compatibility |
 
 ```toml

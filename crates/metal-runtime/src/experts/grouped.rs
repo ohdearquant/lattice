@@ -760,5 +760,5 @@ impl Step<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

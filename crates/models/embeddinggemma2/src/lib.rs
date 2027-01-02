@@ -13,7 +13,7 @@ pub mod image;
 pub mod metal;
 pub mod model;
 mod space;
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
 mod storage;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
@@ -29,7 +29,7 @@ pub use encoder::EmbeddingGemma2Encoder;
 pub use model::EmbeddingGemma2Model;
 
 /// Shader sources for facade measurement targets.
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
 #[doc(hidden)]
 pub mod shaders {
     /// The unchanged `embeddinggemma2.metal` source.

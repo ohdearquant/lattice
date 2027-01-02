@@ -253,5 +253,5 @@ impl SquaredExpertKernels {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) mod tests;

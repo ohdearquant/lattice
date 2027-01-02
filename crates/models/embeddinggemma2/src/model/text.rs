@@ -50,9 +50,9 @@ impl TextPass {
         }
         check_shape(cfg)?;
         let prefix = detect_prefix(file, cfg)?;
-        #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
         let memory = crate::storage::Pages::new()?;
-        #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu")))]
         let memory = vec![0u16; TextLayers::MATRIX_VALUES];
         TextLayers::read_into(memory, |name, shape, from, out| {
             load_bf16_tensor(file, &format!("{prefix}{name}"), shape, from, out).map_err(ReadError)
@@ -61,7 +61,7 @@ impl TextPass {
         .map_err(|ReadError(error)| error)
     }
 
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
     pub(crate) fn layers(&self) -> Result<&TextLayers, InferenceError> {
         match self {
             Self::Encoder(layers) => Ok(layers),

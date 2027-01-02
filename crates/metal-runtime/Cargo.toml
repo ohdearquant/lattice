@@ -28,13 +28,16 @@ measurement = ["dep:serde", "dep:serde_json", "dep:libc"]
 [dependencies]
 lattice-inference-core = { version = "0.25.0", path = "../inference-core" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+# Metal's NSUInteger arguments in the runtime use u64.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 metal = { version = "0.33", optional = true }
 objc = { version = "0.2", optional = true }
 bytemuck = { workspace = true, optional = true }
 block = { workspace = true, optional = true }
 memmap2 = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["param"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # The GPU test lock (`measurement`): the bench supervisor's handoff frames are JSON, and the
 # supervisor is probed with `kill(pid, 0)` and the lock file refreshed with `futimes`.
 serde = { workspace = true, optional = true }

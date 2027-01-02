@@ -163,5 +163,5 @@ impl GemvPacked {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

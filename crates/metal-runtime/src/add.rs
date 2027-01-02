@@ -52,7 +52,7 @@ impl AddKernel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::measurement::gpu_test_lock;

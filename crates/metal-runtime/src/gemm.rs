@@ -71,7 +71,7 @@ impl GemmGroup {
         Ok((vectors >= 16).then_some(group))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn tiled(vectors: usize, tile: u32) -> Option<Self> {
         (matches!(tile, 8 | 32) && (2..=1024).contains(&vectors)).then_some(Self { vectors, tile })
     }
@@ -197,5 +197,5 @@ impl Products {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

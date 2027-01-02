@@ -381,7 +381,6 @@ pub(crate) fn bidirectional_attention(
 /// per-segment times into `timings`; with `state` absent the whole encoding stays on the host.
 /// Host runs are never mixed into a Metal pass and a device failure is never replayed on the
 /// host.
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn vision_part_stages(
     state: Option<&mut MetalEmbeddingGemma2State>,
     weights: &VisionWeights,
@@ -397,26 +396,6 @@ fn vision_part_stages(
         }
         None => Ok(weights.encode(prepared, should_cancel)?.stages),
     }
-}
-
-/// Host-only counterpart of [`vision_part_stages`].
-///
-/// A request that names a Metal state on a build without the `metal-gpu` feature is refused
-/// rather than silently answered from the host.
-#[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
-fn vision_part_stages(
-    state: Option<&mut MetalEmbeddingGemma2State>,
-    weights: &VisionWeights,
-    prepared: &PreparedImage,
-    should_cancel: &mut dyn FnMut() -> bool,
-    _timings: &mut VisionTimings,
-) -> Result<VisionStages, InferenceError> {
-    if state.is_some() {
-        return Err(InferenceError::Inference(
-            "EmbeddingGemma 2 Metal forward requires macOS and the metal-gpu feature".to_string(),
-        ));
-    }
-    Ok(weights.encode(prepared, should_cancel)?.stages)
 }
 
 // ---------------------------------------------------------------------------
@@ -607,7 +586,7 @@ impl EmbeddingGemma2Model {
         })
     }
 
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
     pub(crate) fn text_pass(&self) -> &Arc<TextPass> {
         &self.text
     }
@@ -948,8 +927,8 @@ impl EmbeddingGemma2Model {
     /// encoder stay on the host; the per-segment timings of the whole pass are returned with the
     /// encoding. A device failure returns an error and the call never falls back to the host.
     ///
-    /// The caller holds the machine GPU lock for the whole call.
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    /// On macOS the caller holds the machine GPU lock for the whole call.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
     pub fn encode_parts_at_widths_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
@@ -988,10 +967,6 @@ impl EmbeddingGemma2Model {
                 "cancelled before embedding preparations".to_string(),
             ));
         }
-        #[cfg_attr(
-            not(all(target_os = "macos", feature = "metal-gpu")),
-            allow(unused_mut, reason = "the host-only dispatch leaves the total at zero")
-        )]
         let mut timings = VisionTimings::default();
         let mut image_rows: Vec<f32> = Vec::new();
         let mut image_stages: Vec<EmbeddingGemma2ImageStages> = Vec::new();
@@ -1078,7 +1053,7 @@ impl EmbeddingGemma2Model {
 
     /// As [`EmbeddingGemma2Model::encode_rows_at_widths`], with the forward pass on the GPU
     /// through `state`, which must have been built from this model.
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-gpu"))]
     pub fn encode_rows_at_widths_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
@@ -1124,10 +1099,10 @@ impl EmbeddingGemma2Model {
 
     /// Per-token states with the bits of [`EmbeddingGemma2Model::token_states`], computed on the
     /// GPU through `state`, which must have been built from this model with
-    /// [`MetalEmbeddingGemma2State::new`]. Requires macOS and the `metal-gpu` feature; the CPU
-    /// path stays the default.
+    /// [`MetalEmbeddingGemma2State::new`]. The `metal-gpu` feature builds this path for macOS
+    /// and iOS. The CPU path stays the default.
     ///
-    /// The caller holds the machine GPU lock for the whole call when measuring or testing.
+    /// On macOS the caller holds the machine GPU lock for the whole call when measuring or testing.
     pub fn token_states_metal(
         &self,
         state: &mut MetalEmbeddingGemma2State,
