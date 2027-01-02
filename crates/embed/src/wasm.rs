@@ -4,7 +4,7 @@
 //! runtime: callers must provide model bytes in memory, and native download/cache paths do not
 //! apply. This module runs synchronously. See `docs/design.md` for the WebAssembly boundary.
 
-use crate::service::{EmbeddingSpaceIdentity, identify_bytes};
+use crate::service::{EmbeddingSpaceIdentity, check_finite, identify_bytes};
 use lattice_compute::pool::BertPooling;
 use lattice_model_bert::BertModel;
 use wasm_bindgen::prelude::*;
@@ -119,6 +119,7 @@ impl LatticeEmbedder {
     pub fn embed(&self, text: &str) -> Result<Vec<f32>, JsValue> {
         self.model
             .encode(text)
+            .and_then(|vector| check_finite(std::slice::from_ref(&vector)).map(|()| vector))
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 

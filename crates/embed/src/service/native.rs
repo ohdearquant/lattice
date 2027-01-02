@@ -87,21 +87,23 @@ impl LoadedModel {
         &self,
         texts: &[&str],
     ) -> std::result::Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>), InferenceError> {
-        match self {
+        let (vectors, backend) = match self {
             #[cfg(any(feature = "bert", feature = "serving-support"))]
             LoadedModel::Bert { model, .. } => {
-                Ok((model.encode_batch(texts)?, Some(EmbeddingBackend::Cpu)))
+                (model.encode_batch(texts)?, Some(EmbeddingBackend::Cpu))
             }
             // Cache-aware; on CPU the cache misses run as packed forwards.
             #[cfg(feature = "qwen3-embedding")]
-            LoadedModel::Qwen { model, .. } => Ok((model.encode_batch(texts)?, None)),
+            LoadedModel::Qwen { model, .. } => (model.encode_batch(texts)?, None),
             #[cfg(feature = "embeddinggemma2")]
             LoadedModel::EmbeddingGemma2 {
                 embedder,
                 output_dim,
                 ..
-            } => gemma::encode_batch(embedder, *output_dim, texts, |_| {}),
-        }
+            } => gemma::encode_batch(embedder, *output_dim, texts, |_| {})?,
+        };
+        check_finite(&vectors)?;
+        Ok((vectors, backend))
     }
 
     fn count(&self, text: &str) -> std::result::Result<TokenCount, InferenceError> {
@@ -133,7 +135,7 @@ impl LoadedModel {
         &self,
         texts: &[&str],
     ) -> std::result::Result<(Vec<Vec<f32>>, Vec<TokenCount>), String> {
-        match self {
+        let report = match self {
             #[cfg(any(feature = "bert", feature = "serving-support"))]
             LoadedModel::Bert { model, .. } => {
                 let mut counts = Vec::with_capacity(texts.len());
@@ -143,12 +145,12 @@ impl LoadedModel {
                         Ok(())
                     })
                     .map_err(|e| e.to_string())?;
-                Ok((vectors, counts))
+                (vectors, counts)
             }
             #[cfg(feature = "qwen3-embedding")]
             LoadedModel::Qwen { .. } => {
                 let counts = self.count_batch(texts)?;
-                Ok((self.encode_batch(texts)?, counts))
+                (self.encode_batch(texts)?, counts)
             }
             #[cfg(feature = "embeddinggemma2")]
             LoadedModel::EmbeddingGemma2 {
@@ -160,9 +162,11 @@ impl LoadedModel {
                 let (vectors, _) =
                     gemma::encode_batch(embedder, *output_dim, texts, |n| counts.push(n))
                         .map_err(|e| e.to_string())?;
-                Ok((vectors, counts))
+                (vectors, counts)
             }
-        }
+        };
+        check_finite(&report.0).map_err(|e| e.to_string())?;
+        Ok(report)
     }
 
     fn cache_size(&self) -> usize {
@@ -175,6 +179,19 @@ impl LoadedModel {
             )]
             _ => 0,
         }
+    }
+}
+
+/// Refuses a vector with a NaN or an infinity. Nothing can be compared with it, and a store
+/// that keeps it finds out much later.
+pub(crate) fn check_finite(vectors: &[Vec<f32>]) -> std::result::Result<(), InferenceError> {
+    // Without an early end the loop becomes vector instructions.
+    let finite = |vector: &[f32]| vector.iter().fold(true, |all, v| all & v.is_finite());
+    match vectors.iter().position(|vector| !finite(vector)) {
+        None => Ok(()),
+        Some(text) => Err(InferenceError::Inference(format!(
+            "the vector of text {text} (counted from 0) has a value that is not finite"
+        ))),
     }
 }
 

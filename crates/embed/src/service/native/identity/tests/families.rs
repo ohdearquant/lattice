@@ -606,6 +606,46 @@ async fn minilm_full_identity_binds_actual_loader_and_unprefixed_mean_vectors() 
     }
 }
 
+/// The loader refuses a weight that is not finite, but finite weights can overflow: the row of
+/// "hello" and the row of its position add up to an infinity, and the layer norm makes NaN of it.
+#[tokio::test]
+async fn a_vector_with_a_nan_is_an_error_that_names_its_text() {
+    let model = EmbeddingModel::AllMiniLmL6V2;
+    let dir = tempfile::tempdir().unwrap();
+    let mut inputs = Inputs::new(false, 0);
+    // The word table has 6 rows of 4 values, and the position table follows it.
+    for index in [5 * 4, 6 * 4 + 4] {
+        let at = 8 + inputs.header.len() + index * size_of::<f32>();
+        inputs.weights[at..][..4].copy_from_slice(&f32::MAX.to_le_bytes());
+    }
+    inputs.write(dir.path());
+    let service = bge_variant_service(dir.path(), model, IdentityMode::Full);
+    let role = EmbeddingRole::Generic;
+
+    let good = ["x".to_owned(), "x x".to_owned()];
+    let vectors = service.embed(&good, model).await.unwrap();
+    assert!(vectors.iter().flatten().all(|v| v.is_finite()));
+
+    let bad = ["x".to_owned(), "hello".to_owned()];
+    for error in [
+        service.embed(&bad, model).await.unwrap_err(),
+        service
+            .embed_with_report(&bad, model, role)
+            .await
+            .unwrap_err(),
+        service
+            .embed_identified(&bad, model, role)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, EmbedError::InferenceFailed(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("the vector of text 1 "),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn minilm_full_identity_changes_with_each_consumed_content() {
     for (family, domain, sentencepiece) in minilm_cases() {

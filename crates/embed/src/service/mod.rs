@@ -42,7 +42,7 @@ pub use native::block_on;
 #[doc(hidden)]
 pub use native::directory;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
-pub(crate) use native::identify_bytes;
+pub(crate) use native::{check_finite, identify_bytes};
 
 /// **Stable**: default maximum batch size to prevent OOM.
 ///
