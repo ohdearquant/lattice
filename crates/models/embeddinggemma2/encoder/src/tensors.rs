@@ -1,6 +1,5 @@
 //! The text tensors of the published checkpoint, in the order the layers use them.
 use crate::layers::{F, LAYERS, OUT, W};
-use lattice_encoder::kernels::PANEL;
 use std::ops::Range;
 
 /// One tensor holds this projection of every layer, one layer after the other.
@@ -97,30 +96,27 @@ pub(crate) fn matrices() -> Vec<Matrix> {
     list
 }
 
-/// Hands `src`, rows of `inner` values, to `out` in panels of [`PANEL`] rows, turned so that the
-/// values of one inner index lie together.
-pub(crate) fn pack<T: Copy, E>(
-    src: &[T],
-    inner: usize,
-    panel: &mut [T],
-    mut out: impl FnMut(&[T]) -> Result<(), E>,
-) -> Result<(), E> {
-    let panel = &mut panel[..inner * PANEL];
-    for group in src.chunks_exact(inner * PANEL) {
+/// Turns consecutive rows into panels, keeping all columns for each input together.
+pub(crate) fn pack<const N: usize, T: Copy>(src: &[T], inner: usize, dst: &mut [T]) {
+    debug_assert_eq!(src.len(), dst.len());
+    debug_assert!(src.len().is_multiple_of(inner * N));
+    for (group, panel) in src
+        .chunks_exact(inner * N)
+        .zip(dst.chunks_exact_mut(inner * N))
+    {
         for (i, row) in group.chunks_exact(inner).enumerate() {
-            for (&item, column) in row.iter().zip(panel.chunks_exact_mut(PANEL)) {
+            for (&item, column) in row.iter().zip(panel.chunks_exact_mut(N)) {
                 column[i] = item;
             }
         }
-        out(panel)?;
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layers::{GAINS, MATRICES};
+    use lattice_encoder::kernels::{BF16_COLS, PANEL};
 
     #[test]
     fn the_lists_cover_every_number_once() {
@@ -129,6 +125,11 @@ mod tests {
         assert_eq!(
             matrices.iter().map(|m| m.values().len()).sum::<usize>(),
             MATRICES
+        );
+        assert!(
+            matrices
+                .iter()
+                .all(|m| m.rows.len().is_multiple_of(BF16_COLS) && m.inner <= F)
         );
         let mut names = gains()
             .into_iter()
@@ -147,12 +148,8 @@ mod tests {
         let src = (0..k * PANEL * 3)
             .map(|i| (i as u16).wrapping_mul(93))
             .collect::<Vec<_>>();
-        let mut dst = Vec::new();
-        pack(&src, k, &mut vec![0; PANEL * k], |panel| {
-            dst.extend_from_slice(panel);
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+        let mut dst = vec![0; src.len()];
+        pack::<PANEL, _>(&src, k, &mut dst);
         assert_eq!(src.len(), dst.len());
         for j in 0..3 * PANEL {
             for i in 0..k {

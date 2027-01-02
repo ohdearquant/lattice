@@ -710,10 +710,10 @@ pub(crate) mod matrix {
     all(target_arch = "aarch64", target_os = "macos", target_endian = "little")
 ))]
 /// Multiply turned f32 rows by panels of BF16 words, in increasing inner order.
-/// Both inputs are packed in groups of 16. Row `i` of the left input at step `k` is
-/// at `(i / 16 * inner + k) * 16 + i % 16`. Column `j` of the right input uses
-/// the same index with `j` in place of `i`. A BF16 word holds the upper 16 bits
-/// of the f32 value. The output stride counts f32 values.
+/// Left rows are in groups of 16. At inner step `k`, row `i` is at
+/// `(i / 16 * inner + k) * 16 + i % 16`. Right columns are in groups of 32, with
+/// column `j` at `(j / 32 * inner + k) * 32 + j % 32`. A BF16 word holds the
+/// upper 16 bits of the f32 value. The output stride counts f32 values.
 ///
 /// Returns true if this thread used the matrix unit. Otherwise the same turned
 /// operands are multiplied with scalar f32 fused operations.
@@ -765,8 +765,8 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
     cols: usize,
     stride: usize,
 ) -> bool {
-    use crate::kernels::PANEL;
-    const _: () = assert!(PANEL == 16);
+    use crate::kernels::{BF16_COLS, PANEL};
+    const _: () = assert!(PANEL == 16 && BF16_COLS == 32);
     assert!((1..=32).contains(&rows));
     assert!(matches!(inner, 4 | 8 | 64 | 256 | 512 | 1024 | 2048));
     assert!(matches!(cols, 64 | 128 | 512 | 768 | 1024 | 2048));
@@ -780,7 +780,7 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
         if rows > 16 {
             // SAFETY: SME2 is free on this thread with 64-byte streaming vectors. The bounded
             // multiples above give four inner steps per iteration, reading 256 bytes per A group
-            // and 128 per B panel. As in turn, all vector registers are declared clobbered.
+            // and 256 per B panel. As in turn, all vector registers are declared clobbered.
             // The final row ends at (rows-1)*stride + cols. smstop leaves SM and ZA off as checked.
             unsafe {
                 asm!(
@@ -792,33 +792,30 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
                     "2:",
                     ".inst 0xc00800ff", // zero {za}
                     "mov x8, x0",
-                    "add x9, x1, x4",
-                    "add x10, x0, x4, lsl #1",
+                    "add x10, x0, x4",
                     "mov x13, x3",
                     "3:",
                     ".inst 0xa040c100", // ld1w {z0.s-z3.s}, pn8/z, [x8]
                     ".inst 0xa040c144", // ld1w {z4.s-z7.s}, pn8/z, [x10]
-                    ".inst 0xa0402428", // ld1h {z8.h, z9.h}, pn9/z, [x1]
-                    ".inst 0xa040252a", // ld1h {z10.h, z11.h}, pn9/z, [x9]
+                    ".inst 0xa040a428", // ld1h {z8.h-z11.h}, pn9/z, [x1]
                     "add x8, x8, #256",
                     "add x10, x10, #256",
-                    "add x1, x1, #128",
-                    "add x9, x9, #128",
+                    "add x1, x1, #256",
                     ".inst 0x056863ec", // zip1 z12.h, z31.h, z8.h
-                    ".inst 0x056a63ed", // zip1 z13.h, z31.h, z10.h
-                    ".inst 0x056867ee", // zip2 z14.h, z31.h, z8.h
-                    ".inst 0x056a67ef", // zip2 z15.h, z31.h, z10.h
+                    ".inst 0x056867ed", // zip2 z13.h, z31.h, z8.h
+                    ".inst 0x056963ee", // zip1 z14.h, z31.h, z9.h
+                    ".inst 0x056967ef", // zip2 z15.h, z31.h, z9.h
                     ".inst 0x808c0000", // fmopa za0.s, p0/m, p0/m, z0.s, z12.s
                     ".inst 0x808d0001", // fmopa za1.s, p0/m, p0/m, z0.s, z13.s
                     ".inst 0x808c0082", // fmopa za2.s, p0/m, p0/m, z4.s, z12.s
                     ".inst 0x808d0083", // fmopa za3.s, p0/m, p0/m, z4.s, z13.s
-                    ".inst 0x056963f0", // zip1 z16.h, z31.h, z9.h
-                    ".inst 0x056b63f1", // zip1 z17.h, z31.h, z11.h
+                    ".inst 0x056a63f0", // zip1 z16.h, z31.h, z10.h
+                    ".inst 0x056a67f1", // zip2 z17.h, z31.h, z10.h
                     ".inst 0x808e0020", // fmopa za0.s, p0/m, p0/m, z1.s, z14.s
                     ".inst 0x808f0021", // fmopa za1.s, p0/m, p0/m, z1.s, z15.s
                     ".inst 0x808e00a2", // fmopa za2.s, p0/m, p0/m, z5.s, z14.s
                     ".inst 0x808f00a3", // fmopa za3.s, p0/m, p0/m, z5.s, z15.s
-                    ".inst 0x056967f2", // zip2 z18.h, z31.h, z9.h
+                    ".inst 0x056b63f2", // zip1 z18.h, z31.h, z11.h
                     ".inst 0x056b67f3", // zip2 z19.h, z31.h, z11.h
                     ".inst 0x80900040", // fmopa za0.s, p0/m, p0/m, z2.s, z16.s
                     ".inst 0x80910041", // fmopa za1.s, p0/m, p0/m, z2.s, z17.s
@@ -830,7 +827,6 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
                     ".inst 0x809300e3", // fmopa za3.s, p0/m, p0/m, z7.s, z19.s
                     "subs x13, x13, #4",
                     "b.ne 3b",
-                    "mov x1, x9",
                     "mov w12, #0",
                     "mov x14, x2",
                     "4:",
@@ -858,7 +854,7 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
                     inout("x1") b.as_ptr()=>_,
                     inout("x2") out.as_mut_ptr()=>_,
                     in("x3") inner,
-                    in("x4") inner*32,
+                    in("x4") inner*64,
                     in("x5") rows-16,
                     in("x6") stride*4,
                     inout("x7") cols/32=>_,
@@ -871,7 +867,7 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
             return true;
         }
         // SAFETY: SME2 is free with the same vector length and clobbers. Four inner
-        // steps read 256 bytes from the only A group and 128 from each of four B panels.
+        // steps read 256 bytes from the only A group and 256 from each of two B panels.
         // The final row ends at (rows-1)*stride + cols. smstop leaves SM and ZA off as checked.
         unsafe {
             asm!(
@@ -884,47 +880,41 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
                 ".inst 0xc00800ff", // zero {za}
                 "mov x8, x0",
                 "add x9, x1, x4",
-                "add x10, x9, x4",
-                "add x11, x10, x4",
                 "mov x13, x3",
                 "3:",
                 ".inst 0xa040c100", // ld1w {z0.s-z3.s}, pn8/z, [x8]
-                ".inst 0xa0402424", // ld1h {z4.h, z5.h}, pn9/z, [x1]
-                ".inst 0xa0402526", // ld1h {z6.h, z7.h}, pn9/z, [x9]
-                ".inst 0xa0402548", // ld1h {z8.h, z9.h}, pn9/z, [x10]
-                ".inst 0xa040256a", // ld1h {z10.h, z11.h}, pn9/z, [x11]
+                ".inst 0xa040a424", // ld1h {z4.h-z7.h}, pn9/z, [x1]
+                ".inst 0xa040a528", // ld1h {z8.h-z11.h}, pn9/z, [x9]
                 "add x8, x8, #256",
-                "add x1, x1, #128",
-                "add x9, x9, #128",
-                "add x10, x10, #128",
-                "add x11, x11, #128",
+                "add x1, x1, #256",
+                "add x9, x9, #256",
                 ".inst 0xc164d3ec", // zip {z12.h-z13.h}, z31.h, z4.h
-                ".inst 0xc166d3ee", // zip {z14.h-z15.h}, z31.h, z6.h
-                ".inst 0xc168d3f0", // zip {z16.h-z17.h}, z31.h, z8.h
-                ".inst 0xc16ad3f2", // zip {z18.h-z19.h}, z31.h, z10.h
+                ".inst 0xc168d3ee", // zip {z14.h-z15.h}, z31.h, z8.h
+                ".inst 0xc165d3f0", // zip {z16.h-z17.h}, z31.h, z5.h
+                ".inst 0xc169d3f2", // zip {z18.h-z19.h}, z31.h, z9.h
                 ".inst 0x808c0000", // fmopa za0.s, p0/m, p0/m, z0.s, z12.s
-                ".inst 0x808e0001", // fmopa za1.s, p0/m, p0/m, z0.s, z14.s
-                ".inst 0x80900002", // fmopa za2.s, p0/m, p0/m, z0.s, z16.s
-                ".inst 0x80920003", // fmopa za3.s, p0/m, p0/m, z0.s, z18.s
-                ".inst 0xc165d3f4", // zip {z20.h-z21.h}, z31.h, z5.h
-                ".inst 0xc167d3f6", // zip {z22.h-z23.h}, z31.h, z7.h
-                ".inst 0xc169d3f8", // zip {z24.h-z25.h}, z31.h, z9.h
+                ".inst 0x808d0001", // fmopa za1.s, p0/m, p0/m, z0.s, z13.s
+                ".inst 0x808e0002", // fmopa za2.s, p0/m, p0/m, z0.s, z14.s
+                ".inst 0x808f0003", // fmopa za3.s, p0/m, p0/m, z0.s, z15.s
+                ".inst 0xc166d3f4", // zip {z20.h-z21.h}, z31.h, z6.h
+                ".inst 0xc16ad3f6", // zip {z22.h-z23.h}, z31.h, z10.h
+                ".inst 0xc167d3f8", // zip {z24.h-z25.h}, z31.h, z7.h
                 ".inst 0xc16bd3fa", // zip {z26.h-z27.h}, z31.h, z11.h
-                ".inst 0x808d0020", // fmopa za0.s, p0/m, p0/m, z1.s, z13.s
-                ".inst 0x808f0021", // fmopa za1.s, p0/m, p0/m, z1.s, z15.s
-                ".inst 0x80910022", // fmopa za2.s, p0/m, p0/m, z1.s, z17.s
+                ".inst 0x80900020", // fmopa za0.s, p0/m, p0/m, z1.s, z16.s
+                ".inst 0x80910021", // fmopa za1.s, p0/m, p0/m, z1.s, z17.s
+                ".inst 0x80920022", // fmopa za2.s, p0/m, p0/m, z1.s, z18.s
                 ".inst 0x80930023", // fmopa za3.s, p0/m, p0/m, z1.s, z19.s
                 ".inst 0x80940040", // fmopa za0.s, p0/m, p0/m, z2.s, z20.s
-                ".inst 0x80960041", // fmopa za1.s, p0/m, p0/m, z2.s, z22.s
-                ".inst 0x80980042", // fmopa za2.s, p0/m, p0/m, z2.s, z24.s
-                ".inst 0x809a0043", // fmopa za3.s, p0/m, p0/m, z2.s, z26.s
-                ".inst 0x80950060", // fmopa za0.s, p0/m, p0/m, z3.s, z21.s
-                ".inst 0x80970061", // fmopa za1.s, p0/m, p0/m, z3.s, z23.s
-                ".inst 0x80990062", // fmopa za2.s, p0/m, p0/m, z3.s, z25.s
+                ".inst 0x80950041", // fmopa za1.s, p0/m, p0/m, z2.s, z21.s
+                ".inst 0x80960042", // fmopa za2.s, p0/m, p0/m, z2.s, z22.s
+                ".inst 0x80970043", // fmopa za3.s, p0/m, p0/m, z2.s, z23.s
+                ".inst 0x80980060", // fmopa za0.s, p0/m, p0/m, z3.s, z24.s
+                ".inst 0x80990061", // fmopa za1.s, p0/m, p0/m, z3.s, z25.s
+                ".inst 0x809a0062", // fmopa za2.s, p0/m, p0/m, z3.s, z26.s
                 ".inst 0x809b0063", // fmopa za3.s, p0/m, p0/m, z3.s, z27.s
                 "subs x13, x13, #4",
                 "b.ne 3b",
-                "mov x1, x11",
+                "mov x1, x9",
                 "mov w12, #0",
                 "mov x14, x2",
                 "4:",
@@ -947,7 +937,7 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
                 inout("x1") b.as_ptr()=>_,
                 inout("x2") out.as_mut_ptr()=>_,
                 in("x3") inner,
-                in("x4") inner*32,
+                in("x4") inner*64,
                 in("x5") rows,
                 in("x6") stride*4,
                 inout("x7") cols/64=>_,
@@ -966,7 +956,7 @@ pub(crate) fn bf16_product<const TRY_UNIT: bool>(
             let mut sum = 0.0f32;
             for k in 0..inner {
                 let x = a[(i / PANEL * inner + k) * PANEL + i % PANEL];
-                let y = b[(j / PANEL * inner + k) * PANEL + j % PANEL];
+                let y = b[(j / BF16_COLS * inner + k) * BF16_COLS + j % BF16_COLS];
                 sum = x.mul_add(f32::from_bits(u32::from(y) << 16), sum);
             }
             out[i * stride + j] = sum;

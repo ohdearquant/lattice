@@ -152,9 +152,11 @@ pub fn write<'a>(
     out.write_all(&gains)?;
     let mut panel = vec![[0; 2]; PANEL * F];
     for (src, k) in matrices {
-        tensors::pack(src, k, &mut panel, |turned| {
-            out.write_all(turned.as_flattened())
-        })?;
+        let panel = &mut panel[..k * PANEL];
+        for group in src.chunks_exact(k * PANEL) {
+            tensors::pack::<PANEL, _>(group, k, panel);
+            out.write_all(panel.as_flattened())?;
+        }
     }
     out.write_all(words)?;
     out.flush()

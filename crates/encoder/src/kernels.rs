@@ -5,6 +5,9 @@ use crate::lanes::{Lanes, Layout};
 /// Output columns that one pass over a matrix computes together.
 pub const PANEL: usize = 16;
 
+/// Columns packed together in a BF16 right operand.
+pub const BF16_COLS: usize = 2 * PANEL;
+
 pub type Block = [[f32; 4]; 4];
 
 pub fn blocks(values: &[f32]) -> &[Block] {

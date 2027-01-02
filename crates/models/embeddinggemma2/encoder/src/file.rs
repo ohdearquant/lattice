@@ -1,8 +1,10 @@
 //! Little-endian, no gaps. Only the number of single-character entries can vary.
-use crate::layers::{GAINS, MATRICES, Tower, W};
+use crate::layers::{F, GAINS, MATRICES, Tower, W};
+use crate::tensors;
 use crate::tokenizer::{MERGES, Tables};
 use crate::{Error, LABEL, PASSAGE, QUERY, TOKENIZER, Text, WEIGHTS, WORDS, WordStorage};
 use lattice_encoder::file::Reader;
+use lattice_encoder::kernels::{BF16_COLS, PANEL};
 use std::fs::File;
 
 pub(crate) const MAGIC: [u8; 8] = *b"LATTENC\x02";
@@ -37,6 +39,29 @@ fn length(chars: usize, text: usize) -> Result<u64, Error> {
     Ok((MAGIC.len() + 4 + text + tables + numbers) as u64)
 }
 
+// Keep the file and the bytes seen by the observer in their original order.
+// Only the two adjacent panels currently being joined need temporary space.
+fn join(out: &mut Vec<u16>, pair: &[[u8; 2]]) {
+    let (a, b) = pair.split_at(pair.len() / 2);
+    for (left, right) in a.chunks_exact(PANEL).zip(b.chunks_exact(PANEL)) {
+        out.extend(left.iter().copied().map(u16::from_le_bytes));
+        out.extend(right.iter().copied().map(u16::from_le_bytes));
+    }
+}
+
+fn matrices(src: &mut Reader<impl FnMut(&[u8])>) -> Result<Vec<u16>, Error> {
+    let mut out = Vec::with_capacity(MATRICES);
+    let mut buf = vec![[0u8; 2]; F * BF16_COLS];
+    for matrix in tensors::matrices() {
+        let pair = &mut buf[..matrix.inner * BF16_COLS];
+        for _ in matrix.rows.step_by(BF16_COLS) {
+            src.read(pair.as_flattened_mut())?;
+            join(&mut out, pair);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn open(
     file: File,
     storage: WordStorage,
@@ -65,7 +90,7 @@ pub(crate) fn open(
     };
     tokenizer.check()?;
     let gains = src.values(GAINS, u16::from_le_bytes)?;
-    let matrices = src.values(MATRICES, u16::from_le_bytes)?;
+    let matrices = matrices(&mut src)?;
     let tower =
         Tower::new(matrices, &gains).map_err(|_| Error::File("invalid BF16 text weights"))?;
     // With the load, so that the first text takes no longer than the others.
@@ -85,6 +110,33 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_and_checkpoint_give_the_same_columns() {
+        for k in [13, W, 1024, F] {
+            let raw: Vec<_> = (0..k * 96)
+                .map(|i| (i as u16).wrapping_mul(137).wrapping_add((i >> 16) as u16))
+                .collect();
+            let mut file = vec![[0; 2]; raw.len()];
+            tensors::pack::<16, _>(
+                &raw.iter().map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+                k,
+                &mut file,
+            );
+            let mut opened = Vec::new();
+            for pair in file.chunks_exact(k * 32) {
+                join(&mut opened, pair);
+            }
+            let mut checkpoint = vec![0; raw.len()];
+            tensors::pack::<BF16_COLS, _>(&raw, k, &mut checkpoint);
+            assert_eq!(opened, checkpoint);
+            for j in 0..96 {
+                for i in 0..k {
+                    assert_eq!(opened[(j / 32 * k + i) * 32 + j % 32], raw[j * k + i]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn exact_extents_and_other_encoders() {
         assert_ne!(MAGIC, *b"LATTENC\x01");

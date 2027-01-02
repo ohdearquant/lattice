@@ -8,15 +8,15 @@ using namespace metal;
 #define EG2_LOW(F) F(0) F(1) F(2) F(3) F(4) F(5) F(6) F(7) F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15)
 #define EG2_HIGH(F) F(16) F(17) F(18) F(19) F(20) F(21) F(22) F(23) F(24) F(25) F(26) F(27) F(28) F(29) F(30) F(31)
 
-// The matrix lies in panels of 16 output columns, [column / 16][inner][column % 16]. Thread x owns
+// The matrix lies in panels of 32 output columns, [column / 32][inner][column % 32]. Thread x owns
 // one output column and thread row y four rows. All loads of a step come before its arithmetic.
 // p is the first matrix value, the inner size, the output columns and the rows. Columns from
 // layout.x on multiply `other` instead of `input`; layout.y is the row pitch of both.
 #define EG2_WEIGHTS(q) \
-    w[4 * q] = matrix[weight + 16 * (i + 4 * q)]; \
-    w[4 * q + 1] = matrix[weight + 16 * (i + 4 * q + 1)]; \
-    w[4 * q + 2] = matrix[weight + 16 * (i + 4 * q + 2)]; \
-    w[4 * q + 3] = matrix[weight + 16 * (i + 4 * q + 3)];
+    w[4 * q] = matrix[weight + 32 * (i + 4 * q)]; \
+    w[4 * q + 1] = matrix[weight + 32 * (i + 4 * q + 1)]; \
+    w[4 * q + 2] = matrix[weight + 32 * (i + 4 * q + 2)]; \
+    w[4 * q + 3] = matrix[weight + 32 * (i + 4 * q + 3)];
 #define EG2_TERM(q, j) \
     acc = fma(float4(a[j], b[j], c[j], d[j]), float4(as_type<float>(uint(w[4 * q + j]) << 16)), acc);
 #define EG2_TERMS(q) { \
@@ -32,7 +32,7 @@ kernel void project(device const ushort *matrix [[buffer(0)]],
                     uint2 pos [[thread_position_in_grid]]) {
     uint base = p.x, k = p.y, cols = p.z, rows = p.w;
     uint column = pos.x, r = pos.y * 4;
-    uint weight = base + (column / 16) * (k * 16) + column % 16;
+    uint weight = base + (column / 32) * (k * 32) + column % 32;
     uint4 index = min(r + uint4(0, 1, 2, 3), uint4(rows - 1)) * layout.y;
     device const float *source = column < layout.x ? input : other;
     device const float4 *i0 = (device const float4 *)(source + index.x);
