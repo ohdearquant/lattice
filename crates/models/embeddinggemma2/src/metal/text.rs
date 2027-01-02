@@ -5,7 +5,7 @@
 
 use super::state::{allocate, as_f32, invalid, runtime, upload, write_f32};
 use crate::model::text::TextPass;
-use crate::model::{PACKED_FORWARD_MAX_TOKENS, row_sums};
+use crate::model::{EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS, PACKED_FORWARD_MAX_TOKENS, row_sums};
 use crate::shaders::{TEXT, TEXT_TENSOR};
 use lattice_encoder_embeddinggemma2::TextLayers;
 use lattice_inference_core::{InferenceError, warn};
@@ -37,6 +37,8 @@ const SHORT: u32 = SIMD_LANES as u32;
 /// Query rows of a block of attention. Each has 4 heads with a score for at most every row of the
 /// text, which together fit in the `W` values per row of the buffer they go to.
 const BLOCK: u32 = W / 4;
+/// Space after the keys and values for four global blocks of queries or eight local blocks.
+const QUERIES: u32 = 4 * BLOCK * 4 * W;
 /// The rows that a layer with heads of 256 sees on each side.
 const WINDOW: u32 = 512;
 /// Most rows of a pass in two commands.
@@ -159,23 +161,43 @@ struct Scratch {
     x: Buffer,
     /// The heads of Q, K and V of each row, the two halves of a gated product, or the output rows.
     packed: Buffer,
+    /// How many rows fit in a feed-forward batch when Q and KV are stored separately.
+    batch: Option<usize>,
 }
 
 impl Scratch {
-    fn new(device: &Device, rows: usize) -> Result<Self> {
+    fn new(device: &Device, rows: usize, texts: usize) -> Result<Self> {
         let buffer = |name: &str, width: u32| {
             let count = metal_runtime::elements(name, rows, width as usize, invalid)?;
             allocate(device, count, name)
         };
+        let (packed, batch) = match striped(rows, texts) {
+            Some((words, batch)) => (allocate(device, words, "eg2.packed")?, Some(batch)),
+            None => (buffer("eg2.packed", 2 * F)?, None),
+        };
         Ok(Self {
             rows,
-            packed: buffer("eg2.packed", 2 * F)?,
+            packed,
+            batch,
             input: buffer("eg2.input", W)?,
             hidden: buffer("eg2.hidden", W)?,
             x: buffer("eg2.x", W)?,
             angles: upload(device, &TextLayers::positions(rows), "eg2.angles")?,
         })
     }
+}
+
+/// Packed values and feed-forward rows per batch. A single long text keeps all
+/// the keys and values but only a batch of queries. After attention the same
+/// buffer holds a whole number of 8-row tiles of the gate and up product.
+fn striped(rows: usize, texts: usize) -> Option<(usize, usize)> {
+    if texts != 1 || rows <= PACKED_FORWARD_MAX_TOKENS || rows > EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS
+    {
+        return None;
+    }
+    let words = rows * (2 * W) as usize + QUERIES as usize;
+    let tile = TILE[1] as usize;
+    Some((words, words / (2 * F) as usize / tile * tile))
 }
 
 /// The rows to make room for: a power of two or the middle between two, from 32 on. A pass over
@@ -315,7 +337,7 @@ impl TextState {
             Some(scratch) if scratch.rows >= count => scratch,
             old => {
                 drop(old);
-                Scratch::new(&self.ctx.device, capacity(count))?
+                Scratch::new(&self.ctx.device, capacity(count), lengths.len())?
             }
         };
         write_f32(&scratch.input, rows)?;
@@ -380,105 +402,181 @@ impl TextState {
                 MTLSize::new(threads, 1, 1),
             );
         };
-        let matrix = &mut at.matrix;
-        // The next matrix has `n` columns of `inner` values. From column `layout[0]` on it goes with
-        // the rows of `other` instead of those of `source`, both `layout[1]` values apart.
-        let mut product = |source: &Buffer,
-                           other: &Buffer,
-                           out: &Buffer,
-                           inner: u32,
-                           n: u32,
-                           layout: [u32; 2]| {
+        let cursor = &mut at.matrix;
+        let mut matrix = |inner: u32, columns: u32| {
+            let base = *cursor;
+            *cursor += inner * columns;
+            [base, inner, columns]
+        };
+        // From column layout[0] on, the product reads other instead of source. Both use pitch layout[1].
+        let product = |(source, start): (&Buffer, u64),
+                       other: &Buffer,
+                       (out, dest): (&Buffer, u64),
+                       [base, inner, n]: [u32; 3],
+                       layout: [u32; 2],
+                       rows: u32| {
             let p = &k.products.project;
-            launch(&p.pipeline, &[&self.matrices, source, out]);
-            scalar(enc, 3, &[*matrix, inner, n, m]);
+            enc.set_compute_pipeline_state(&p.pipeline);
+            bind(enc, 0, &self.matrices);
+            enc.set_buffer(1, Some(source), start);
+            enc.set_buffer(2, Some(out), dest);
+            scalar(enc, 3, &[base, inner, n, rows]);
             bind(enc, 4, other);
             scalar(enc, 5, &layout);
-            dispatch(n / p.columns, m.div_ceil(p.rows), p.threads);
-            *matrix += inner * n;
+            dispatch(n / p.columns, rows.div_ceil(p.rows), p.threads);
         };
-        let residual = |gain: u32, block: u32| {
-            launch(&k.residual, &[x, hidden, gains]);
+        let whole = |src: &Buffer, other: &Buffer, out: &Buffer, weights, layout| {
+            product((src, 0), other, (out, 0), weights, layout, m);
+        };
+        let bytes = |values: u32| u64::from(values) * size_of::<f32>() as u64;
+        let normalize = |first: u32, rows: u32, gain: u32| {
+            enc.set_compute_pipeline_state(&k.first_rows);
+            bind(enc, 0, input);
+            bind(enc, 1, gains);
+            enc.set_buffer(2, Some(hidden), bytes(first * W));
+            bind(enc, 3, x);
+            scalar(enc, 4, &gain);
+            dispatch(rows, 1, SIMD_LANES);
+        };
+        let split = scratch.batch.is_some();
+        let step = scratch.batch.unwrap_or(scratch.rows);
+        let residual = |first: u32, rows: u32, gain: u32, block: u32| {
+            enc.set_compute_pipeline_state(&k.residual);
+            bind(enc, 0, x);
+            enc.set_buffer(1, Some(hidden), bytes(first * W));
+            bind(enc, 2, gains);
             scalar(enc, 3, &[gain, block]);
-            dispatch(m, 1, SIMD_LANES);
+            dispatch(rows, 1, SIMD_LANES);
         };
         if layers.start == 0 {
-            launch(&k.first_rows, &[input, gains, hidden, x]);
-            dispatch(m, 1, SIMD_LANES);
+            normalize(0, m, 0);
         }
         let end = layers.end;
         for layer in layers {
             let d = if layer % 6 == 5 { 512 } else { 256 };
             let (heads, row) = (4 * d, 4 * d + 2 * W);
             let after_heads = at.gain + W + 2 * d;
-            product(x, x, packed, W, row, [row, W]);
-            let mut first = 0u32;
-            for &len in lengths {
-                // The kernels count the rows of a text from zero.
-                let rows = len as u32;
-                let bytes = u64::from(first * row) * size_of::<f32>() as u64;
-                first += rows;
-                let angles = if d == W { scratch.rows as u32 * 256 } else { 0 };
+            let [q, _, _] = matrix(W, row);
+            let out = matrix(heads, W);
+            let angles = if d == W { scratch.rows as u32 * 256 } else { 0 };
+            let prepare = |offset: u64, rope: u32, kind: u32, groups: u32| {
                 enc.set_compute_pipeline_state(&k.prepare_heads);
-                enc.set_buffer(0, Some(packed), bytes);
+                enc.set_buffer(0, Some(packed), offset);
                 bind(enc, 1, gains);
                 bind(enc, 2, &scratch.angles);
-                scalar(enc, 3, &[d, at.gain + W, angles, 0]);
-                dispatch(rows * (4 + 2 * W / d), 1, SIMD_LANES);
+                scalar(enc, 3, &[d, at.gain + W, angles + rope, kind]);
+                dispatch(groups, 1, SIMD_LANES);
+            };
+            // Finish every K and V before changing any residual row.
+            let kv_pitch = if split { 2 * W } else { row };
+            let start = if split { q + heads * W } else { q };
+            whole(x, x, packed, [start, W, kv_pitch], [kv_pitch, W]);
+            let mut first = 0;
+            for &len in lengths {
+                let rows = len as u32;
+                let offset = bytes(first * kv_pitch);
+                first += rows;
+                prepare(offset, 0, if split { 2 } else { 0 }, rows * (kv_pitch / d));
                 if rows <= SHORT {
                     enc.set_compute_pipeline_state(&k.attend_short);
-                    enc.set_buffer(0, Some(packed), bytes);
+                    enc.set_buffer(0, Some(packed), offset);
                     scalar(enc, 1, &[d, rows]);
                     dispatch(4 * rows, 1, SIMD_LANES);
                     continue;
                 }
-                for from in (0..rows).step_by(BLOCK as usize) {
-                    let live = BLOCK.min(rows - from);
-                    let (begin, end) = if d == W {
-                        (0, rows)
-                    } else {
-                        let end = rows.min(from + live + WINDOW);
-                        (from.saturating_sub(WINDOW), end)
-                    };
-                    let keys = end - begin;
-                    let block = |p: &Product, columns: u32| {
-                        enc.set_compute_pipeline_state(&p.pipeline);
-                        enc.set_buffer(0, Some(packed), bytes);
-                        scalar(enc, 1, &[d, live, from, begin, keys]);
-                        bind(enc, 2, x);
-                        let groups = (columns.div_ceil(p.columns), live.div_ceil(p.rows));
-                        enc.dispatch_thread_groups(
-                            MTLSize::new(groups.0.into(), groups.1.into(), 4),
-                            MTLSize::new(p.threads, 1, 1),
+                let (base, pitch, batch) = if split {
+                    (rows * kv_pitch, heads, QUERIES / heads)
+                } else {
+                    (0, row, rows)
+                };
+                for begin_query in (0..rows).step_by(batch as usize) {
+                    let count = batch.min(rows - begin_query);
+                    if split {
+                        // Only the first batch still has the normalized input in x.
+                        if begin_query != 0 {
+                            normalize(begin_query, count, at.gain);
+                        }
+                        product(
+                            (x, 0),
+                            x,
+                            (packed, bytes(base)),
+                            [q, W, heads],
+                            [heads, W],
+                            count,
                         );
-                    };
-                    block(&k.products.scores, keys);
-                    launch(&k.weigh, &[x]);
-                    scalar(enc, 1, &[d, live, from, begin, keys]);
-                    dispatch(4 * live, 1, SIMD_LANES);
-                    block(&k.products.mix, d);
+                        prepare(bytes(base), begin_query * d, 1, count * 4);
+                    }
+                    for from in (begin_query..begin_query + count).step_by(BLOCK as usize) {
+                        let live = BLOCK.min(begin_query + count - from);
+                        let (begin, end) = if d == W {
+                            (0, rows)
+                        } else {
+                            let end = rows.min(from + live + WINDOW);
+                            (from.saturating_sub(WINDOW), end)
+                        };
+                        let keys = end - begin;
+                        let query = base + (from - begin_query) * pitch;
+                        let args = [d, live, from, begin, keys, query, pitch, kv_pitch];
+                        let block = |p: &Product, columns: u32| {
+                            enc.set_compute_pipeline_state(&p.pipeline);
+                            enc.set_buffer(0, Some(packed), offset);
+                            scalar(enc, 1, &args);
+                            bind(enc, 2, x);
+                            let groups = (columns.div_ceil(p.columns), live.div_ceil(p.rows));
+                            enc.dispatch_thread_groups(
+                                MTLSize::new(groups.0.into(), groups.1.into(), 4),
+                                MTLSize::new(p.threads, 1, 1),
+                            );
+                        };
+                        block(&k.products.scores, keys);
+                        launch(&k.weigh, &[x]);
+                        scalar(enc, 1, &args);
+                        dispatch(4 * live, 1, SIMD_LANES);
+                        block(&k.products.mix, d);
+                    }
+                    if split {
+                        product(
+                            (packed, bytes(base)),
+                            packed,
+                            (x, 0),
+                            out,
+                            [W, pitch],
+                            count,
+                        );
+                        residual(begin_query, count, after_heads, 1);
+                    }
                 }
             }
-            product(packed, packed, x, heads, W, [W, row]);
-            residual(after_heads, 0);
+            if split {
+                normalize(0, m, after_heads + W);
+            } else {
+                whole(packed, packed, x, out, [W, row]);
+                residual(0, m, after_heads, 0);
+            }
 
-            product(x, x, packed, W, 2 * F, [2 * F, W]);
-            launch(&k.activate, &[packed]);
-            dispatch(m * (F / WIDE as u32), 1, WIDE);
-            product(packed, packed, x, F, W, [W, 2 * F]);
-            residual(after_heads + 2 * W, 1);
+            let up = matrix(W, 2 * F);
+            let down = matrix(F, W);
+            for first in (0..m).step_by(step) {
+                let live = (step as u32).min(m - first);
+                let part = (x, bytes(first * W));
+                product(part, x, (packed, 0), up, [2 * F, W], live);
+                launch(&k.activate, &[packed]);
+                dispatch(live * (F / WIDE as u32), 1, WIDE);
+                product((packed, 0), packed, part, down, [W, 2 * F], live);
+            }
+            residual(0, m, after_heads + 2 * W, 1);
 
-            product(input, hidden, packed, W, 2 * W, [W, W]);
+            whole(input, hidden, packed, matrix(W, 2 * W), [W, W]);
             launch(&k.combine_ple, &[packed, gains]);
             dispatch(m, 1, SIMD_LANES);
-            product(packed, packed, x, W, W, [W, 2 * W]);
-            residual(after_heads + 3 * W, 2);
+            whole(packed, packed, x, matrix(W, W), [W, 2 * W]);
+            residual(0, m, after_heads + 3 * W, 2);
             at.gain = after_heads + 4 * W + 1;
         }
         if end < LAYERS {
             return Ok(());
         }
-        product(x, x, packed, W, columns, [columns, W]);
+        whole(x, x, packed, matrix(W, columns), [columns, W]);
         let layers = self.pass.layers()?;
         if (at.matrix + (OUT - columns) * W) as usize != layers.matrices().len()
             || (at.gain + W) as usize != layers.gains().len()
