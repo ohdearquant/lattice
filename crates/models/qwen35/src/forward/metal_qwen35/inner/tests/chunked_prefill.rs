@@ -238,6 +238,8 @@ fn metal_qwen35_chunked_prefill_emit_logits_skip_correctness() {
         return;
     }
 
+    // Before the load, or every waiting test holds its own copy of the weights.
+    let _gpu = gpu_test_lock();
     let model =
         crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
     let Some(device) = Device::system_default() else {
@@ -245,7 +247,6 @@ fn metal_qwen35_chunked_prefill_emit_logits_skip_correctness() {
         return;
     };
     let _ = device;
-    let _gpu = gpu_test_lock();
 
     let mut state = MetalQwen35State::new(model.weights(), model.config(), 1024)
         .expect("construct Metal qwen3.5-0.8b state");
