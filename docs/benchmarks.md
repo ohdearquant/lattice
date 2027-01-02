@@ -194,8 +194,8 @@ question and must identify the selected thread count.
 The inputs use a small vocabulary of English words at controlled lengths. They cannot
 establish performance on multilingual or production traffic. The two Lattice clients in
 0.23 and 0.24 differ in GELU. The encoder uses the normal CDF form and the service uses
-the tanh approximation. The cosine floor bounds error but cannot guarantee identical
-rankings. Keep vectors from different definitions in separate indexes.
+the tanh approximation. From 0.25 both use the CDF form. The cosine floor bounds error but
+cannot guarantee identical rankings. Keep vectors from different definitions in separate indexes.
 
 The encoder converter adds the token type 0 row to the position rows and keeps
 the sums in FP32. It stores the word rows and packed weights in half precision
@@ -239,7 +239,8 @@ at build time and add `--release X.Y.Z` only to the run with frozen choices. The
 also records `source`, the Git tree id of the files it reads. A release row is refused
 unless version, commit and `source` match the release's entry in `RELEASES` of
 `build.py`. For a new release, build once from a clean checkout of its tag and add the
-tag's commit and that `source`. The current kit can stage the 0.23.0 sources as well.
+tag's commit and that `source`. The current kit can stage the sources of 0.23.0, 0.24.0 and
+0.25.0. From 0.25 the E5 client is built from the crate `lattice-encoder-e5-small`.
 Use each checkout's own conversion example, the same snapshot, CPU allocation, query role, lengths, batches and thread sweep. Record the actual date
 of each run. The generated `table.md` uses normalized ID rows, one thread except
 for the best tested 512 setting, with milliseconds times configured threads in parentheses.

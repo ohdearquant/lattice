@@ -18,6 +18,7 @@ INPUTS = {".cargo", "Cargo.lock", "Cargo.toml", "crates", "rust-toolchain.toml"}
 RELEASES = {
     "0.23.0": ("12377675e2012b935b0f2e34b5ab2c3dca606c6a", "012a016919a7e034438399e326cec454ec735ae6"),
     "0.24.0": ("9e62a7ab1967b407770d8d730da7e700eb53e77b", "354906af828400f52a65e44dca67e9f61ce9381a"),
+    "0.25.0": ("53fdf7d005280d86d54da0d96b674f400c2ba20a", "77e356b95bdf1bbfe81e0cf95d546142999dd3fd"),
 }
 
 # Only the staging copy exposes the two private token boundaries.
@@ -139,13 +140,27 @@ def snapshot(source, root):
 
 
 def stage(root, clients, legacy):
+    """Stage the clients and return the Cargo package that owns each binary."""
+    crates = root / "crates"
+    shared = crates / "encoder"
+    encoder = crates / "models/bert/encoder"
+    split = (encoder / "Cargo.toml").is_file()
+    if not split:
+        encoder = shared
+    packages = {}
     for client in clients:
-        dest = root / "crates" / client / "src/bin" / ("measure_" + client)
+        crate = encoder if client == "encoder" else crates / client
+        packages[client] = tomllib.loads((crate / "Cargo.toml").read_text())["package"]["name"]
+        dest = crate / "src/bin" / ("measure_" + client)
         dest.mkdir(parents=True)
         shutil.copyfile(HERE / (client + ".rs"), dest / "main.rs")
         shutil.copyfile(HERE / "common.rs", dest / "common.rs")
-    lib = root / "crates/encoder/src/lib.rs"
-    replace_once(lib, "let hidden = self.embed(&self.tokenize(role, text)?)?;", ENCODER)
+        if client == "encoder" and split:
+            # Error and benchmark_dispatch still come from the shared lattice-encoder.
+            replace_once(dest / "main.rs", "use lattice_encoder::{Encoder, Role};",
+                         "use lattice_encoder_e5_small::{Encoder, Role};")
+    replace_once(encoder / "src/lib.rs", "let hidden = self.embed(&self.tokenize(role, text)?)?;", ENCODER)
+    lib = shared / "src/lib.rs"
     lib.write_text(lib.read_text() + TRACE)
     lanes = lib.with_name("lanes.rs")
     if legacy:
@@ -159,14 +174,24 @@ def stage(root, clients, legacy):
                          "let rt = tokio::runtime::Builder::new_current_thread().build()?;\n"
                          "    let bert = rt.block_on(")
             replace_once(client, "Ok(block_on(", "Ok(rt.block_on(")
+    elif split:
+        # without_matrix runs the same NEON call. Only count the branch paired with SME2.
+        sme = "return pass.run_probed::<Neon<true>>(Some(&hardware));"
+        neon = "pass.run::<Neon<false>>()"
+        gap = "\n        }\n        "
+        replace_once(lanes, sme + gap + neon,
+                     "crate::observed(1); " + sme + gap + "crate::observed(2); " + neon)
+        avx = "pass.run::<array::Quad<true>>()"
+        replace_once(lanes, avx, "crate::observed(4); " + avx)
     else:
         for bit, branch in enumerate(("return layers::<Neon<true>>", "layers::<Neon<false>>",
                                       "layers::<array::Quad<true>>")):
             replace_once(lanes, branch, f"crate::observed({1 << bit}); {branch}")
     for filename, addition in (("embed/src/service/native.rs", SERVICE),
                                ("models/bert/src/bert.rs", BERT)):
-        path = root / "crates" / filename
+        path = crates / filename
         path.write_text(path.read_text() + addition)
+    return packages
 
 
 def main():
@@ -195,7 +220,7 @@ def main():
         clients["embed"] = ["native"] if legacy else ["native", "parallel"]
         if args.gemm:
             clients["embed"].append("x86-gemm" if platform.machine() == "x86_64" else "aarch64-gemm")
-    stage(root, clients, legacy)
+    packages = stage(root, clients, legacy)
     staged = tree_id(root, INPUTS)
     build = {"revision": args.revision, "source": source_id,
              "lock": digest(root / "Cargo.lock"),
@@ -204,7 +229,7 @@ def main():
     for client, features in clients.items():
         binary = "measure_" + client
         cmd = ["cargo", "build", "--locked", "--offline", "--release", "--no-default-features",
-               "-p", "lattice-" + client, "--bin", binary, "--target-dir", str(out / "target")]
+               "-p", packages[client], "--bin", binary, "--target-dir", str(out / "target")]
         if features:
             cmd.extend(["--features", ",".join(features)])
         subprocess.run(cmd, cwd=root, check=True)
