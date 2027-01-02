@@ -115,6 +115,68 @@ fn run_attention(
 }
 
 #[test]
+fn four_small_requests_release_a_large_pass() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    crate::test_support::write_checkpoint(dir.path()).unwrap();
+    let model = EmbeddingGemma2Model::from_model_dir(dir.path()).unwrap();
+    let mut state = MetalEmbeddingGemma2State::new(&model).unwrap();
+    let short = vec![1; 12];
+    let one = std::slice::from_ref(&short);
+    let batch = |state: &mut MetalEmbeddingGemma2State, ids: &[Vec<u32>]| {
+        model.encode_ids_batch_metal(state, ids, 512).unwrap()
+    };
+    let bits = |state: &mut MetalEmbeddingGemma2State| {
+        batch(state, one)[0]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    batch(&mut state, &[vec![1; 96]]);
+    let expected = bits(&mut state);
+    batch(&mut state, one);
+    batch(&mut state, one);
+    // Two texts together use exactly a quarter, resetting the count.
+    batch(&mut state, &[short.clone(), short.clone()]);
+    model.token_states_metal(&mut state, &short).unwrap();
+    model
+        .encode_rows_at_widths_metal(&mut state, &short, &[], &[512])
+        .unwrap();
+    model
+        .encode_ids_at_widths_metal(&mut state, &short, &[512])
+        .unwrap();
+    batch(&mut state, &[]);
+    assert!(
+        model
+            .encode_ids_batch_metal(&mut state, &[vec![u32::MAX]], 512)
+            .is_err()
+    );
+    assert_eq!(state.text.retained_rows(), Some((96, 96)));
+    assert_eq!(bits(&mut state), expected);
+    assert_eq!(state.text.retained_rows(), None);
+    assert_eq!(bits(&mut state), expected);
+    for _ in 0..4 {
+        batch(&mut state, &[vec![1]]);
+    }
+    assert_eq!(state.text.retained_rows(), Some((32, 32)));
+
+    // On a GPU with matrix units the two texts run separately. The final pass
+    // alone would count as small, but the request also used the first 256 rows.
+    batch(&mut state, &[vec![1; 256], short.clone()]);
+    let large = state.text.retained_rows().unwrap();
+    assert!(large.0 >= 256);
+    for _ in 0..3 {
+        batch(&mut state, one);
+    }
+    assert_eq!(state.text.retained_rows(), Some(large));
+    assert_eq!(bits(&mut state), expected);
+    assert_eq!(state.text.retained_rows(), None);
+}
+
+#[test]
 fn attention_matches_the_cpu_kernel() {
     let _gpu = gpu_test_lock();
     if skip_without_device() {

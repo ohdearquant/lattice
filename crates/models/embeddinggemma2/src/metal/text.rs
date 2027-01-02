@@ -49,6 +49,7 @@ const QUERIES: u32 = 4 * BLOCK * 4 * W;
 const WINDOW: u32 = 512;
 /// Most rows of a pass in two commands.
 const NEAR: u32 = 2048;
+const MIN_ROWS: usize = 32;
 
 /// Most rows of a pass. The matrix units take a place in a buffer as a signed 32-bit number.
 const MOST_ROWS: usize = i32::MAX as usize / (2 * F as usize);
@@ -166,6 +167,7 @@ impl Kernels {
 /// The buffers of a pass over up to `rows` rows. Every pass writes what it reads.
 struct Scratch {
     rows: usize,
+    small_requests: u8,
     /// Positions restart for each text. The table only needs to cover the longest one.
     angle_rows: usize,
     angles: Buffer,
@@ -211,6 +213,7 @@ impl Scratch {
         };
         Ok(Self {
             rows,
+            small_requests: 0,
             input: buffer("eg2.input")?,
             hidden: buffer("eg2.hidden")?,
             x: buffer("eg2.x")?,
@@ -259,7 +262,7 @@ fn capacity(rows: usize) -> usize {
     if rows > NEAR as usize {
         return rows;
     }
-    let rows = rows.max(32);
+    let rows = rows.max(MIN_ROWS);
     let top = rows.next_power_of_two();
     let middle = top / 4 * 3;
     if rows <= middle { middle } else { top }
@@ -391,6 +394,30 @@ impl TextState {
 
     pub(super) fn runs(&self, pass: &Arc<TextPass>) -> bool {
         Arc::ptr_eq(&self.pass, pass)
+    }
+
+    /// Count the largest pass once per completed request. A batch may have many passes,
+    /// and a pass may be retried. Let the next request choose the new size.
+    pub(super) fn finish_request(&mut self, peak: usize) {
+        let Some(s) = &mut self.scratch else {
+            return;
+        };
+        if peak == 0 || s.rows == MIN_ROWS {
+            return;
+        }
+        if peak >= s.rows / 4 {
+            s.small_requests = 0;
+            return;
+        }
+        s.small_requests += 1;
+        if s.small_requests == 4 {
+            self.scratch = None;
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn retained_rows(&self) -> Option<(usize, usize)> {
+        self.scratch.as_ref().map(|s| (s.rows, s.angle_rows))
     }
 
     /// The least length of a text that gains from a pass of its own in [`TextState::quick_sums`].

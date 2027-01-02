@@ -756,10 +756,12 @@ impl EmbeddingGemma2Model {
         self.check_widths(&[width])?;
         state.check_model(self)?;
         let mut out = Vec::with_capacity(batch.len());
+        let mut peak = 0;
         for range in packed_ranges(batch, state.quick_from()) {
             let pack = &batch[range];
             let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
             let ids: Vec<u32> = pack.iter().flatten().copied().collect();
+            peak = peak.max(ids.len());
             for (sums, tokens) in state
                 .quick_sums(self.word_rows(&ids)?, &segments, width)?
                 .iter()
@@ -768,6 +770,7 @@ impl EmbeddingGemma2Model {
                 out.append(&mut self.finish(sums, tokens, &[width])?);
             }
         }
+        state.finish_text(peak);
         Ok(out)
     }
 
@@ -1066,7 +1069,9 @@ impl EmbeddingGemma2Model {
         let combined = self.combine_external_rows(ids, rows)?;
         let width = widths.iter().copied().max().unwrap_or(1);
         let sums = state.sums(&combined, &[ids.len()], width)?;
-        self.finish(&sums.concat(), ids.len(), widths)
+        let out = self.finish(&sums.concat(), ids.len(), widths)?;
+        state.finish_text(ids.len());
+        Ok(out)
     }
 
     /// Hard-token rows with `rows` scattered over their placeholder positions.
@@ -1109,7 +1114,9 @@ impl EmbeddingGemma2Model {
         ids: &[u32],
     ) -> Result<Vec<f32>, InferenceError> {
         state.check_model(self)?;
-        state.states(self.word_rows(ids)?)
+        let rows = state.states(self.word_rows(ids)?)?;
+        state.finish_text(ids.len());
+        Ok(rows)
     }
 
     /// As [`EmbeddingGemma2Model::encode_ids_at_widths`], with the text layers on the GPU. Mean
@@ -1125,7 +1132,9 @@ impl EmbeddingGemma2Model {
         state.check_model(self)?;
         let width = widths.iter().copied().max().unwrap_or(1);
         let sums = state.quick_sums(self.word_rows(ids)?, &[ids.len()], width)?;
-        self.finish(&sums.concat(), ids.len(), widths)
+        let out = self.finish(&sums.concat(), ids.len(), widths)?;
+        state.finish_text(ids.len());
+        Ok(out)
     }
 
     /// Token embeddings times `embed_scale`, row-major `[ids.len(), hidden_size]`. Rejects an
