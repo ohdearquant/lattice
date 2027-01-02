@@ -63,10 +63,13 @@ fn scale(gains: &[f32]) -> Option<f32> {
     (exponent <= 194).then(|| f32::from_bits((261 - exponent).min(187) << 23))
 }
 
-/// True if all rows are equal. Their errors are equal too and add up in the mean.
-pub(super) fn one_row_repeated(rows: &[f32]) -> bool {
+/// True if more than half of the rows equal the row before. Their errors are nearly equal too and add
+/// up in the mean.
+pub(super) fn mostly_repeats(rows: &[f32]) -> bool {
     let width = W as usize;
-    rows[width..] == rows[..rows.len() - width]
+    let after = rows[width..].chunks_exact(width);
+    let equal = rows.chunks_exact(width).zip(after).filter(|(a, b)| a == b);
+    2 * equal.count() > rows.len() / width
 }
 
 impl Split {
@@ -106,8 +109,9 @@ impl Split {
 impl TextState {
     /// [`TextState::encode`] for one text with the kernels of `k`.
     ///
-    /// The keys and values of all rows lie in front in `packed`, and as many query rows as fit come
-    /// after them. `x` holds the input of the next product, or the scores of a block.
+    /// The keys and values of all rows lie in front in `packed`, and their queries after them, where
+    /// the sums of the values replace them. `x` holds the input of the next product, or the scores of
+    /// a block.
     pub(super) fn encode_split(
         &self,
         k: &Split,
@@ -126,7 +130,6 @@ impl TextState {
             ..
         } = scratch;
         let (matrices, gains) = (&self.matrices, &self.gains);
-        let room = scratch.room() as u32;
         let bytes = |values: u32| u64::from(values) * size_of::<f32>() as u64;
         let start = |pipeline: &ComputePipelineState, buffers: &[(&Buffer, u32)]| {
             enc.set_compute_pipeline_state(pipeline);
@@ -146,39 +149,30 @@ impl TextState {
             *next += inner * columns;
             [first, inner, columns]
         };
-        // `rows` rows of `source`, `pitch` apart, times a matrix. From column `own` on those of
-        // `other` go in instead.
+        // The rows of `source`, `pitch` apart, times a matrix. From column `own` on those of `other` go
+        // in instead.
         let project = |source: (&Buffer, u32),
                        (other, own): (&Buffer, u32),
                        pitch: u32,
                        [first, inner, n]: [u32; 3],
                        out: (&Buffer, u32),
-                       restore: f32,
-                       rows: u32| {
+                       restore: f32| {
             let p = &k.project;
             start(&p.pipeline, &[(matrices, 0), source, out]);
-            scalar(enc, 3, &[first, inner, n, rows]);
+            scalar(enc, 3, &[first, inner, n, m]);
             bind(enc, 4, other);
             scalar(enc, 5, &[own, pitch]);
             scalar(enc, 6, &restore);
-            dispatch(n / p.columns, rows.div_ceil(p.rows), 1, p.threads);
+            dispatch(n / p.columns, m.div_ceil(p.rows), 1, p.threads);
         };
-        // The input rows, or for a gain other than zero the residual rows from `first` on, normalized.
-        let normalize = |gain: u32, first: u32, rows: u32| {
-            start(
-                &k.rows,
-                &[(input, 0), (gains, 0), (hidden, first * W), (x, 0)],
-            );
-            scalar(enc, 4, &gain);
-            dispatch(rows, 1, 1, SIMD_LANES);
-        };
-        let residual = |gain: u32, kind: u32, first: u32, rows: u32| {
-            start(&k.residual, &[(x, 0), (hidden, first * W), (gains, 0)]);
+        let residual = |gain: u32, kind: u32| {
+            start(&k.residual, &[(x, 0), (hidden, 0), (gains, 0)]);
             scalar(enc, 3, &[gain, kind]);
-            dispatch(rows, 1, 1, SIMD_LANES);
+            dispatch(m, 1, 1, SIMD_LANES);
         };
         if layers.start == 0 {
-            normalize(0, 0, m);
+            start(&k.rows, &[(input, 0), (gains, W), (hidden, 0), (x, 0)]);
+            dispatch(m, 1, 1, SIMD_LANES);
         }
         let end = layers.end;
         for layer in layers {
@@ -190,24 +184,23 @@ impl TextState {
             let out = matrix(heads, W);
             let [q_scale, k_scale, undo] = k.scales[layer as usize];
             let angles = if d == W { scratch.rows as u32 * 256 } else { 0 };
-            // The first `rows` rows of `x`, which are those from `token` on, times `n` heads of the
-            // matrix, of which the first is `head`.
-            let prepare = |first: u32, head: u32, n: u32, to: u32, token: u32, rows: u32| {
+            // The rows of `x` times `n` heads of the matrix, of which the first is `head`.
+            let prepare = |first: u32, head: u32, n: u32, to: u32| {
                 let own = [
                     d,
                     at.gain + W,
-                    angles + token * d,
+                    angles,
                     head,
                     q_scale.to_bits(),
                     k_scale.to_bits(),
                 ];
                 if d == W {
                     let weights = [first, W, n * d];
-                    project((x, 0), (x, n * d), W, weights, (packed, to), 4.0, rows);
+                    project((x, 0), (x, n * d), W, weights, (packed, to), 4.0);
                     start(&k.heads, &[(packed, to), (gains, 0), (&scratch.angles, 0)]);
                     scalar(enc, 3, &own);
                     scalar(enc, 4, &n);
-                    dispatch(rows * n, 1, 1, SIMD_LANES);
+                    dispatch(m * n, 1, 1, SIMD_LANES);
                     return;
                 }
                 let p = &k.project_heads;
@@ -215,86 +208,68 @@ impl TextState {
                 scalar(enc, 3, &own);
                 bind(enc, 4, gains);
                 bind(enc, 5, &scratch.angles);
-                scalar(enc, 6, &[first, rows, n, 0]);
-                dispatch(n, rows.div_ceil(p.rows), 1, p.threads);
+                scalar(enc, 6, &[first, m, n, 0]);
+                dispatch(n, m.div_ceil(p.rows), 1, p.threads);
             };
-            // Every key and value is there before a residual row changes.
-            prepare(shared, 4, 2 * W / d, 0, 0, m);
+            prepare(shared, 4, 2 * W / d, 0);
             let base = m * 2 * W;
-            let batch = ((room - base) / heads / BLOCK * BLOCK).min(m);
-            for first in (0..m).step_by(batch as usize) {
-                let rows = batch.min(m - first);
-                // The scores of the last batch lie where the normalized rows were.
-                if first != 0 {
-                    normalize(at.gain, first, rows);
-                }
-                prepare(queries, 0, 4, base, first, rows);
-                for from in (first..first + rows).step_by(BLOCK as usize) {
-                    let live = BLOCK.min(first + rows - from);
-                    let (begin, end) = if d == W {
-                        (0, m)
-                    } else {
-                        (from.saturating_sub(WINDOW), m.min(from + live + WINDOW))
-                    };
-                    let keys = end - begin;
-                    let block = [
-                        d,
-                        live,
-                        from,
-                        begin,
-                        keys,
-                        base + (from - first) * heads,
-                        heads,
-                        undo.to_bits(),
-                    ];
-                    let product = |p: &Product, columns: u32| {
-                        start(&p.pipeline, &[(packed, 0)]);
-                        scalar(enc, 1, &block);
-                        bind(enc, 2, x);
-                        let rows = live.div_ceil(p.rows);
-                        dispatch(columns.div_ceil(p.columns), rows, 4, p.threads);
-                    };
-                    product(&k.scores, keys);
-                    start(&k.weigh, &[(x, 0)]);
+            prepare(queries, 0, 4, base);
+            for from in (0..m).step_by(BLOCK as usize) {
+                let live = BLOCK.min(m - from);
+                let (begin, end) = if d == W {
+                    (0, m)
+                } else {
+                    (from.saturating_sub(WINDOW), m.min(from + live + WINDOW))
+                };
+                let keys = end - begin;
+                let block = [
+                    d,
+                    live,
+                    from,
+                    begin,
+                    keys,
+                    base + from * heads,
+                    heads,
+                    undo.to_bits(),
+                ];
+                let product = |p: &Product, columns: u32| {
+                    start(&p.pipeline, &[(packed, 0)]);
                     scalar(enc, 1, &block);
-                    dispatch(4 * live, 1, 1, WIDE);
-                    product(&k.mix, d);
-                }
-                let sums = (packed, base);
-                project(sums, (packed, W), heads, out, (x, 0), 1.0 / 256.0, rows);
-                let kind = if batch < m { 3 } else { 0 };
-                residual(after_heads, kind, first, rows);
+                    bind(enc, 2, x);
+                    let rows = live.div_ceil(p.rows);
+                    dispatch(columns.div_ceil(p.columns), rows, 4, p.threads);
+                };
+                product(&k.scores, keys);
+                start(&k.weigh, &[(x, 0)]);
+                scalar(enc, 1, &block);
+                dispatch(4 * live, 1, 1, WIDE);
+                product(&k.mix, d);
             }
-            if batch < m {
-                normalize(after_heads + W, 0, m);
-            }
+            let sums = (packed, base);
+            project(sums, (packed, W), heads, out, (x, 0), 1.0 / 256.0);
+            residual(after_heads, 0);
 
             let [open, ..] = matrix(W, 2 * F);
             let down = matrix(F, W);
-            let batch = room / F / PROJECT_ROWS * PROJECT_ROWS;
-            for first in (0..m).step_by(batch as usize) {
-                let rows = batch.min(m - first);
-                let p = &k.gate;
-                start(&p.pipeline, &[(matrices, 0), (x, first * W), (packed, 0)]);
-                scalar(enc, 3, &[open, rows]);
-                dispatch(F / p.columns, rows.div_ceil(p.rows), 1, p.threads);
-                let to = (x, first * W);
-                project((packed, 0), (packed, W), F, down, to, 4.0, rows);
-            }
-            residual(after_heads + 2 * W, 1, 0, m);
+            let p = &k.gate;
+            start(&p.pipeline, &[(matrices, 0), (x, 0), (packed, 0)]);
+            scalar(enc, 3, &[open, m]);
+            dispatch(F / p.columns, m.div_ceil(p.rows), 1, p.threads);
+            project((packed, 0), (packed, W), F, down, (x, 0), 4.0);
+            residual(after_heads + 2 * W, 1);
 
             let both = matrix(W, 2 * W);
-            project((input, 0), (x, W), W, both, (packed, 0), 4.0, m);
+            project((input, 0), (x, W), W, both, (packed, 0), 4.0);
             start(&k.combine, &[(packed, 0), (gains, 0)]);
             dispatch(m, 1, 1, SIMD_LANES);
             let back = matrix(W, W);
-            project((packed, 0), (packed, W), 2 * W, back, (x, 0), 4.0, m);
-            residual(after_heads + 3 * W, 2, 0, m);
+            project((packed, 0), (packed, W), 2 * W, back, (x, 0), 4.0);
+            residual(after_heads + 3 * W, 2);
             at.gain = after_heads + 4 * W + 1;
         }
         if end == LAYERS {
             let last = matrix(W, columns);
-            project((x, 0), (x, columns), W, last, (packed, 0), 4.0, m);
+            project((x, 0), (x, columns), W, last, (packed, 0), 4.0);
         }
         Ok(())
     }

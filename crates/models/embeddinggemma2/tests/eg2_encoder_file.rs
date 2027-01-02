@@ -308,16 +308,21 @@ fn the_gpu_agrees_with_the_processor_with_the_published_weights() {
             assert_eq!(bits(&alone[0]), bits(row), "{} tokens", ids.len());
         }
     }
-    // One repeated piece gives nearly equal rows, where the errors of a sum all have one sign.
+    // Repeated pieces give nearly equal rows, where the errors of a sum all have one sign. One piece
+    // alone takes the layers with the bits of the processor.
     for piece in [3, 107, 50_000, 255_999] {
-        for tokens in [512, 1024, 2048] {
-            let mut ids = vec![piece; tokens];
+        for (tokens, other) in [(512, piece), (512, 108), (1024, 108), (2048, 108)] {
+            let mut ids = [piece, other].repeat(tokens / 2);
             (ids[0], ids[tokens - 1]) = (2, 1);
             let want = model.encode_ids(&ids, Some(512)).unwrap();
             let got = model
                 .encode_ids_at_widths_metal(&mut gpu, &ids, &[512])
                 .unwrap();
-            agrees(&got[0], &want, tokens, &format!("piece {piece}"));
+            if other == piece {
+                assert_eq!(bits(&got[0]), bits(&want), "piece {piece}");
+            } else {
+                agrees(&got[0], &want, tokens, &format!("piece {piece}"));
+            }
         }
     }
 }

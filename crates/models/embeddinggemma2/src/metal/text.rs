@@ -388,7 +388,7 @@ impl TextState {
             && lengths.len() == 1
             && split::ROWS.contains(&count)
             && self.kernels.units
-            && !split::one_row_repeated(rows);
+            && !split::mostly_repeats(rows);
         let scratch = match self.scratch.take() {
             Some(scratch) if scratch.fits(count, lengths.len()) => scratch,
             old => {

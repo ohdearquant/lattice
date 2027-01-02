@@ -569,8 +569,7 @@ impl Pipelines {
 /// Create it from a loaded model with [`MetalEmbeddingGemma2State::new`] and use it only with that
 /// model, through its methods whose names end in `_metal`. The text layers read the matrices of the
 /// model in place, so a state adds little to its memory. They return the same bits as on the CPU,
-/// but for a text of 256 to 2,048 tokens on a GPU with matrix units. There a number of a vector of
-/// length one differs by at most 2e-6.
+/// but for a text of 256 to 2,048 tokens on a GPU with matrix units, as [`crate::metal`] says.
 /// The input rows, the mean and the normalization are computed on the host. The caller holds the
 /// machine GPU lock for the whole call when measuring or testing.
 pub struct MetalEmbeddingGemma2State {

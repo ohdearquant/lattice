@@ -6,11 +6,12 @@
 using namespace mpp;
 
 // The layers for one long text. The matrix hardware multiplies two 16-bit numbers several times as
-// fast as a pair with a 32-bit one, so the operands of every product are pairs of halves: the number
-// rounded to a half, and what that misses, made larger. Each row of halves holds first the rounded
-// numbers and then, `low` values later, the rests. What a product returns, every sum and the
-// residual rows are in 32 bits. A number that no half can hold becomes NaN, which reaches the
-// output rows, and the host then runs the text through the layers in 32 bits.
+// fast as a pair with a 32-bit one, so an operand that is not a weight is a pair of halves: the number
+// rounded to a half, and what that misses, made larger (or both together, see `put_operand`). Each
+// row of halves holds first the rounded numbers and then, `low` values later, the others. What a
+// product returns, every sum and the residual rows are in 32 bits. A number that no half can hold
+// becomes NaN, which reaches the output rows, and the host then runs the text through the layers in
+// 32 bits.
 constant float REST = 2048.0f;
 // Rows go into a product as a quarter of their value, values of attention as 256 times and weights
 // as 16,384 times theirs. That uses the range of a half.
@@ -50,31 +51,28 @@ inline void put_row(device float *row, thread const float *v, uint lane) {
 #define LOADX(i) v[i] = x[lane + 32 * (i)];
 #define SCALE(i) v[i] = (v[i] * inv) * g[32 * (i)];
 
-// `first_rows` of eg2_text.metal. With gain 0 it starts the residual rows from the input, which the
-// per-layer products read later.
+// `first_rows` of eg2_text.metal: starts the residual rows from the input, which the per-layer
+// products read later.
 kernel void split_rows(device float *input [[buffer(0)]],
                        device const float *gains [[buffer(1)]],
                        device float *hidden [[buffer(2)]],
                        device float *normed [[buffer(3)]],
-                       constant uint &gain [[buffer(4)]],
                        uint r [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_threadgroup]]) {
-    device const float *x = (gain ? hidden : input) + r * 512;
+    device float *x = input + r * 512;
     float v[16];
     E8(LOADX, 0) E8(LOADX, 8)
-    if (!gain) {
-        for (uint j = 0; j < 16; ++j) hidden[r * 512 + lane + 32 * j] = v[j];
-        put_row(input + r * 512, v, lane);
-    }
+    for (uint j = 0; j < 16; ++j) hidden[r * 512 + lane + 32 * j] = v[j];
+    put_row(x, v, lane);
     float inv = rms_of(v, true, lane);
-    device const float *g = gains + (gain ? gain : 512u) + lane;
+    device const float *g = gains + lane;
     E8(SCALE, 0) E8(SCALE, 8)
     put_row(normed + r * 512, v, lane);
 }
 
 // `residual` of eg2_text.metal: adds the normalized projection to the residual row. Then it leaves
 // the input of the next product in place of the projection: the row itself (kind 1) or the
-// normalized row (kinds 0 and 2). Kind 3 leaves nothing there.
+// normalized row (kinds 0 and 2).
 kernel void split_residual(device float *projection [[buffer(0)]],
                            device float *hidden [[buffer(1)]],
                            device const float *gains [[buffer(2)]],
@@ -91,7 +89,6 @@ kernel void split_residual(device float *projection [[buffer(0)]],
 #define ADD(i) v[i] = (h[32 * (i)] + (v[i] * inv) * g[32 * (i)]) * last; h[32 * (i)] = v[i];
     E8(ADD, 0) E8(ADD, 8)
 #undef ADD
-    if (p.y == 3) return;
     if (p.y != 1) {
         g += p.y == 2 ? 513 : 512;
         inv = rms_of(v, true, lane);
@@ -291,9 +288,9 @@ inline int shared_head(int d, int h) { return d == 256 ? h / 2 * 256 : 0; }
 // The product of `m` rows from `left` on with `n` rows (scores) or columns (sums) from `right` on.
 // With a = high + rest / REST for both operands, three parts give
 //     high * high' + (rest * high' + high * rest') / REST.
-// With b = high + 64 * (a - high), two parts give (high * high' + b * b' / 63) * 63 / 64. Then the terms
-// with one rest are exact and the one with both is 64 times too large. Where one key repeats, those
-// errors have one sign and add up.
+// With b = high + 64 * (a - high), two parts give (high * high' + b * b' / 63) * 63 / 64. But for the
+// rounding of b, the terms with one rest are then exact and the one with both is 64 times too large.
+// Where one key repeats, those errors have one sign and add up.
 template <bool scores, int parts>
 inline void attention(device half *left, device half *right, device float *out, int m, int n, int k,
                       int left_low, int right_low, int left_pitch, int right_pitch, int out_pitch,
@@ -416,7 +413,8 @@ kernel void split_mix(device float *packed [[buffer(0)]],
     int keys = sight.y - sight.x;
     device half *w = weights + 2 * (h * int(b.rows) + row) * count + sight.x;
     device half *v = (device half *)(packed + (int(b.first) + sight.x) * 1024 + 512 + shared_head(d, h)) + column;
-    device float *out = packed + int(b.q) + row * pitch + (h * d + column) / 2;
+    device half *to = (device half *)(packed + int(b.q) + row * pitch) + h * d + column;
+    device float *out = (device float *)to;
     if (in_two_parts(b.d)) {
         attention<false, 2>(w, v, out, m, 64, keys, count, d, 2 * count, 2048, pitch, d, 1.0f);
     } else {

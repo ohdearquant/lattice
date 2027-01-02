@@ -169,8 +169,10 @@ fn texts_in_one_pass_do_not_see_each_other() {
 
 /// The largest difference of one number between two vectors of length one.
 fn distance(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
     let unit = |v: &[f32]| -> Vec<f64> {
         let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+        assert!(norm.is_normal());
         v.iter().map(|x| f64::from(*x) / norm).collect()
     };
     let pairs = unit(a).into_iter().zip(unit(b));
@@ -178,7 +180,7 @@ fn distance(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// The lengths lie at both ends of the range and on both sides of a pack. The second text of each
-/// length repeats one row between two others, so that errors of one sign add up.
+/// length repeats two rows by turns, so that errors of one sign add up.
 #[test]
 fn a_long_text_is_quick_and_stays_within_the_limit_of_the_cpu() {
     let _gpu = gpu_test_lock();
@@ -188,12 +190,12 @@ fn a_long_text_is_quick_and_stays_within_the_limit_of_the_cpu() {
     for mut state in states() {
         for count in [255, 256, 257, 600, 1024, 1025, 1536, 2048, 2049] {
             let quick = state.kernels.units && split::ROWS.contains(&count);
-            let mut same = rows(1, 7).repeat(count);
-            same[..2 * W as usize].copy_from_slice(&rows(2, 8));
+            let mut turns = rows(2, 7).repeat(count / 2 + 1);
+            turns.truncate(count * W as usize);
             for (rows, width) in [
                 (rows(count, count as u64), 512),
                 (rows(count, count as u64), 768),
-                (same, 512),
+                (turns, 512),
             ] {
                 let want = pass().sums(&rows, width, &mut || false).unwrap();
                 let got = &state.quick_sums(&rows, &[count], width).unwrap()[0];
@@ -208,13 +210,15 @@ fn a_long_text_is_quick_and_stays_within_the_limit_of_the_cpu() {
 }
 
 #[test]
-fn equal_rows_and_several_texts_keep_the_bits_of_the_cpu() {
+fn repeated_rows_and_several_texts_keep_the_bits_of_the_cpu() {
     let _gpu = gpu_test_lock();
     if skip_without_device() {
         return;
     }
     let mut state = TextState::new(pass()).unwrap();
-    let same = rows(1, 3).repeat(300);
+    // 151 of these 300 rows equal the one before.
+    let mut same = rows(148, 5);
+    same.extend(rows(1, 3).repeat(152));
     let got = state.quick_sums(&same, &[300], 512).unwrap();
     assert!(bits(&got[0]) == cpu_sums(&same, 512));
     let two = rows(600, 4);
