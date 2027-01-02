@@ -1095,17 +1095,6 @@ jobs:
             echo "expected at least 4 passing allocation-arm controls, parsed '${passed:-<none>}'" >&2
             exit 1
           fi
-      # `cargo test --workspace`'s default target set is lib, bins, tests,
-      # benches, and doctests — it does NOT include `[[example]]` targets
-      # (that needs an explicit `--example`/`--examples`/`--all-targets`).
-      # drift_compare's `cosine()` degenerate-case regressions (both_zero_
-      # reads_as_identity, one_sided_collapse_reads_as_maximal_drift_*,
-      # normal_pair_computes_true_cosine) live in a `#[cfg(test)]` module
-      # inside `crates/transport/examples/drift_compare.rs`, so the required
-      # `ci` job's `cargo test --workspace` never builds or runs them. Run
-      # the example target explicitly so they cannot silently rot.
-      - name: transport — drift_compare example regressions (unreached by cargo test --workspace)
-        run: cargo test -p lattice-transport --example drift_compare
       # bench_suite decides whether a standalone-wrapper run may be certified: a
       # named wrapper that printed SKIP or no ROUTE line must not be, and the
       # refusal arm must match every control. Those tests live in the example's
@@ -2570,7 +2559,7 @@ jobs:
       # would otherwise try to turn on optional platform-gated features.
       - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
         with:
-          package: lattice-fann,lattice-transport,lattice-inference,lattice-embed,lattice-tune,lattice-serve
+          package: lattice-fann,lattice-inference,lattice-embed,lattice-tune,lattice-serve
           feature-group: default-features
       # Pure observer, added after the gate above and byte-for-byte unable to
       # change its verdict. Under 0.x semver a workspace minor bump (e.g.
@@ -2582,23 +2571,9 @@ jobs:
       # step here is continue-on-error: an observer must never be able to
       # fail the job it only reports on.
       #
-      # Scoped to lattice-transport alone rather than repeating the gate's
-      # five-package check. The condition this observer detects is
-      # workspace-global by construction: every crate shares one
-      # `[workspace.package] version`, so a version bump voids the gate for
-      # all five simultaneously through that single shared value, and one
-      # crate's real `Checked N checks` line answers the question for the
-      # rest. lattice-transport and lattice-fann are the workspace's leaf
-      # crates (no internal path deps to build first); measured locally with
-      # a warm target dir (the state this step actually runs in, since the
-      # gate step above already built rustdoc JSON for all five crates in
-      # this same job) via
-      # `cargo semver-checks check-release -p <crate> --default-features`,
-      # lattice-transport finished in ~0.75-0.79s across two runs versus
-      # lattice-fann's ~1.0-1.2s, so lattice-transport is the cheaper pick.
-      # The disclosure step below is told which crate this is via
-      # --observed-package so its own text states the scope it actually
-      # checked, rather than implying workspace-wide coverage.
+      # The five packages share the workspace version. Recheck one of them
+      # to detect a version bump that skipped every check. Name that same
+      # package in the disclosure so the observation has the right scope.
       - name: Confirm cargo-semver-checks is on PATH
         continue-on-error: true
         run: |
@@ -2616,7 +2591,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: |
-          cargo semver-checks check-release -p lattice-transport --default-features \
+          cargo semver-checks check-release -p lattice-fann --default-features \
             > "${RUNNER_TEMP:-/tmp}/semver-checks-output.txt" 2>&1 || true
       # Every other Python step in this workflow uses bare python3 (see
       # decode-harness-unit-tests below); match that convention rather than
@@ -2625,7 +2600,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          python3 scripts/semver-checks-disclose.py "${RUNNER_TEMP:-/tmp}/semver-checks-output.txt" --summary-out "$GITHUB_STEP_SUMMARY" --observed-package lattice-transport
+          python3 scripts/semver-checks-disclose.py "${RUNNER_TEMP:-/tmp}/semver-checks-output.txt" --summary-out "$GITHUB_STEP_SUMMARY" --observed-package lattice-fann
           status=$?
           # 0 = ran to completion silently or with its own disclosure+warning;
           # 1 = ran to completion and emitted its own could-not-read

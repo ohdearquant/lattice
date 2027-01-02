@@ -1,7 +1,7 @@
 # Lattice Examples
 
 This document provides runnable examples for the main crates in the lattice workspace:
-`lattice-embed`, `lattice-fann`, `lattice-transport`, `lattice-inference`, and the LoRA
+`lattice-embed`, `lattice-fann`, `lattice-inference`, and the LoRA
 fine-tuning workflow in `lattice-tune`.
 
 Checked-in examples live in their respective crate's `examples/` directory. Existing example
@@ -11,7 +11,6 @@ targets can be run with:
 cargo run -p lattice-embed --example basic_embed
 cargo run -p lattice-embed --example similarity
 cargo run -p lattice-fann --example fann_xor
-cargo run -p lattice-transport --example sinkhorn_ot
 ```
 
 ---
@@ -505,181 +504,6 @@ assert!(Activation::Softmax.is_softmax());
 // Single-value forward (element-wise, not applicable to Softmax)
 let y = Activation::ReLU.forward(-0.5);
 assert_eq!(y, 0.0);
-```
-
----
-
-## lattice-transport
-
-`lattice-transport` implements entropy-regularized Optimal Transport (the Sinkhorn
-algorithm) in log-domain for numerical stability. It is designed for quantifying
-distribution-level similarity between sets of embeddings.
-
-The crate is self-contained — no BLAS, no external math library.
-
-### Basic balanced Sinkhorn solve
-
-```rust
-use lattice_transport::{
-    DenseCostMatrix, SinkhornConfig, SinkhornSolver, SinkhornWorkspace, uniform_weights,
-};
-
-// 2-point problem: source and target each have two atoms
-// Cost matrix: moving within the same point is free, moving between points costs 1
-let cost = DenseCostMatrix::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]);
-let source = uniform_weights(2); // [0.5, 0.5]
-let target = uniform_weights(2); // [0.5, 0.5]
-
-let solver = SinkhornSolver::default();
-let mut workspace = SinkhornWorkspace::new(2, 2);
-let result = solver.solve(&cost, &source, &target, &mut workspace).unwrap();
-
-println!("Converged: {}", result.converged);
-println!("Transport cost: {:.4}", result.transport_cost);
-println!("Regularized cost: {:.4}", result.regularized_cost);
-```
-
-### Sinkhorn configuration
-
-`SinkhornConfig` controls the trade-off between precision and speed:
-
-```rust
-use lattice_transport::{
-    DenseCostMatrix, SinkhornConfig, SinkhornSolver, SinkhornWorkspace, uniform_weights,
-};
-
-let config = SinkhornConfig {
-    epsilon: 0.05,              // regularization strength
-    max_iterations: 500,
-    convergence_threshold: 1e-5,
-    check_convergence_every: 10,
-    min_marginal: 1e-12,
-    error_on_non_convergence: false,
-};
-let solver = SinkhornSolver { config };
-
-let cost = DenseCostMatrix::new(3, 3, vec![
-    0.0, 1.0, 4.0,
-    1.0, 0.0, 1.0,
-    4.0, 1.0, 0.0,
-]);
-let source = uniform_weights(3);
-let target = uniform_weights(3);
-let mut ws = SinkhornWorkspace::new(3, 3);
-
-let result = solver.solve(&cost, &source, &target, &mut ws).unwrap();
-println!("OT cost (3x3): {:.4}", result.transport_cost);
-```
-
-### Debiased Sinkhorn divergence
-
-The raw Sinkhorn cost is non-zero even when the two distributions are identical, because
-the entropy term introduces a positive self-cost. `sinkhorn_divergence` removes this bias:
-
-```rust
-use lattice_transport::{
-    DenseCostMatrix, SinkhornConfig, SinkhornSolver, SinkhornWorkspace,
-    sinkhorn_divergence, uniform_weights,
-};
-
-let solver = SinkhornSolver::default();
-let cost_xy = DenseCostMatrix::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]);
-let cost_xx = DenseCostMatrix::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]);
-let cost_yy = DenseCostMatrix::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]);
-
-let source = uniform_weights(2);
-let target = uniform_weights(2);
-
-let mut ws_xy = SinkhornWorkspace::new(2, 2);
-let mut ws_xx = SinkhornWorkspace::new(2, 2);
-let mut ws_yy = SinkhornWorkspace::new(2, 2);
-
-let divergence = sinkhorn_divergence(
-    &solver,
-    &cost_xy, &cost_xx, &cost_yy,
-    &source, &target,
-    &mut ws_xy, &mut ws_xx, &mut ws_yy,
-).unwrap();
-
-println!("Sinkhorn divergence: {:.6}", divergence.value);
-// For identical distributions the debiased divergence approaches 0
-```
-
-### Non-uniform marginals
-
-The solver requires strictly positive weights (FP-024: exact zeros are rejected to prevent
-phantom-mass injection). Use `normalize_weights()` with a small floor to handle
-near-degenerate distributions:
-
-```rust
-use lattice_transport::{
-    DenseCostMatrix, SinkhornSolver, SinkhornWorkspace,
-    normalize_weights, uniform_weights,
-};
-
-// 999 units at atom 0, 1 unit at atom 1
-let raw = vec![999.0_f32, 1.0];
-let marginal = normalize_weights(&raw, 1e-12).unwrap();
-// marginal sums to 1.0, all entries are positive
-assert!((marginal.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-```
-
-### Detecting embedding drift
-
-`detect_drift_records` is the high-level API for comparing two snapshots of an embedding
-collection:
-
-```rust
-use lattice_transport::{
-    DriftConfig, DriftMetricKind, DriftWeighting, EmbeddingRecord, detect_drift_records,
-};
-
-let old_embeddings: Vec<Vec<f32>> = (0..10)
-    .map(|i| vec![i as f32, (i * 2) as f32])
-    .collect();
-
-let new_embeddings: Vec<Vec<f32>> = (0..10)
-    .map(|i| vec![i as f32 + 0.1, (i * 2) as f32 + 0.1])
-    .collect();
-
-let old_records: Vec<EmbeddingRecord<usize>> = old_embeddings
-    .iter()
-    .enumerate()
-    .map(|(i, emb)| EmbeddingRecord::uniform(i, emb))
-    .collect();
-
-let new_records: Vec<EmbeddingRecord<usize>> = new_embeddings
-    .iter()
-    .enumerate()
-    .map(|(i, emb)| EmbeddingRecord::uniform(i, emb))
-    .collect();
-
-let config = DriftConfig {
-    metric: DriftMetricKind::SquaredEuclidean,
-    weighting: DriftWeighting::Uniform,
-    ..DriftConfig::default()
-};
-
-let report = detect_drift_records(&old_records, &new_records, &config).unwrap();
-println!("Drift magnitude: {:.4}", report.summary.drift_magnitude);
-println!("Converged: {}", report.summary.converged);
-```
-
-For comparing two JSON embedding dumps from the command line (rather than calling the API
-directly), see `crates/transport/examples/drift_compare.rs`:
-
-```
-cargo run -p lattice-transport --example drift_compare --release -- \
-    /tmp/emb_v030.json ./emb_main.json
-```
-
-It reports Wasserstein distance, max/mean displacement, and max pairwise cosine drift per model
-present in both files. The dump files it consumes are produced by
-`crates/embed/examples/dump_parity_embeddings.rs` (a fixture-driven parity-check tool, not a
-general-purpose API demo):
-
-```
-DUMP_OUT=./emb_main.json cargo run -p lattice-embed --example dump_parity_embeddings --release
 ```
 
 ---

@@ -213,13 +213,13 @@ def _run_selftest() -> int:
         f"    Checking lattice-{name} v0.7.1 -> v0.7.1 (no change; assume minor)\n"
         " Checked [   0.023s] 196 checks: 196 pass, 57 skip\n"
         " Summary no semver update required"
-        for name in ("fann", "transport", "inference", "embed", "tune")
+        for name in ("fann", "inference", "embed", "tune", "serve")
     )
     zero = "\n".join(
         f"    Checking lattice-{name} v0.7.1 -> v0.8.0 (major change)\n"
         " Checked [   0.000s] 0 checks: 0 pass, 253 skip\n"
         " Summary no semver update required"
-        for name in ("fann", "transport", "inference", "embed", "tune")
+        for name in ("fann", "inference", "embed", "tune", "serve")
     )
     unparseable = "error: could not locate baseline rustdoc JSON\n"
 
@@ -262,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Name of the single crate the capture re-run actually checked "
-            "(e.g. lattice-transport). Included in the zero-checks "
+            "(e.g. lattice-fann). Included in the zero-checks "
             "disclosure so it names its own scope instead of implying "
             "workspace-wide coverage."
         ),

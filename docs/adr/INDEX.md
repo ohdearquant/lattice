@@ -80,6 +80,8 @@ successor below and in its old file.
 
 ## lattice-transport (ADR-035 to ADR-039, ADR-055)
 
+Retired: the crate is not part of lattice after 0.25.0.
+
 | ADR                                      | Title                               |
 | ---------------------------------------- | ----------------------------------- |
 | [035](ADR-035-sinkhorn-solver.md)        | Sinkhorn-Knopp Balanced OT Solver   |

@@ -72,13 +72,12 @@ class PublishScriptArgs(_PublishScriptFixture):
         proc, calls = self._run()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         publishes = self._publishes(calls)
-        self.assertEqual(len(publishes), 29, calls)
+        self.assertEqual(len(publishes), 28, calls)
         self.assertFalse(any("--dry-run" in c for c in publishes), publishes)
         self.assertEqual(
             [c for c in calls if c.startswith(("cargo ", "sleep "))],
             [
                 "cargo publish -p lattice-lora",
-                "cargo publish -p lattice-transport",
                 "cargo publish -p lattice-simd",
                 "cargo publish -p lattice-encoder",
                 "cargo publish -p lattice-inference-core",
@@ -121,13 +120,12 @@ class PublishScriptArgs(_PublishScriptFixture):
         proc, calls = self._run("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         publishes = self._publishes(calls)
-        self.assertEqual(len(publishes), 5, calls)
+        self.assertEqual(len(publishes), 4, calls)
         self.assertTrue(all(c.endswith(" --dry-run") for c in publishes), publishes)
         self.assertEqual(
             publishes,
             [
                 "cargo publish -p lattice-lora --dry-run",
-                "cargo publish -p lattice-transport --dry-run",
                 "cargo publish -p lattice-simd --dry-run",
                 "cargo publish -p lattice-encoder --dry-run",
                 "cargo publish -p lattice-inference-core --dry-run",
@@ -223,7 +221,7 @@ class PublishScriptRetries(_PublishScriptFixture):
         proc, calls = self._fail("lattice-quant", "429-once")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         publishes = self._publishes(calls)
-        self.assertEqual(len(publishes), 30, calls)
+        self.assertEqual(len(publishes), 29, calls)
         self.assertEqual(publishes.count("cargo publish -p lattice-quant"), 2, publishes)
         self.assertEqual(self._sleeps(calls), ["sleep 610"], calls)
         i = calls.index("sleep 610")
@@ -236,7 +234,7 @@ class PublishScriptRetries(_PublishScriptFixture):
         proc, calls = self._fail("lattice-lora", "exists")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         publishes = self._publishes(calls)
-        self.assertEqual(len(publishes), 29, calls)
+        self.assertEqual(len(publishes), 28, calls)
         self.assertEqual(self._sleeps(calls), [], calls)
         self.assertIn("lattice-lora: this version is already on the registry; skipping", proc.stdout)
 

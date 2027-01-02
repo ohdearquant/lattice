@@ -1592,7 +1592,6 @@ dependencies = [
  "lattice-model-qwen35",
  "lattice-simd",
  "lattice-tokenizer",
- "lattice-transport",
  "lattice-weights",
  "proptest",
  "serde",
@@ -2032,16 +2031,6 @@ dependencies = [
  "unicode-normalization-alignments",
  "unicode-segmentation",
  "unicode_categories",
-]
-
-[[package]]
-name = "lattice-transport"
-version = "0.25.0"
-dependencies = [
- "criterion",
- "rayon",
- "serde",
- "serde_json",
 ]
 
 [[package]]

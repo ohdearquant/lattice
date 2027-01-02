@@ -227,7 +227,6 @@ fn fixture() -> Value {
         "lattice-embed",
         "lattice-tune",
         "lattice-fann",
-        "lattice-transport",
     ] {
         add_package(&mut metadata, name);
     }
@@ -533,10 +532,10 @@ fn malformed_dependency_fields_fail() {
         let mut metadata = fixture();
         let mut edge = dependency("lattice-inference", None);
         edge[field] = value;
-        add_dependency(&mut metadata, "lattice-transport", edge);
+        add_dependency(&mut metadata, "lattice-fann", edge);
         assert_eq!(
             check_dependency_direction(&metadata),
-            Err(format!("lattice-transport dependency 0: {expected}"))
+            Err(format!("lattice-fann dependency 0: {expected}"))
         );
     }
 }
@@ -555,10 +554,10 @@ fn missing_dependency_fields_fail() {
         let mut metadata = fixture();
         let mut edge = dependency("lattice-inference", None);
         edge.as_object_mut().unwrap().remove(field);
-        add_dependency(&mut metadata, "lattice-transport", edge);
+        add_dependency(&mut metadata, "lattice-fann", edge);
         assert_eq!(
             check_dependency_direction(&metadata),
-            Err(format!("lattice-transport dependency 0: {expected}"))
+            Err(format!("lattice-fann dependency 0: {expected}"))
         );
     }
 }

@@ -30,7 +30,6 @@ Counts are recorded in each crate's top-level `lib.rs` comment and updated on ea
 | `lattice-encoder`          | 29              | NEON lanes, AVX2 kernels and Apple matrix unit, all in `lanes.rs`                        |
 | `lattice-encoder-e5-small` | 3               | GELU on eight lanes of AVX2, in `gelu.rs`; the other kernels are in `lattice-encoder`    |
 | `lattice-fann`             | 0               | No unsafe — all operations are safe Rust                                                 |
-| `lattice-transport`        | 0               | No unsafe — pure safe Rust math                                                          |
 | `lattice-tune`             | 0               | No unsafe                                                                                |
 
 The `lattice-weights` count covers `unsafe {` sites across all targets and tests under
@@ -113,14 +112,13 @@ safety invariant is documented at the call site.
 
 ## Feature Flags That Reduce Unsafe Surface
 
-| Flag                           | Effect                                                     |
-| ------------------------------ | ---------------------------------------------------------- |
-| Default (`native`, no GPU)     | 30 unsafe blocks in `embed` (SIMD only)                    |
-| Disable `native` feature       | 0 unsafe blocks in `embed` (no inference, remote API only) |
-| No `metal-gpu`                 | Removes Metal FFI unsafe blocks in `inference`             |
-| No `f16`                       | Removes f16 bit-cast unsafe in `inference`                 |
-| `lattice-fann` standalone      | 0 unsafe regardless of features                            |
-| `lattice-transport` standalone | 0 unsafe regardless of features                            |
+| Flag                       | Effect                                                     |
+| -------------------------- | ---------------------------------------------------------- |
+| Default (`native`, no GPU) | 30 unsafe blocks in `embed` (SIMD only)                    |
+| Disable `native` feature   | 0 unsafe blocks in `embed` (no inference, remote API only) |
+| No `metal-gpu`             | Removes Metal FFI unsafe blocks in `inference`             |
+| No `f16`                   | Removes f16 bit-cast unsafe in `inference`                 |
+| `lattice-fann` standalone  | 0 unsafe regardless of features                            |
 
 To build with the smallest possible unsafe surface for audit purposes:
 

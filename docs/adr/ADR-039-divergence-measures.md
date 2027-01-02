@@ -1,6 +1,6 @@
 # ADR-039: Sinkhorn Divergence
 
-**Status**: Accepted
+**Status**: Retired. Lattice has no `lattice-transport` crate after 0.25.0. Its code is in [0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/crates/transport).
 **Date**: 2026-05-13
 **Crate**: lattice-transport
 
@@ -140,7 +140,7 @@ important for debugging cases where one of the three solves failed to converge.
 
 ## References
 
-- [`crates/transport/src/divergence.rs`](../../crates/transport/src/divergence.rs) — full implementation
-- [`crates/transport/src/sinkhorn.rs`](../../crates/transport/src/sinkhorn.rs) — `SinkhornResult.regularized_cost` field
-- [`crates/transport/src/cost.rs`](../../crates/transport/src/cost.rs) — `DenseCostMatrix`, `PairwiseCostMatrix` used for selection
+- [`crates/transport/src/divergence.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/divergence.rs) — full implementation
+- [`crates/transport/src/sinkhorn.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/sinkhorn.rs) — `SinkhornResult.regularized_cost` field
+- [`crates/transport/src/cost.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/cost.rs) — `DenseCostMatrix`, `PairwiseCostMatrix` used for selection
 - Genevay, Peyré, Cuturi, "Learning Generative Models with Sinkhorn Divergences", AISTATS 2018

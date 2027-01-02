@@ -5,9 +5,7 @@
 //!
 //! The primary gate is the shared per-vector comparison in [`lattice_embed::drift`].
 //! A deliberate forward-path change must regenerate the fixtures with `embed-drift
-//! --update-baseline` and version the fixture directory. Sinkhorn divergence remains a
-//! secondary BGE-small sanity signal; raw entropic transport cost is not a drift threshold
-//! because identical small point sets have a non-zero self-cost.
+//! --update-baseline` and version the fixture directory.
 //!
 //! Missing checkpoints remain visible skips for ordinary workspace tests. The dedicated CI gate
 //! invokes the `embed-drift` binary with `--enforce`, which turns any missing checkpoint into a
@@ -21,56 +19,13 @@
 
 use std::path::PathBuf;
 
-use lattice_embed::drift::{
-    BaselineFixture, MAX_COSINE_DRIFT, ModelDriftOutcome, check_baseline, load_baselines,
-};
-use lattice_embed::{EmbeddingModel, EmbeddingService, NativeEmbeddingService};
-use lattice_transport::{DriftConfig, EmbeddingRecord, detect_drift_records};
-
-const MAX_SINKHORN_DIVERGENCE: f32 = 1.0;
+use lattice_embed::drift::{MAX_COSINE_DRIFT, ModelDriftOutcome, check_baseline, load_baselines};
 
 fn baseline_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
         .join("embed_drift_baseline_v1")
-}
-
-async fn assert_sinkhorn_sanity(baseline: &BaselineFixture) {
-    let model = EmbeddingModel::BgeSmallEnV15;
-    let service = NativeEmbeddingService::with_model(model);
-    let current = service
-        .embed(&baseline.texts, model)
-        .await
-        .expect("embed call failed for Sinkhorn sanity check");
-    let base_records = baseline
-        .embeddings
-        .iter()
-        .enumerate()
-        .map(|(index, vector)| EmbeddingRecord::uniform(index, vector.as_slice()))
-        .collect::<Vec<_>>();
-    let current_records = current
-        .iter()
-        .enumerate()
-        .map(|(index, vector)| EmbeddingRecord::uniform(index, vector.as_slice()))
-        .collect::<Vec<_>>();
-    let report = detect_drift_records(&base_records, &current_records, &DriftConfig::default())
-        .expect("detect_drift_records failed in drift gate test");
-
-    eprintln!(
-        "[bge-small drift gate] sinkhorn_divergence={:?}",
-        report.sinkhorn_divergence
-    );
-    if let Some(divergence) = report.sinkhorn_divergence {
-        assert!(
-            divergence.is_finite(),
-            "sinkhorn_divergence is non-finite ({divergence})"
-        );
-        assert!(
-            divergence < MAX_SINKHORN_DIVERGENCE,
-            "sinkhorn_divergence={divergence:.4e} exceeds sanity bound {MAX_SINKHORN_DIVERGENCE:.1e}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -80,7 +35,6 @@ async fn embedding_drift_vs_frozen_baselines() {
     let enforce = std::env::var("LATTICE_DRIFT_GATE_ENFORCE").is_ok();
     let mut checked = 0usize;
     let mut skipped = 0usize;
-    let mut bge_checked = false;
 
     for baseline in &baselines {
         match check_baseline(baseline)
@@ -92,7 +46,6 @@ async fn embedding_drift_vs_frozen_baselines() {
                 worst_index,
             } => {
                 checked += 1;
-                bge_checked |= baseline.model == EmbeddingModel::BgeSmallEnV15.to_string();
                 let worst_text = &baseline.texts[worst_index];
                 eprintln!(
                     "[{} drift gate] max(1-cosine)={max_one_minus_cos:.4e} threshold={MAX_COSINE_DRIFT:.1e} worst_index={worst_index} text={worst_text:?}",
@@ -118,12 +71,5 @@ async fn embedding_drift_vs_frozen_baselines() {
         }
     }
 
-    if bge_checked {
-        let bge = baselines
-            .iter()
-            .find(|fixture| fixture.model == EmbeddingModel::BgeSmallEnV15.to_string())
-            .expect("BGE-small fixture disappeared after successful check");
-        assert_sinkhorn_sanity(bge).await;
-    }
     eprintln!("Embedding drift summary: checked={checked} skipped={skipped}");
 }

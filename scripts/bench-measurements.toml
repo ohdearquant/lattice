@@ -69,7 +69,6 @@ paths = [
     "crates/inference/benches/quarot_hadamard_bench.rs",
     "crates/inference/benches/tokenizer_bench.rs",
     "crates/inference/benches/topk_readback.rs",
-    "crates/transport/benches/round0_transport.rs",
 ]
 
 [[excluded_surface]]

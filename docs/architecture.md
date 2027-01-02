@@ -1,12 +1,11 @@
 # Architecture
 
 Lattice is a pure Rust inference engine for transformer models. It has no ONNX dependency, no
-Python runtime, and no C++ FFI. All compute paths — matmul, attention, tokenization,
-optimal transport — are written in Rust with hand-written SIMD kernels.
+Python runtime, and no C++ FFI. Matrix multiplication, attention and tokenization run in Rust.
 
 ## Crates
 
-The workspace has 33 crates. "Published" means the crate is on crates.io.
+The workspace has 32 crates. "Published" means the crate is on crates.io.
 
 ### Start here
 
@@ -55,11 +54,10 @@ The workspace has 33 crates. "Published" means the crate is on crates.io.
 
 ### Usable on their own
 
-| Crate                                       | What it holds                                                         | Published |
-| ------------------------------------------- | --------------------------------------------------------------------- | --------- |
-| [`lattice-simd`](../crates/simd/)           | Vector math: dot, cosine, distances, normalization, quantized vectors | yes       |
-| [`lattice-fann`](../crates/fann/)           | Small neural networks for classifiers and gates                       | yes       |
-| [`lattice-transport`](../crates/transport/) | Optimal transport: Sinkhorn, barycenters, drift detection             | yes       |
+| Crate                             | What it holds                                                         | Published |
+| --------------------------------- | --------------------------------------------------------------------- | --------- |
+| [`lattice-simd`](../crates/simd/) | Vector math: dot, cosine, distances, normalization, quantized vectors | yes       |
+| [`lattice-fann`](../crates/fann/) | Small neural networks for classifiers and gates                       | yes       |
 
 ## Dependencies
 
@@ -92,7 +90,7 @@ flowchart TD
     MetalRuntime --> Core
 ```
 
-The crates `encoder`, `inference-core`, `lora`, `simd` and `transport` use no other crate of the
+The crates `encoder`, `inference-core`, `lora` and `simd` use no other crate of the
 workspace. A crate never depends on one above it in the diagram. The exact list for one crate is in
 its `Cargo.toml` and in the generated part of its README.
 
@@ -265,20 +263,6 @@ Key design: one file and one text give the same bits on one backend, and agree w
 between two. The decision record is
 [EMB0001](decisions/EMB-embedding/0001-encoder-without-packages/ADR.md).
 
-### lattice-transport
-
-Optimal transport math. Stability tier: Unstable (API may change as second consumer lands).
-
-Implements entropy-regularized optimal transport (Sinkhorn-Knopp) in log-domain for
-numerical stability. Designed for quantifying embedding geometry drift between model versions.
-
-Modules: `sinkhorn` (balanced), `sinkhorn_log` (epsilon-scaling), `unbalanced` (KL-relaxed),
-`barycenter` (Wasserstein), `drift` and `online_drift` (embedding drift detection), `transport_plan`, `divergence`,
-`cost`, `math`, `logsumexp`.
-
-Key design: log-domain throughout (never materializes the Gibbs kernel), pre-allocated
-`SinkhornWorkspace`, no BLAS/LAPACK.
-
 ## When to Use Which Crate
 
 | Use case                                | Crate                             |
@@ -286,7 +270,6 @@ Key design: log-domain throughout (never materializes the Gibbs kernel), pre-all
 | Generate text embeddings in an app      | `lattice-embed`                   |
 | Run a tiny classifier (<5ms)            | `lattice-fann`                    |
 | Build a training loop with distillation | `lattice-tune`                    |
-| Measure embedding distribution drift    | `lattice-transport`               |
 | Embed text without outside packages     | `lattice-encoder-embeddinggemma2` |
 | Add a model                             | a crate under `crates/models/`    |
 | Serve models over HTTP                  | `lattice-serve`                   |

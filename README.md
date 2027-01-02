@@ -125,7 +125,6 @@ shorter vectors, down to 32 dimensions.
 - **Structured output.** Decoding constrained by JSON Schema or GBNF.
 - **Vector math.** Runtime-dispatched SIMD for cosine, dot product, L2 and quantized vectors in
   `lattice-simd`.
-- **Optimal transport.** Sinkhorn solvers and embedding-drift detection in `lattice-transport`.
 
 The workspace is split into small crates that can be used on their own.
 [docs/architecture.md](docs/architecture.md) lists all of them.

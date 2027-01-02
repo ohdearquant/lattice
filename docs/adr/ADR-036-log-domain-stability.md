@@ -1,6 +1,6 @@
 # ADR-036: Log-Domain Numerical Stability
 
-**Status**: Accepted
+**Status**: Retired. Lattice has no `lattice-transport` crate after 0.25.0. Its code is in [0.25.0](https://github.com/ohdearquant/lattice/tree/v0.25.0/crates/transport).
 **Date**: 2026-05-13
 **Crate**: lattice-transport
 
@@ -158,7 +158,7 @@ carry over. This is a subtle API contract documented in the type.
 
 ## References
 
-- [`crates/transport/src/logsumexp.rs`](../../crates/transport/src/logsumexp.rs) — all numerical primitives
-- [`crates/transport/src/sinkhorn_log.rs`](../../crates/transport/src/sinkhorn_log.rs) — `LogDomainSinkhornSolver`, `EpsilonScalingSchedule`
-- [`crates/transport/src/sinkhorn.rs`](../../crates/transport/src/sinkhorn.rs) — base solver using these primitives
+- [`crates/transport/src/logsumexp.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/logsumexp.rs) — all numerical primitives
+- [`crates/transport/src/sinkhorn_log.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/sinkhorn_log.rs) — `LogDomainSinkhornSolver`, `EpsilonScalingSchedule`
+- [`crates/transport/src/sinkhorn.rs`](https://github.com/ohdearquant/lattice/blob/v0.25.0/crates/transport/src/sinkhorn.rs) — base solver using these primitives
 - Schmitzer, "Stabilized Sparse Scaling Algorithms for Entropy Regularized Transport Problems", SIAM J. Sci. Comput. 2019

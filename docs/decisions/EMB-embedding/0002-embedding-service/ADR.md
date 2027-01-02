@@ -220,8 +220,7 @@ Violated when: a model returns a saved vector that other files or other settings
 - A program that answers requests calls `ensure_loaded` before it takes the first one.
 - An application that changes the model files makes a new service and a new cache.
 - The vector of a hit is copied once, because the interface returns a `Vec` and the cache keeps its own.
-- The crate does not watch whether its vectors drift. That is `lattice-transport`, which uses this crate in no build and
-  which this crate uses only in tests.
+- Applications that compare vector distributions supply their own drift metric.
 
 ## Evidence
 

@@ -13,8 +13,7 @@ run-name: >-
 # crates/inference-core/, crates/metal-runtime/, crates/tokenizer/, crates/grammar/, crates/weights/, crates/quant/, crates/arch/, crates/compute/, crates/model-io/, crates/embed/, crates/lora/, or crates/fann/ to carry a
 # bench-compare disposition in its description.
 # lattice-inference's optional `mixture` feature compiles lattice-fann into the engine;
-# lattice-tune is downstream of both and lattice-transport reaches embed only as a dev
-# dependency, so neither belongs in this contract. The requirement was convention-only.
+# lattice-tune and lattice-serve depend on these libraries and are outside this check.
 # (ADR-058 first raised CPU perf-regression tracking; its automated bench-fail gate
 # design was superseded by e2e-parity.yml, but the disposition-in-the-description rule
 # remains live in the contributor guide, and this job enforces exactly that.)

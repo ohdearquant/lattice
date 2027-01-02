@@ -23,7 +23,7 @@ case "${1:-}" in
 esac
 
 # Publish order follows the internal dependency DAG (deps before dependents):
-#   lora, transport, simd, encoder, inference-core   leaves, no internal deps
+#   lora, simd, encoder, inference-core   leaves, no internal deps
 #     -> fann                     depends on lora
 #     -> encoder-embeddinggemma2  depends on encoder
 #     -> tokenizer, grammar, weights, metal-runtime, model-io  depend on inference-core
@@ -102,7 +102,6 @@ echo "--- Pre-publish: package size against the crates.io upload limit ---"
 
 echo "--- Tier 1: leaf crates (no internal deps) ---"
 publish_crate lattice-lora
-publish_crate lattice-transport
 publish_crate lattice-simd
 publish_crate lattice-encoder
 publish_crate lattice-inference-core
