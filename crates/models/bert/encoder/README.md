@@ -130,8 +130,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 7     | 2457 | 221     | 163   | 30    | 17          | 3        |
-| total  | 7     | 2457 | 221     | 163   | 30    | 17          | 3        |
+| `src/` | 7     | 2440 | 220     | 162   | 29    | 17          | 3        |
+| total  | 7     | 2440 | 220     | 162   | 29    | 17          | 3        |
 
 Other tracked files (the README excluded):
 
@@ -176,6 +176,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-encoder-e5-small` or `crates/models/bert/encoder/`:
 
 - [EMB0001: A sentence encoder with no outside packages](../../../../docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md)
+- [KRN0004: Accuracy and bad numbers in the kernels](../../../../docs/decisions/KRN-kernels/0004-accuracy-and-bad-numbers/ADR.md)
 
 <!-- generated:adrs:end -->
 
