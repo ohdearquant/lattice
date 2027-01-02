@@ -119,6 +119,8 @@ fn metal_refuses_a_foreign_state_and_invalid_inputs() {
             Err(InferenceError::InvalidInput(_))
         ));
     }
+    let invalid = model.encode_ids_batch_metal(&mut state, &[vec![u32::MAX], vec![]], 512);
+    assert!(matches!(invalid, Err(InferenceError::InvalidInput(e)) if e.contains("token id")));
     for width in [0, 769] {
         assert!(matches!(
             model.encode_ids_at_widths_metal(&mut state, &ids, &[width]),
@@ -140,7 +142,7 @@ fn a_state_outlives_its_model() {
     let Some(model) = loaded() else { return };
     let mut state = MetalEmbeddingGemma2State::new(&model).unwrap();
     let rows = model.scaled_embeddings(&ids_for(9, 7)).unwrap();
-    let before = state.states(&rows).unwrap();
+    let before = state.row_states(&rows).unwrap();
     drop(model);
-    assert_eq!(state.states(&rows).unwrap(), before);
+    assert_eq!(state.row_states(&rows).unwrap(), before);
 }

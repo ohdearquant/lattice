@@ -911,10 +911,29 @@ fn token_table_keeps_the_checkpoint_bf16_bits() {
     let values = fx.w("embed_tokens.weight");
     let all: Vec<u32> = (0..fx.cfg.vocab_size as u32).collect();
     let mut rows = vec![0.0; values.len()];
-    fx.model
-        .words
-        .gather(&all, 1.0, &mut rows)
-        .expect("every row");
+    let mut input = fx.model.word_rows(&all).unwrap();
+    input.scale = 1.0;
+    assert!(
+        input
+            .gather(&mut [], |_, _| panic!("empty buffer"))
+            .is_err()
+    );
+    input.gather(&mut rows, |_, _| {}).expect("every row");
+    let ids: Vec<_> = all.iter().copied().cycle().take(35).collect();
+    let expected = fx.model.scaled_embeddings(&ids).unwrap();
+    for n in [1, 3, 8, 17, 36] {
+        let mut buf = vec![f32::NAN; n * fx.cfg.hidden_size];
+        let mut got = Vec::new();
+        fx.model
+            .word_rows(&ids)
+            .unwrap()
+            .gather(&mut buf, |at, part| {
+                assert_eq!(at, got.len());
+                got.extend(part.iter().map(|x| x.to_bits()));
+            })
+            .unwrap();
+        assert!(got.iter().copied().eq(expected.iter().map(|x| x.to_bits())));
+    }
     for (index, (row, value)) in rows.iter().zip(values).enumerate() {
         assert_eq!(row.to_bits(), value.to_bits(), "entry {index}");
     }

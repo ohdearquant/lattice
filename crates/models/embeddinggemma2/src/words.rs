@@ -47,27 +47,6 @@ impl WordTable {
         Ok(table)
     }
 
-    /// Writes the rows `ids` times `scale` to `out`, one after the other. Every id has to be in the
-    /// table.
-    pub(crate) fn gather(
-        &self,
-        ids: &[u32],
-        scale: f32,
-        out: &mut [f32],
-    ) -> Result<(), InferenceError> {
-        debug_assert_eq!(out.len(), ids.len() * self.hidden);
-        let mut bytes = vec![0; 2 * self.hidden];
-        for (row, &id) in out.chunks_exact_mut(self.hidden).zip(ids) {
-            self.read(id, &mut bytes)?;
-            for (value, pair) in row.iter_mut().zip(bytes.as_chunks().0) {
-                *value = bf16_bits_to_f32(u16::from_le_bytes(*pair)) * scale;
-            }
-        }
-        #[cfg(unix)]
-        self.checkpoint.unchanged()?;
-        Ok(())
-    }
-
     #[cfg(unix)]
     fn read(&self, id: u32, row: &mut [u8]) -> Result<(), InferenceError> {
         let at = self.at + u64::from(id) * row.len() as u64;
@@ -77,6 +56,47 @@ impl WordTable {
     #[cfg(not(unix))]
     fn read(&self, id: u32, row: &mut [u8]) -> Result<(), InferenceError> {
         row.copy_from_slice(&self.bytes[id as usize * row.len()..][..row.len()]);
+        Ok(())
+    }
+}
+
+/// The requested rows after the model has checked every id.
+pub(crate) struct WordRows<'a> {
+    pub(crate) table: &'a WordTable,
+    pub(crate) ids: &'a [u32],
+    pub(crate) scale: f32,
+}
+
+impl WordRows<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len() * self.table.hidden
+    }
+
+    /// A CPU caller passes the whole destination. Metal reuses a few rows.
+    pub(crate) fn gather(
+        &self,
+        out: &mut [f32],
+        mut take: impl FnMut(usize, &[f32]),
+    ) -> Result<(), InferenceError> {
+        let hidden = self.table.hidden;
+        let Some(n) = out.len().checked_div(hidden).filter(|&n| n > 0) else {
+            return Err(InferenceError::InvalidInput(
+                "no room for one token row".into(),
+            ));
+        };
+        let mut bytes = vec![0; 2 * hidden];
+        for (i, part) in self.ids.chunks(n).enumerate() {
+            let rows = &mut out[..part.len() * hidden];
+            for (row, &id) in rows.chunks_exact_mut(hidden).zip(part) {
+                self.table.read(id, &mut bytes)?;
+                for (value, pair) in row.iter_mut().zip(bytes.as_chunks().0) {
+                    *value = bf16_bits_to_f32(u16::from_le_bytes(*pair)) * self.scale;
+                }
+            }
+            take(i * n * hidden, rows);
+        }
+        #[cfg(unix)]
+        self.table.checkpoint.unchanged()?;
         Ok(())
     }
 }

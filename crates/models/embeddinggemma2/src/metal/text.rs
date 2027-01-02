@@ -3,10 +3,11 @@
 //! Every kernel adds the values of a sum in the order of the CPU layers. Both processors read the
 //! matrices from the same memory. The layers in `split` are quicker and give other bits.
 
-use super::state::{allocate, as_f32, invalid, runtime, upload, write_f32};
+use super::state::{allocate, as_f32, invalid, runtime, upload, write_at};
 use crate::model::text::TextPass;
 use crate::model::{EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS, PACKED_FORWARD_MAX_TOKENS, row_sums};
 use crate::shaders::{TEXT, TEXT_TENSOR};
+use crate::words::WordRows;
 use lattice_encoder_embeddinggemma2::TextLayers;
 use lattice_inference_core::{InferenceError, warn};
 use lattice_metal_runtime::{
@@ -165,7 +166,8 @@ impl Kernels {
 /// The buffers of a pass over up to `rows` rows. Every pass writes what it reads.
 struct Scratch {
     rows: usize,
-    /// [`TextLayers::positions`].
+    /// Positions restart for each text. The table only needs to cover the longest one.
+    angle_rows: usize,
     angles: Buffer,
     input: Buffer,
     /// The residual stream.
@@ -177,7 +179,32 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(device: &Device, rows: usize, texts: usize) -> Result<Self> {
+    fn reserve(
+        device: &Device,
+        old: Option<Self>,
+        count: usize,
+        lengths: &[usize],
+    ) -> Result<Self> {
+        let texts = lengths.len();
+        let need = capacity(lengths.iter().copied().max().unwrap_or(0));
+        let upload_angles = || upload(device, &TextLayers::positions(need), "eg2.angles");
+        let (angle_rows, angles) = match old {
+            Some(mut scratch) if scratch.fits(count, texts) => {
+                if scratch.angle_rows < need {
+                    drop(scratch.angles);
+                    scratch.angles = upload_angles()?;
+                    scratch.angle_rows = need;
+                }
+                return Ok(scratch);
+            }
+            Some(scratch) if scratch.angle_rows >= need => (scratch.angle_rows, scratch.angles),
+            old => {
+                // Release the temporary CPU table before allocating the other buffers.
+                drop(old);
+                (need, upload_angles()?)
+            }
+        };
+        let rows = capacity(count);
         let buffer = |name: &str| {
             let count = metal_runtime::elements(name, rows, W as usize, invalid)?;
             allocate(device, count, name)
@@ -188,8 +215,17 @@ impl Scratch {
             hidden: buffer("eg2.hidden")?,
             x: buffer("eg2.x")?,
             packed: allocate(device, packed_values(rows, texts), "eg2.packed")?,
-            angles: upload(device, &TextLayers::positions(rows), "eg2.angles")?,
+            angle_rows,
+            angles,
         })
+    }
+
+    fn angle_start(&self, dim: u32) -> u32 {
+        if dim == W {
+            self.angle_rows as u32 * 256
+        } else {
+            0
+        }
     }
 
     /// How many values `packed` holds.
@@ -244,6 +280,64 @@ fn finite_sums(states: &[f32], columns: u32) -> Result<Vec<f32>> {
 struct Position {
     matrix: u32,
     gain: u32,
+}
+
+pub(super) enum Input<'a> {
+    Words(WordRows<'a>),
+    Values(&'a [f32]),
+}
+
+impl Input<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Words(rows) => rows.len(),
+            Self::Values(rows) => rows.len(),
+        }
+    }
+
+    fn count(&self, lengths: &[usize]) -> Result<usize> {
+        if lengths.is_empty() || lengths.contains(&0) {
+            return Err(invalid("cannot embed an empty token sequence"));
+        }
+        let count = lengths
+            .iter()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n));
+        let count = count
+            .filter(|n| n.checked_mul(W as usize) == Some(self.len()))
+            .ok_or_else(|| invalid(format!("the input must hold {W} values per token")))?;
+        if count > MOST_ROWS {
+            return Err(invalid(format!("{count} tokens are more than {MOST_ROWS}")));
+        }
+        Ok(count)
+    }
+
+    fn upload(&self, mut scratch: Result<Scratch>) -> Result<Scratch> {
+        // File reads and the final checkpoint check take precedence over non-finite
+        // values, which in turn take precedence over allocation and copy failures.
+        let mut finite = true;
+        self.gather(|first, block| {
+            finite &= block.iter().all(|v| v.is_finite());
+            if let Ok(s) = &scratch
+                && let Err(e) = write_at(&s.input, first, block)
+            {
+                scratch = Err(e);
+            }
+        })?;
+        if !finite {
+            return Err(invalid("the input contains a non-finite value"));
+        }
+        scratch
+    }
+
+    fn gather(&self, mut take: impl FnMut(usize, &[f32])) -> Result<()> {
+        match self {
+            Self::Words(rows) => rows.gather(&mut [0.; 8 * W as usize], take),
+            Self::Values(rows) => {
+                take(0, rows);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The text layers of one model, ready to run on the GPU.
@@ -316,14 +410,14 @@ impl TextState {
         lengths: &[usize],
         width: usize,
     ) -> Result<Vec<Vec<f32>>> {
-        self.add_up(rows, lengths, width, false)
+        self.add_up(Input::Values(rows), lengths, width, false)
     }
 
     /// As [`TextState::sums`], but one long text alone goes through the quicker layers of [`split`],
     /// whose vectors only lie within the limit that holds between two backends.
     pub(super) fn quick_sums(
         &mut self,
-        rows: &[f32],
+        rows: Input<'_>,
         lengths: &[usize],
         width: usize,
     ) -> Result<Vec<Vec<f32>>> {
@@ -332,7 +426,7 @@ impl TextState {
 
     fn add_up(
         &mut self,
-        rows: &[f32],
+        rows: Input<'_>,
         lengths: &[usize],
         width: usize,
         quick: bool,
@@ -353,8 +447,9 @@ impl TextState {
     }
 
     /// Every output row of one text, with the bits of the CPU.
-    pub(super) fn states(&mut self, rows: &[f32]) -> Result<Vec<f32>> {
-        self.run(rows, &[rows.len() / W as usize], OUT, false, |states| {
+    pub(super) fn states(&mut self, rows: Input<'_>) -> Result<Vec<f32>> {
+        let count = rows.len() / W as usize;
+        self.run(rows, &[count], OUT, false, |states| {
             finite_sums(states, OUT)?;
             Ok(states.to_vec())
         })
@@ -363,39 +458,28 @@ impl TextState {
     /// Hands the first `columns` values of every output row to `read`.
     fn run<T>(
         &mut self,
-        rows: &[f32],
+        rows: Input<'_>,
         lengths: &[usize],
         columns: u32,
         quick: bool,
         read: impl Fn(&[f32]) -> Result<T>,
     ) -> Result<T> {
-        if lengths.is_empty() || lengths.contains(&0) {
-            return Err(invalid("cannot embed an empty token sequence"));
-        }
-        let count = lengths
-            .iter()
-            .try_fold(0usize, |sum, &n| sum.checked_add(n));
-        let count = count
-            .filter(|n| n.checked_mul(W as usize) == Some(rows.len()))
-            .ok_or_else(|| invalid(format!("the input must hold {W} values per token")))?;
-        if count > MOST_ROWS {
-            return Err(invalid(format!("{count} tokens are more than {MOST_ROWS}")));
-        }
-        if !rows.iter().all(|v| v.is_finite()) {
-            return Err(invalid("the input contains a non-finite value"));
-        }
+        let count = rows.count(lengths).or_else(|error| {
+            // As before, an unreadable table wins even for a malformed pack.
+            rows.gather(|_, _| {})?;
+            Err(error)
+        })?;
+        let mut scratch = rows.upload(Scratch::reserve(
+            &self.ctx.device,
+            self.scratch.take(),
+            count,
+            lengths,
+        ))?;
         let wanted = quick
             && lengths.len() == 1
             && split::ROWS.contains(&count)
             && self.kernels.units
-            && !split::mostly_repeats(rows);
-        let scratch = match self.scratch.take() {
-            Some(scratch) if scratch.fits(count, lengths.len()) => scratch,
-            old => {
-                drop(old);
-                Scratch::new(&self.ctx.device, capacity(count), lengths.len())?
-            }
-        };
+            && !split::mostly_repeats(as_f32(&scratch.input, rows.len())?);
         if wanted && self.split.is_none() {
             let split = Split::new(&self.ctx.device, self.pass.layers()?.gains());
             self.split = Some(
@@ -406,14 +490,18 @@ impl TextState {
                     .ok(),
             );
         }
-        let split = self.split.as_ref().and_then(Option::as_ref);
-        let result = match split.filter(|_| wanted) {
-            // An operand out of the range of 16 bits gives an output row that is not finite.
-            Some(split) => self
-                .pass_over(&scratch, rows, lengths, columns, Some(split), &read)?
-                .or_else(|_| self.pass_over(&scratch, rows, lengths, columns, None, &read)?),
-            None => self.pass_over(&scratch, rows, lengths, columns, None, &read)?,
-        }?;
+        let mut split = self
+            .split
+            .as_ref()
+            .and_then(Option::as_ref)
+            .filter(|_| wanted);
+        let result = loop {
+            match self.pass_over(&scratch, count, lengths, columns, split, &read)? {
+                // split_rows overwrites input with pairs of halves, even on a failed pass.
+                Err(_) if split.take().is_some() => scratch = rows.upload(Ok(scratch))?,
+                result => break result?,
+            }
+        };
         if scratch.rows <= NEAR as usize {
             self.scratch = Some(scratch);
         }
@@ -425,14 +513,12 @@ impl TextState {
     fn pass_over<T>(
         &self,
         scratch: &Scratch,
-        rows: &[f32],
+        count: usize,
         lengths: &[usize],
         columns: u32,
         split: Option<&Split>,
         read: impl Fn(&[f32]) -> Result<T>,
     ) -> Result<Result<T>> {
-        let count = rows.len() / W as usize;
-        write_f32(&scratch.input, rows)?;
         let mut at = Position { matrix: 0, gain: W };
         let mut encode = |enc: &ComputeCommandEncoderRef, layers: Range<u32>| {
             let (m, at) = (count as u32, &mut at);
@@ -565,7 +651,7 @@ impl TextState {
             let after_heads = at.gain + W + 2 * d;
             let [q, _, _] = matrix(W, row);
             let out = matrix(heads, W);
-            let angles = if d == W { scratch.rows as u32 * 256 } else { 0 };
+            let angles = scratch.angle_start(d);
             let prepare = |offset: u64, rope: u32, kind: u32, groups: u32| {
                 enc.set_compute_pipeline_state(&k.prepare_heads);
                 enc.set_buffer(0, Some(packed), offset);

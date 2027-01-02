@@ -5,8 +5,9 @@ use metal::{
     MTLCommandBufferStatus, MTLGPUFamily, MTLSize,
 };
 
-use super::text::TextState;
+use super::text::{Input, TextState};
 use crate::model::EmbeddingGemma2Model;
+use crate::words::WordRows;
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::{
     self as metal_runtime, BufferPolicy, ELEMENT_THREADS, UploadCopy, ZeroLengthPolicy, bind,
@@ -207,16 +208,24 @@ fn check_view_len(buffer: &Buffer, count: usize) -> Result<(), InferenceError> {
 /// Copies `values` to the start of a shared buffer. Callers pass a buffer allocated for at least
 /// `values.len()` elements, with no GPU work in flight on it.
 pub(super) fn write_f32(buffer: &Buffer, values: &[f32]) -> Result<(), InferenceError> {
-    check_view_len(buffer, values.len())?;
-    // SAFETY: the length check above proves the shared allocation holds at least values.len()
-    // aligned f32 elements; it is not submitted to the GPU while this copy runs and cannot alias
-    // the input slice.
+    write_at(buffer, 0, values)
+}
+
+/// As [`write_f32`], starting at float `first`.
+pub(super) fn write_at(
+    buffer: &Buffer,
+    first: usize,
+    values: &[f32],
+) -> Result<(), InferenceError> {
+    let end = first
+        .checked_add(values.len())
+        .ok_or_else(|| runtime("shared buffer offset overflows"))?;
+    check_view_len(buffer, end)?;
+    let dst = buffer.contents().cast::<f32>().wrapping_add(first);
+    // SAFETY: the allocation covers the aligned float range first..end. As for write_f32,
+    // the buffer cannot alias the source and has no GPU work in flight.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            values.as_ptr(),
-            buffer.contents().cast::<f32>(),
-            values.len(),
-        );
+        std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
     }
     Ok(())
 }
@@ -692,11 +701,11 @@ impl MetalEmbeddingGemma2State {
     /// the CPU in its last bits.
     pub(crate) fn quick_sums(
         &mut self,
-        rows: &[f32],
+        rows: WordRows<'_>,
         lengths: &[usize],
         width: usize,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        self.text.quick_sums(rows, lengths, width)
+        self.text.quick_sums(Input::Words(rows), lengths, width)
     }
 
     /// The least length of a text that is faster alone than in a pass with others.
@@ -705,7 +714,12 @@ impl MetalEmbeddingGemma2State {
     }
 
     /// Every output row of one text, `[tokens, embedding_dim]`, checked as in [`Self::sums`].
-    pub(crate) fn states(&mut self, rows: &[f32]) -> Result<Vec<f32>, InferenceError> {
-        self.text.states(rows)
+    pub(crate) fn states(&mut self, rows: WordRows<'_>) -> Result<Vec<f32>, InferenceError> {
+        self.text.states(Input::Words(rows))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_states(&mut self, rows: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        self.text.states(Input::Values(rows))
     }
 }

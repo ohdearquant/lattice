@@ -33,7 +33,9 @@ pub(crate) const OUT: usize = 768;
 pub(crate) const LAYERS: usize = 24;
 const GROUP: usize = 4 * PANEL;
 const TILE: usize = 128;
-/// The longest text of the strict encoder, and the rows of the position tables that are kept.
+const SHORT_ROWS: usize = 128;
+
+/// The longest text of the strict encoder and the largest position table kept across calls.
 pub(crate) const MAX_TOKENS: usize = 2048;
 pub(crate) const MATRICES: usize = 136_708_096;
 pub(crate) const GAINS: usize = 76_824;
@@ -75,8 +77,8 @@ fn take<'a, T>(data: &mut &'a [T], n: usize) -> &'a [T] {
 pub(crate) struct Tower {
     matrices: Box<dyn AsRef<[u16]> + Send + Sync>,
     gains: Vec<f32>,
-    /// Of [`MAX_TOKENS`] rows, from the first text on. Another processor reads the matrices alone.
     positions: OnceLock<Positions>,
+    short: OnceLock<Positions>,
 }
 
 impl Tower {
@@ -93,11 +95,29 @@ impl Tower {
             matrices: Box::new(matrices),
             gains: gains.iter().copied().map(widen).collect(),
             positions: OnceLock::new(),
+            short: OnceLock::new(),
         })
     }
 
     pub(crate) fn positions(&self) -> &Positions {
         self.positions.get_or_init(|| Positions::new(MAX_TOKENS))
+    }
+
+    // A short CPU call beside a busy GPU need not build the full table. File loads preheat it.
+    fn positions_for<'a>(
+        &'a self,
+        rows: usize,
+        longer: &'a mut Option<Positions>,
+    ) -> &'a Positions {
+        if rows > MAX_TOKENS {
+            longer.insert(Positions::new(rows))
+        } else if let Some(all) = self.positions.get() {
+            all
+        } else if rows <= SHORT_ROWS {
+            self.short.get_or_init(|| Positions::new(SHORT_ROWS))
+        } else {
+            self.positions()
+        }
     }
 
     pub(crate) fn matrices(&self) -> &[u16] {
@@ -486,19 +506,16 @@ impl Pass for Encode<'_, '_> {
         h.copy_from_slice(scaled);
         let first = space(&mut work.first, m * F);
         let shared = space(&mut work.shared, (2 * n + need.attention).max(need.steps));
-        let longer;
-        let positions = if m <= MAX_TOKENS {
-            tower.positions()
-        } else {
-            longer = Positions::new(m);
-            &longer
-        };
+        let mut longer = None;
+        let positions = tower.positions_for(m, &mut longer);
         let (ple_norm, gains) = tower.gains.split_at(W);
+        // With the matrix unit every product reads the BF16 words, also once the unit is taken.
+        let panel = if L::MATRIX { 0 } else { F * GROUP };
         let mut at = Cursor {
             rows: m,
             weights: tower.matrices(),
             gains,
-            panel: (space(&mut work.panel, F * GROUP), hardware),
+            panel: (space(&mut work.panel, panel), hardware),
         };
         for layer in 0..LAYERS {
             if stop() {

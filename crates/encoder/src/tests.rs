@@ -829,29 +829,41 @@ pub(super) mod probe_observer {
         }
     }
 
-    fn product(hardware: Option<&Sme2>, matrix: bool) {
-        let mut out = [f32::NAN; 64];
-        let used = multiply_bf16_probed(
-            (hardware, &[1.; 64]),
-            &[0x3f00; 256],
-            &mut out,
-            1,
-            4,
-            64,
-            64,
-        );
+    fn product(hardware: Option<&Sme2>, matrix: bool, shape: [usize; 4]) {
+        let [rows, inner, cols, stride] = shape;
+        let mut a = vec![1.; rows.next_multiple_of(16) * inner];
+        let mut b = vec![0x3f00; inner * cols];
+        for i in 0..rows {
+            a[((i / 16 + 1) * inner - 1) * 16 + i % 16] = i as f32 + 1.;
+        }
+        for j in 0..cols {
+            b[((j / 32 + 1) * inner - 1) * 32 + j % 32] += (j % 128) as u16;
+        }
+        let mut out = vec![-1.; rows * stride];
+        let used = multiply_bf16_probed((hardware, &a), &b, &mut out, rows, inner, cols, stride);
         assert_eq!(used, matrix);
-        assert!(out.iter().all(|v| v.to_bits() == 2.0f32.to_bits()));
+        for (i, row) in out.chunks_exact(stride).enumerate() {
+            for (j, got) in row[..cols].iter().enumerate() {
+                let expected =
+                    (inner - 1) as f32 * 0.5 + (i as f32 + 1.) * (0.5 + (j % 128) as f32 / 256.);
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+            assert!(
+                row[cols..]
+                    .iter()
+                    .all(|x| x.to_bits() == (-1.0f32).to_bits())
+            );
+        }
     }
 
-    struct Check;
+    struct Check([usize; 4]);
     impl Pass for Check {
         type Out = ();
 
         #[inline(always)]
         fn run<L: Lanes>(self) {
             assert!(!L::MATRIX && matches!(DENY.get(), Deny::Feature));
-            product(None, false);
+            product(None, false, self.0);
         }
 
         #[inline(always)]
@@ -865,7 +877,7 @@ pub(super) mod probe_observer {
                 Deny::Nothing,
             ] {
                 DENY.set(reason);
-                product(hardware, matches!(reason, Deny::Nothing));
+                product(hardware, matches!(reason, Deny::Nothing), self.0);
             }
         }
     }
@@ -873,13 +885,20 @@ pub(super) mod probe_observer {
     #[test]
     #[ignore = "requires an available SME2 unit"]
     fn hardware_is_borrowed_but_state_is_live() {
-        for (deny, expected) in [(Deny::Feature, (2, 0)), (Deny::Nothing, (1, 6))] {
-            QUERIES.set(0);
-            READS.set(0);
-            DENY.set(deny);
-            dispatch(Check);
-            DENY.set(Deny::Nothing);
-            assert_eq!((QUERIES.get(), READS.get()), expected);
+        for shape in [
+            [1, 4, 64, 64],
+            [12, 2048, 512, 512],
+            [32, 1024, 64, 512],
+            [1, 512, 64, 768],
+        ] {
+            for (deny, expected) in [(Deny::Feature, (2, 0)), (Deny::Nothing, (1, 6))] {
+                QUERIES.set(0);
+                READS.set(0);
+                DENY.set(deny);
+                dispatch(Check(shape));
+                DENY.set(Deny::Nothing);
+                assert_eq!((QUERIES.get(), READS.get()), expected);
+            }
         }
     }
 }

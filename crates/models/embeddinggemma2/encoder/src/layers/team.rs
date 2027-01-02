@@ -408,13 +408,8 @@ impl Tower {
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Vec<f32>>, Error> {
         let m = scaled.len() / W;
-        let longer;
-        let positions = if m <= MAX_TOKENS {
-            self.positions()
-        } else {
-            longer = Positions::new(m);
-            &longer
-        };
+        let mut longer = None;
+        let positions = self.positions_for(m, &mut longer);
         let rows = block_rows(m, helpers + 1);
         Team::new(self, scaled, columns, positions, workers, rows).run(helpers, stop)
     }

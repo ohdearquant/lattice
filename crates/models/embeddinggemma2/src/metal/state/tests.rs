@@ -613,6 +613,11 @@ fn shared_buffer_copies_refuse_a_count_past_the_allocation() {
         }
     }
     assert_refused(write_f32(&buffer, &[0.0; 5]));
+    write_at(&buffer, 2, &[9., 8.]).unwrap();
+    assert_refused(write_at(&buffer, 3, &[5., 7.]));
+    assert_refused(write_at(&buffer, usize::MAX, &[6.]));
+    assert_refused(write_at(&buffer, usize::MAX / 2, &[6.]));
+    assert_eq!(read_f32(&buffer, 4).unwrap(), [1., 2., 9., 8.]);
     assert_refused(read_f32(&buffer, 5));
     assert_refused(read_f32(&buffer, usize::MAX));
 }
